@@ -15,20 +15,17 @@ from __future__ import annotations
 
 import argparse
 import csv
-import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
 from bs4 import BeautifulSoup
 
-# Add src/author_crawler/ to path so utils.py is importable
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "src" / "author_crawler"))
-from utils import is_blocked_url  # noqa: E402
+from author_crawler.config import INPUTS_DIR
+from author_crawler.utils import is_blocked_url
 
 BASE_URL = "https://example-award-site.com"
-DEFAULT_OUTPUT = ROOT / "data" / "inputs" / "example_authors.csv"
+DEFAULT_OUTPUT = INPUTS_DIR / "example_authors.csv"
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; research-bot/1.0)"}
 PHASE2_WORKERS = 8  # concurrent fetches in Phase 2
@@ -165,6 +162,23 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
+
+## Three-layer pattern (category → listing → detail)
+
+When the site has an extra layer (e.g. genre categories → year winners → book pages),
+add an intermediate collector before `_scrape_year`:
+
+```python
+def collect_winner_links(start_year, end_year):
+    category_urls = _scrape_categories()          # Layer 1
+    listing_urls = []
+    for cat in category_urls:
+        listing_urls.extend(_scrape_listing(cat, start_year, end_year))  # Layer 2
+    links = []
+    for listing in listing_urls:
+        links.extend(_scrape_detail_links(listing))  # Layer 3
+    return links
 ```
 
 ## Key adaptation points

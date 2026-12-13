@@ -1,17 +1,17 @@
 import asyncio
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "author_crawler"))
+import httpx
+import openai
 
-import db
-import analyze
+from author_crawler import db
+from author_crawler import analyze
 
 TEST_URL = "https://example.com"
 GOOD_RESPONSE = json.dumps({"emails": ["author@example.com"], "contact_links": ["https://example.com/contact"]})
@@ -203,6 +203,80 @@ class TestAnalyze(unittest.TestCase):
         row = self._get_row(TEST_URL)
         self.assertEqual(row["analyze_status"], "done")
         self.assertEqual(mock_client.chat.completions.create.call_count, 2)
+
+
+def _status_error(status, headers=None):
+    response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "https://x"))
+    cls = {401: openai.AuthenticationError, 429: openai.RateLimitError}.get(status, openai.APIStatusError)
+    return cls(f"status {status}", response=response, body=None)
+
+
+class TestFailureHandling(unittest.TestCase):
+    setUp = TestAnalyze.setUp
+    tearDown = TestAnalyze.tearDown
+    _insert_url = TestAnalyze._insert_url
+    _get_row = TestAnalyze._get_row
+
+    def _run(self, error):
+        for n in range(3):
+            self._insert_url(f"https://{n}.com", markdown=CONTACT_MARKDOWN)
+        fake = _make_fake_openai(raises=error)
+        with patch.object(db, "DB_PATH", self.db_path), \
+             patch.object(analyze, "AsyncOpenAI", fake), \
+             patch.object(analyze.asyncio, "sleep", new=AsyncMock()):
+            code = asyncio.run(analyze.analyze(concurrency=1))
+        statuses = [self._get_row(f"https://{n}.com")["analyze_status"] for n in range(3)]
+        return code, statuses, fake.return_value.chat.completions.create
+
+    def test_bad_key_aborts_and_leaves_rows_pending(self):
+        code, statuses, create = self._run(_status_error(401))
+        self.assertEqual(code, 1)
+        self.assertEqual(statuses, ["pending"] * 3)
+        self.assertLess(create.call_count, 3)
+
+    def test_no_credits_aborts(self):
+        code, statuses, _ = self._run(_status_error(402))
+        self.assertEqual((code, statuses), (1, ["pending"] * 3))
+
+    def test_per_row_errors_return_1_when_nothing_succeeds(self):
+        code, statuses, _ = self._run(_status_error(403))
+        self.assertEqual((code, statuses), (1, ["failed"] * 3))
+
+    def test_rate_limit_gets_six_attempts_per_row(self):
+        _, statuses, create = self._run(_status_error(429))
+        self.assertEqual(statuses, ["failed"] * 3)
+        self.assertEqual(create.call_count, 18)
+
+    def test_retry_delay_honors_retry_after_up_to_the_cap(self):
+        self.assertGreaterEqual(analyze._retry_delay(_status_error(429, {"retry-after": "7"}), 0), 7)
+        self.assertLessEqual(analyze._retry_delay(_status_error(429, {"retry-after": "900"}), 0), 60.5)
+
+
+class TestCheckLlm(unittest.TestCase):
+    def _check(self, **fake):
+        client = _make_fake_openai(**fake)
+        with patch.object(analyze, "AsyncOpenAI", client), \
+             patch.object(analyze.asyncio, "sleep", new=AsyncMock()):
+            return asyncio.run(analyze.check_llm()), client.return_value.chat.completions.create
+
+    def test_sends_the_real_request_shape(self):
+        problem, create = self._check()
+        self.assertIsNone(problem)
+        sent = create.call_args.kwargs
+        self.assertEqual(sent.keys(), analyze.build_request("x").keys())
+
+    def test_bad_key_is_reported(self):
+        problem, _ = self._check(raises=_status_error(401))
+        self.assertIn("401", problem)
+
+    def test_rate_limit_is_not_a_problem(self):
+        problem, _ = self._check(raises=_status_error(429))
+        self.assertIsNone(problem)
+
+    def test_missing_key_is_reported(self):
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}):
+            problem, _ = self._check()
+        self.assertIn("OPENROUTER_API_KEY", problem)
 
 
 class TestParseResponse(unittest.TestCase):

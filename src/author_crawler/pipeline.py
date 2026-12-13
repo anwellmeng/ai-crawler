@@ -2,19 +2,19 @@
 """
 Author contact extraction pipeline.
 
-Usage
+Usage  (python3 -m author_crawler <command>)
 -----
-  python pipeline.py ingest [-i FILE] Load authors.csv (or FILE) into the database
-  python pipeline.py crawl           Crawl pending author websites
-  python pipeline.py analyze         Analyze crawled markdown with LLM
-  python pipeline.py export [-a]     Write results to CSV (latest ingestion; -a for all)
-  python pipeline.py run [-i FILE] [-a] Run all four stages in sequence
-  python pipeline.py status          Show per-stage row counts
-  python pipeline.py reset              Reset all rows to pending (keeps URLs)
-  python pipeline.py reset --hard       Delete the database entirely
-  python pipeline.py debug-analyze <url> Replay LLM call and print raw response
-  python pipeline.py dump-md            Dump all markdown to disk
-  python pipeline.py dump-md <url>      Dump one author's markdown to disk
+  ingest [-i FILE]       Load authors.csv (or FILE) into the database
+  crawl                  Crawl pending author websites
+  analyze                Analyze crawled markdown with LLM
+  export [-a]            Write results to CSV (latest ingestion; -a for all)
+  run [-i FILE] [-a]     Run all four stages in sequence
+  status                 Show per-stage row counts
+  retry [--crawl] [--analyze]  Set failed/skipped rows back to pending
+  reset [--yes]          Wipe results and set all rows to pending (keeps URLs)
+  reset --hard [--yes]   Back up, then delete the database
+  debug-analyze <url>    Replay LLM call and print raw response
+  dump-md [url]          Dump one or all authors' markdown to disk
 """
 
 from __future__ import annotations
@@ -22,14 +22,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
-# Allow running from project root without installing the package.
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from config import LOGS_DIR
-from db import get_conn, init_db
+from . import db
+from .config import LOGS_DIR
+from .db import get_conn, init_db
 
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -51,38 +51,61 @@ def _configure_logging() -> None:
 
 # ── Command handlers ──────────────────────────────────────────────────────────
 
+def _preflight(*, llm: bool, browser: bool) -> bool:
+    """Check what the coming stages need. Prints problems; True if none."""
+    problems = []
+    if llm:
+        from .analyze import check_llm
+        problems.append(asyncio.run(check_llm()))
+    if browser:
+        from .crawl import check_browser
+        problems.append(asyncio.run(check_browser()))
+    problems = [p for p in problems if p]
+    for problem in problems:
+        print(f"Preflight: {problem}")
+        logging.getLogger(__name__).error("Preflight: %s", problem)
+    return not problems
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
-    from ingest import ingest
+    from .ingest import ingest
     return ingest(args.input)
 
 
-def cmd_crawl(_args: argparse.Namespace) -> int:
-    from crawl import crawl
-    return asyncio.run(crawl())
+def cmd_crawl(args: argparse.Namespace) -> int:
+    from .crawl import crawl
+    if not _preflight(llm=False, browser=True):
+        return 1
+    return asyncio.run(crawl(concurrency=args.concurrency))
 
 
-def cmd_analyze(_args: argparse.Namespace) -> int:
-    from analyze import analyze
-    return asyncio.run(analyze())
+def cmd_analyze(args: argparse.Namespace) -> int:
+    from .analyze import analyze
+    if not _preflight(llm=True, browser=False):
+        return 1
+    return asyncio.run(analyze(concurrency=args.concurrency))
 
 
 def cmd_export(args: argparse.Namespace) -> int:
-    from export import export
+    from .export import export
     return export(all_batches=args.all)
 
 
 def cmd_run(args: argparse.Namespace) -> int:
     """Run all stages in sequence, stopping on the first non-zero exit."""
-    from ingest  import ingest
-    from crawl   import crawl
-    from analyze import analyze
-    from export  import export
+    from .ingest  import ingest
+    from .crawl   import crawl
+    from .analyze import analyze
+    from .export  import export
+
+    if not _preflight(llm=True, browser=True):
+        return 1
 
     stages = [
-        ("ingest",  lambda: ingest(args.input),            False),
-        ("crawl",   crawl,                                 True),
-        ("analyze", analyze,                               True),
-        ("export",  lambda: export(all_batches=args.all),  False),
+        ("ingest",  lambda: ingest(args.input),                        False),
+        ("crawl",   lambda: crawl(concurrency=args.concurrency),       True),
+        ("analyze", lambda: analyze(concurrency=args.concurrency),     True),
+        ("export",  lambda: export(all_batches=args.all),              False),
     ]
 
     for name, fn, is_async in stages:
@@ -129,17 +152,108 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_reset(args: argparse.Namespace) -> int:
-    from config import DB_PATH
-    if args.hard:
-        if DB_PATH.exists():
-            DB_PATH.unlink()
-            print(f"Deleted {DB_PATH}.")
-        else:
-            print("No database found — nothing to delete.")
-        return 0
+def cmd_retry(args: argparse.Namespace) -> int:
+    """Set failed (and skipped) rows back to pending."""
+    both = not (args.crawl or args.analyze)
+    n_crawl = n_analyze = 0
     with get_conn() as conn:
-        n = conn.execute("SELECT COUNT(*) FROM authors").fetchone()[0]
+        if args.crawl or both:
+            n_crawl = conn.execute(
+                """UPDATE authors
+                   SET crawl_status = 'pending', crawl_error = NULL,
+                       updated_at = datetime('now')
+                   WHERE crawl_status = 'failed'"""
+            ).rowcount
+        if args.analyze or both:
+            n_analyze = conn.execute(
+                """UPDATE authors
+                   SET analyze_status = 'pending', analyze_error = NULL,
+                       emails = NULL, contact_links = NULL,
+                       updated_at = datetime('now')
+                   WHERE crawl_status = 'crawled'
+                     AND analyze_status IN ('failed', 'skipped')"""
+            ).rowcount
+    print(f"Set {n_crawl} crawl row(s) and {n_analyze} analyze row(s) back to pending.")
+    if n_crawl or n_analyze:
+        print("Run 'crawl' and then 'analyze' to process them.")
+    return 0
+
+
+def _confirm(warning: str, assume_yes: bool) -> int:
+    """Return 0 to go ahead, or the exit code to stop with."""
+    print(warning)
+    if assume_yes:
+        return 0
+    if not sys.stdin.isatty():
+        print("Not running in a terminal. Pass --yes to confirm.")
+        return 2
+    try:
+        answer = input("Continue? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Cancelled. Nothing changed.")
+        return 1
+    return 0
+
+
+def _count_rows() -> int:
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) FROM authors").fetchone()[0]
+
+
+def _backup_db() -> Path:
+    """Copy the database with SQLite's backup API, which includes WAL contents."""
+    backup_dir = db.DB_PATH.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / ".gitignore").write_text("*\n")  # keep backups out of git
+    target = backup_dir / f"pipeline-{datetime.now():%Y%m%d-%H%M%S-%f}.db"
+    source = sqlite3.connect(db.DB_PATH)
+    copy = sqlite3.connect(target)
+    try:
+        source.backup(copy)
+    finally:
+        copy.close()
+        source.close()
+    return target
+
+
+def _reset_hard(assume_yes: bool) -> int:
+    path = db.DB_PATH
+    if not path.exists():
+        print("No database found — nothing to delete.")
+        return 0
+
+    init_db()
+    n = _count_rows()
+    stop = _confirm(f"This will delete {path} ({n} row(s)), after backing it up.", assume_yes)
+    if stop:
+        return stop
+
+    if n:
+        print(f"Backup written to {_backup_db()}")
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{path}{suffix}").unlink(missing_ok=True)
+    print(f"Deleted {path}.")
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    if args.hard:
+        return _reset_hard(args.yes)
+
+    n = _count_rows()
+    if not n:
+        print("No rows to reset.")
+        return 0
+    stop = _confirm(
+        f"This will wipe the crawled markdown and extracted results for all {n} row(s).",
+        args.yes,
+    )
+    if stop:
+        return stop
+
+    with get_conn() as conn:
         conn.execute("""
             UPDATE authors
             SET crawl_status   = 'pending',
@@ -157,14 +271,10 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 def cmd_debug_analyze(args: argparse.Namespace) -> int:
     """Replay the LLM call for a single URL and print the raw response."""
-    import asyncio, os
-    from dotenv import load_dotenv
-    from openai import AsyncOpenAI
-    from pathlib import Path
-    from analyze import SYSTEM_PROMPT, _truncate, _token_count
-    from config import LLM_CONCURRENCY, LLM_MAX_TOKENS, LLM_MODEL, LLM_TOKEN_LIMIT
+    from openai import APIError
 
-    load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+    from .analyze import build_request, make_client, _truncate, _token_count
+    from .config import LLM_TOKEN_LIMIT
 
     with get_conn() as conn:
         row = conn.execute(
@@ -185,35 +295,29 @@ def cmd_debug_analyze(args: argparse.Namespace) -> int:
         markdown = _truncate(markdown, LLM_TOKEN_LIMIT)
         print(f"(truncated to {LLM_TOKEN_LIMIT} tokens before sending)")
 
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
+    client = make_client()
+    if client is None:
         print("Error: OPENROUTER_API_KEY is not set.")
         return 1
 
-    client = AsyncOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-    )
-
     async def _call() -> str:
-        completion = await client.chat.completions.create(
-            model=LLM_MODEL,
-            max_tokens=LLM_MAX_TOKENS,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": markdown},
-            ],
-        )
+        completion = await client.chat.completions.create(**build_request(markdown))
         return completion.choices[0].message.content
 
+    try:
+        content = asyncio.run(_call())
+    except APIError as exc:
+        print(f"Request failed: {exc}")
+        return 1
+
     print("\n── raw LLM response ──────────────────────────────────────────────")
-    print(asyncio.run(_call()))
+    print(content)
     print("──────────────────────────────────────────────────────────────────")
     return 0
 
 
 def cmd_dump_md(args: argparse.Namespace) -> int:
-    from export import dump_markdown
+    from .export import dump_markdown
     return dump_markdown(args.url)
 
 
@@ -226,15 +330,23 @@ _COMMANDS = {
     "export":   cmd_export,
     "run":      cmd_run,
     "status":   cmd_status,
+    "retry":    cmd_retry,
     "reset":          cmd_reset,
     "debug-analyze":  cmd_debug_analyze,
     "dump-md":        cmd_dump_md,
 }
 
 
+def _positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pipeline",
+        prog="python3 -m author_crawler",
         description="Author contact extraction pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
@@ -249,8 +361,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
     _all_help = "Export every analyzed row, not just the most recent ingestion"
 
-    sub.add_parser("crawl",   help="Crawl pending author websites")
-    sub.add_parser("analyze", help="Analyze crawled markdown with LLM")
+    crawl_p = sub.add_parser("crawl", help="Crawl pending author websites")
+    analyze_p = sub.add_parser("analyze", help="Analyze crawled markdown with LLM")
     export_p = sub.add_parser("export", help="Write results to CSV")
     export_p.add_argument("--all", "-a", action="store_true", help=_all_help)
 
@@ -258,14 +370,25 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--input", "-i", metavar="FILE", default=None, help=_input_help)
     run_p.add_argument("--all", "-a", action="store_true", help=_all_help)
 
+    for stage_p in (crawl_p, analyze_p, run_p):
+        stage_p.add_argument(
+            "--concurrency", type=_positive_int, metavar="N", default=None,
+            help="Parallel sites/requests (use 2 on a free OpenRouter key)",
+        )
+
     sub.add_parser("status",  help="Show per-stage row counts")
+
+    retry_p = sub.add_parser("retry", help="Set failed and skipped rows back to pending")
+    retry_p.add_argument("--crawl", action="store_true", help="Only failed crawls")
+    retry_p.add_argument("--analyze", action="store_true", help="Only failed/skipped analyses")
 
     reset = sub.add_parser("reset", help="Reset pipeline state for a fresh run")
     reset.add_argument(
         "--hard",
         action="store_true",
-        help="Delete the database entirely instead of resetting row statuses",
+        help="Back up, then delete the database instead of resetting rows",
     )
+    reset.add_argument("--yes", "-y", action="store_true", help="Don't ask for confirmation")
 
     debug = sub.add_parser("debug-analyze", help="Replay LLM call for one URL and print raw response")
     debug.add_argument("url", help="Author URL to debug")
@@ -281,14 +404,15 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    # Parse first, so --help and typos create no log file or database.
+    args = _build_parser().parse_args(argv)
     _configure_logging()
-    init_db()   # no-op if schema already exists
-
-    parser = _build_parser()
-    args   = parser.parse_args()
-    return _COMMANDS[args.command](args)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    # reset --hard must not create the database it is about to delete.
+    if not (args.command == "reset" and args.hard):
+        init_db()
+    try:
+        return _COMMANDS[args.command](args)
+    except KeyboardInterrupt:
+        print("\nInterrupted. Finished rows are saved; re-run the same command to resume.")
+        return 130

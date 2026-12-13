@@ -31,8 +31,9 @@ Completed-Scrapes.md
 
 # Data inputs/outputs
 authors.csv
-data/inputs/authors.csv
+data/inputs/*.csv
 data/outputs/
+data/backups/
 data/pipeline.db
 data/pipeline.db-shm
 data/pipeline.db-wal

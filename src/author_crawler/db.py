@@ -11,7 +11,7 @@ import sqlite3
 from contextlib import contextmanager
 from typing import Generator
 
-from config import DB_PATH
+from .config import DB_PATH
 
 
 @contextmanager

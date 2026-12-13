@@ -5,7 +5,7 @@ description: This skill should be used when the user wants to "add a new award s
 
 # New Award Scraper
 
-Implement a standalone two-layer Python scraper for a new book award site. The output is a single `author_website_url`-column CSV that feeds into `pipeline.py ingest`.
+Implement a standalone multi-layer Python scraper for a new book award site. The output is a single `author_website_url`-column CSV that feeds into `python3 -m author_crawler ingest`.
 
 ## Inputs to collect from the user
 
@@ -38,22 +38,25 @@ After confirming the site structure, ask how they want the script built. Keep th
 
 ## Implement the scraper
 
-Write the script to `src/author_crawler/{site_name}_crawl.py` following these conventions exactly:
+Write the script to `src/author_crawler/scrapers/{site_name}_crawl.py` following these conventions exactly:
 
 ### Structure
 
-Every award scraper is standalone — it runs independently, does not import from the pipeline, and outputs a CSV for the user to feed into `pipeline.py ingest`.
+Every award scraper is standalone — it runs independently, imports only `config` paths and `utils.is_blocked_url` from the package, and outputs a CSV for the user to feed into `python3 -m author_crawler ingest`.
 
 **Two phases in one file:**
 - **Phase 1** — iterate year listing pages, collect all winner detail page URLs (internal award site URLs, not author sites)
 - **Phase 2** — fetch each winner detail page concurrently, extract the author's personal website URL
+
+**A third phase in the same file, if necessary**
+- **Phase 3** — an extra layer of link extraction if specified by the user, depending on site structure
 
 ### Code conventions
 
 Read `references/code-patterns.md` for annotated boilerplate. The key invariants:
 
 - Use `requests` + `BeautifulSoup` for plain HTML sites. Import `crawl4ai` only for JS-rendered SPAs.
-- Filter blocked URLs using `is_blocked_url()` from `src/author_crawler/utils.py` — import it by adding `src/author_crawler/` to `sys.path` at the top of the script (same pattern as `scripts/crawl.py`). Never hardcode a domain blocklist in the scraper itself.
+- Filter blocked URLs using `is_blocked_url()`: `from author_crawler.utils import is_blocked_url` (needs `pip install -e .`; do not touch `sys.path`). Never hardcode a domain blocklist in the scraper itself.
 - Phase 2 must be concurrent. Use `concurrent.futures.ThreadPoolExecutor` for requests-based scrapers, or `asyncio` + `aiohttp`/`crawl4ai` for async scrapers.
 - Output CSV: always include `author_website_url` as the first column. Add a second context column (e.g. `{site}_book_url`) if it's useful for debugging, but the pipeline only reads column 1.
 - CLI via `argparse`: always include `--output` (default: `data/inputs/{site}_authors.csv`). Add `--start-year` / `--end-year` for year-range scrapers. Add `--input` or `--links-csv` if Phase 1 reads from a file.
@@ -73,7 +76,7 @@ Write the CSV with `csv.writer`, header row first. Use `newline=""` when opening
 After writing the script, run it on a small range (1–2 years) and show the user the first few rows of output:
 
 ```bash
-python3 src/author_crawler/{site_name}_crawl.py --start-year 2024 --end-year 2024 --output /tmp/test_out.csv
+python3 -m author_crawler.scrapers.{site_name}_crawl --start-year 2024 --end-year 2024 --output /tmp/test_out.csv
 head -5 /tmp/test_out.csv
 ```
 

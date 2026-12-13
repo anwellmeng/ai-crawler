@@ -1,137 +1,87 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code when working in this repository. This file describes **how the code works today**. Known bugs and planned work are in `docs/ROADMAP.md`. Don't duplicate roadmap content here; link to it.
+
+## What this is
+
+A four-stage CLI pipeline: a CSV of author-website URLs → headless-browser crawl (crawl4ai/Playwright) → LLM extraction of emails and contact-form links (OpenRouter via the `openai` SDK) → CSV of contacts. All inter-stage state is one SQLite table (`data/pipeline.db`); every stage is resumable because it only picks up rows in the status it expects.
+
+Six standalone scraper scripts (`src/author_crawler/scrapers/*_crawl.py`) each scrape one book-award website to *produce* the input CSV. They are not wired into the pipeline.
 
 ## Commands
 
 ```bash
-# Install dependencies (Python 3.11+ required)
-pip install -r requirements.txt
+pip install -e ".[dev]"
+crawl4ai-setup                                  # one-time: installs Playwright Chromium
+cp .env.example .env                            # then set OPENROUTER_API_KEY
 
-# Run the full pipeline (default input: data/inputs/authors.csv)
-python src/author_crawler/pipeline.py run
-# Run with a specific input file
-python src/author_crawler/pipeline.py run --input data/inputs/my_authors.csv
+# Full pipeline (default input: data/inputs/authors.csv)
+python3 -m author_crawler run [--input FILE] [--all] [--concurrency N]
 
-# Run individual stages
-python src/author_crawler/pipeline.py ingest
-# Ingest a specific file
-python src/author_crawler/pipeline.py ingest --input data/inputs/my_authors.csv
-python src/author_crawler/pipeline.py crawl
-python src/author_crawler/pipeline.py analyze
-# Export only the most recent ingestion (default)
-python src/author_crawler/pipeline.py export
-# Export every analyzed row across all past ingestions
-python src/author_crawler/pipeline.py export --all
+# Individual stages
+python3 -m author_crawler ingest [--input FILE]
+python3 -m author_crawler crawl [--concurrency N]
+python3 -m author_crawler analyze [--concurrency N]
+python3 -m author_crawler export [--all]        # default: latest ingestion only
 
-# Check pipeline progress
-python src/author_crawler/pipeline.py status
+# Inspection / recovery
+python3 -m author_crawler status
+python3 -m author_crawler retry [--crawl] [--analyze]   # failed/skipped rows → pending
+python3 -m author_crawler dump-md [URL]         # markdown → data/outputs/md_dumps/
+python3 -m author_crawler debug-analyze URL     # send the same request analyze sends, print raw reply
+python3 -m author_crawler reset [--yes]         # DESTRUCTIVE: wipes markdown + results, all rows → pending
+python3 -m author_crawler reset --hard [--yes]  # DESTRUCTIVE: backs up to data/backups/, deletes the DB
 
-# Reset all rows to pending for a fresh run (keeps URLs)
-python src/author_crawler/pipeline.py reset
-# Delete the database entirely
-python src/author_crawler/pipeline.py reset --hard
+# Tests (no network; no real API key)
+python3 -m pytest tests/ -q
+python3 -m pytest tests/unit/test_crawl.py::TestCrawl::test_crawl_stores_markdown_in_db
 
-# Reconstruct markdown from DB for a specific URL (troubleshooting)
-python src/author_crawler/pipeline.py dump-md <url>
-python src/author_crawler/pipeline.py dump-md   # dumps all
-
-# Replay the LLM call for one URL and print the raw JSON response (troubleshooting)
-python src/author_crawler/pipeline.py debug-analyze <url>
-
-# Scrape NIEA finalist pages to build authors.csv (standalone, not part of main pipeline)
-# --start/--end are two-digit year suffixes in descending order (e.g. 19=2019, 13=2013)
-python src/author_crawler/awards_crawl.py --start 19 --end 13 --output data/inputs/authors.csv
-
-# Scrape author website URLs from the Mom's Choice Awards store (standalone)
-# Outputs a single-column CSV ready to feed into pipeline.py ingest
-python src/author_crawler/mca_store_crawl.py --output data/inputs/mca_store_authors.csv
-# Override the category URL (default is category/2 — Young Adult books)
-python src/author_crawler/mca_store_crawl.py --category-url https://store.momschoiceawards.com/category/3
-
-# Scrape author website URLs from The Book Fest (standalone)
-# Crawls all seasons (spring + fall) from --end-year through --start-year
-# Books without an "Author's Website" link are skipped automatically
-python src/author_crawler/bookfest_crawl.py --output data/inputs/bookfest_authors.csv
-# Crawl only a specific year range
-python src/author_crawler/bookfest_crawl.py --start-year 2026 --end-year 2020
-
-# Scrape author/publisher website URLs from IBPA Book Awards category pages (standalone)
-# Reads categories.csv (Category, URL) and extracts "Click to Purchase" links;
-# Amazon and social media links are automatically filtered out
-python src/author_crawler/ibpa_crawl.py --output data/inputs/ibpa_authors.csv
-# Use a custom categories CSV
-python src/author_crawler/ibpa_crawl.py --categories-csv categories.csv --output data/inputs/ibpa_authors.csv
-
-# Scrape individual book page URLs from the Book Excellence Awards honorees site (standalone)
-# Reads links.csv (one listing URL per line), paginates via /offset=N, collects all
-# individual book page links (#!/.../p/ID/category=ID)
-python src/author_crawler/bea_crawl.py --output data/inputs/bea_authors.csv
-# Use a custom links file
-python src/author_crawler/bea_crawl.py --links-csv links.csv --output data/inputs/bea_authors.csv
-
-# Scrape author name, title, and category from the Independent Press Award (standalone)
-# Covers 2017–2022 winners and distinguished favorites; outputs two separate CSVs
-# each with year, category, title, author columns (NOT pipeline URL collectors)
-python src/author_crawler/ipa_crawl.py
-python src/author_crawler/ipa_crawl.py \
-    --winners-output data/inputs/ipa_winners.csv \
-    --distinguished-output data/inputs/ipa_distinguished.csv
-
-# Scrape author website URLs from NAIWE book review pages (standalone)
-# Reads a list of review page URLs, extracts the "Author: [Name](URL)" link from each
-# Amazon and social media links are automatically filtered out
-python src/author_crawler/naiwe_crawl.py --input data/inputs/naiwe_authors.csv --output data/inputs/naiwe_out.csv
-
-# Run all tests
-python -m pytest tests/
-
-# Run a single test file or test case
-python -m pytest tests/unit/test_crawl.py
-python -m pytest tests/unit/test_crawl.py::TestCrawl::test_crawl_stores_markdown_in_db
+# Award scrapers — each is standalone; run with --help for its flags
+python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pageturner_authors.csv
 ```
-
-Env vars required: `OPENROUTER_API_KEY` (set in `.env`, loaded by `python-dotenv`).
 
 ## Architecture
 
-Four-stage pipeline: a CSV of author website URLs goes in, a CSV of contact information (emails + contact form links) comes out. All inter-stage state lives in a single SQLite DB (`data/pipeline.db`) — there are no intermediate file directories.
+**Entry point** — `pipeline.py` (run via `__main__.py`). argparse CLI; `_COMMANDS` dict maps subcommand → `cmd_*`. Arguments are parsed before `_configure_logging()` and `init_db()`, so `--help` creates no files. `_preflight()` runs `analyze.check_llm()` and/or `crawl.check_browser()` before `run`, `crawl` and `analyze`. Ctrl-C exits 130. Logging goes to `logs/pipeline.log` only; user-facing text uses `print()`.
 
-**Stages (in order):**
+**Stages**
 
-1. **Ingest** (`ingest.py`) — reads the first column of `data/inputs/authors.csv` and upserts each URL. Each ingest run computes one new `batch_id` (`MAX(batch_id)+1`) and stamps it onto **every** URL in the input file — both newly inserted rows and pre-existing ones (via `ON CONFLICT(url) DO UPDATE`). Crawl/analyze progress is never touched; only `batch_id`/`updated_at` move, so the most recent ingestion always equals exactly the URLs named in the latest input file.
+1. `ingest.py` — reads column 0 of the CSV. Row 1 is treated as a header if it is a known header word *or* doesn't parse as `scheme://netloc`. URLs on `BLOCKED_DOMAINS` (config) are skipped via `utils.is_blocked_url`. Each run computes `batch_id = MAX(batch_id)+1` and stamps it on **every** URL in the file — new and pre-existing — via `INSERT … ON CONFLICT(url) DO UPDATE SET batch_id`. Crawl/analyze columns are never touched by ingest. URLs are stored **verbatim** (no normalization).
+2. `crawl.py` — one shared `AsyncWebCrawler`, one `asyncio.Semaphore(CRAWL_CONCURRENCY)`, one task per `pending` row, drained with `as_completed`. Per site: fetch the root with `crawler.arun()`, then fetch up to `CRAWL_MAX_PAGES-1` **same-host** internal links whose path or anchor text matches `CRAWL_KEYWORDS` (`contact`, `email`), sequentially inside the same semaphore slot. Markdown is joined with `\n\n` and stored in `authors.markdown`. There is no `BestFirstCrawlingStrategy` (removed in `4382e5c`) and no deep-crawl beyond one hop.
+3. `analyze.py` — rows where `crawl_status='crawled' AND analyze_status='pending'`. Token-counts with tiktoken (`cl100k_base`); `< 20` tokens → `skipped`; `> LLM_TOKEN_LIMIT` (16 000) → **truncated** from the bottom, not skipped. `build_request()` is the one definition of the request (used by the stage, the preflight and `debug-analyze`). Calls `AsyncOpenAI(base_url=OPENROUTER_BASE_URL)` with `response_format={"type":"json_object"}` and `extra_body={"reasoning":{"effort":"low"}}`. Retries `RateLimitError/APITimeoutError/InternalServerError/APIConnectionError` up to 6 attempts (exponential, stretched to `Retry-After`, capped at 60 s; SDK retries are off). HTTP 401/402/404 raise `StageAbort`: the stage stops, returns 1, and unprocessed rows stay `pending`. Any other error marks the row `failed`. Parses JSON with a fallback that extracts the first `{…}` block. Writes `emails`/`contact_links` as `"; "`-joined strings.
+4. `export.py` — `analyze_status='done'` rows, scoped to `batch_id = MAX(batch_id)` unless `--all`. Always overwrites `data/outputs/export.csv` with columns `url,emails,contact_links`. Re-filters `contact_links` through `is_blocked_url`. `dump_markdown(url=None)` writes `data/outputs/md_dumps/{md5(url)[:12]}.md`.
 
-2. **Crawl** (`crawl.py`) — reads `crawl_status='pending'` rows, concurrently deep-crawls each site using `crawl4ai`'s `BestFirstCrawlingStrategy` with `KeywordRelevanceScorer` (keywords: `contact`, `email`), bounded by `asyncio.Semaphore(CRAWL_CONCURRENCY)`. Uses `asyncio.as_completed` for streaming. Writes combined per-author Markdown as a TEXT column directly to the DB row. DB writes are sequential in the main coroutine to avoid write contention.
+**DB** — `db.py`. Single `authors` table: `url` PK; `crawl_status`, `markdown`, `crawl_error`; `analyze_status`, `analyze_error`, `emails`, `contact_links`; `batch_id`; `created_at`, `updated_at`. `get_conn()` is the only access point (WAL, `row_factory=sqlite3.Row`, commit on clean exit / rollback on exception, new connection per call). `init_db()` is idempotent and migrates pre-`batch_id` DBs by adding the column and setting legacy rows to batch 0. There is no schema-version table.
 
-3. **Analyze** (`analyze.py`) — reads rows where `crawl_status='crawled' AND analyze_status='pending'`, sends Markdown to the LLM via `AsyncOpenAI` pointed at OpenRouter's base URL. Bounded by `asyncio.Semaphore(LLM_CONCURRENCY)`. Writes `emails` and `contact_links` as semicolon-separated strings back to the DB. Status transitions: `pending → done | failed | skipped` (skipped if token count exceeds `LLM_TOKEN_LIMIT`).
+**Config** — `config.py`. Paths, `CRAWL_*`, `LLM_*`, `BLOCKED_DOMAINS`. Pure constants; not env-overridable except `OPENROUTER_BASE_URL` (read in `analyze.py`). Live values: `CRAWL_CONCURRENCY=10`, `CRAWL_MAX_PAGES=8`, `LLM_MODEL="openai/gpt-oss-20b"`, `LLM_MAX_TOKENS=1_000`, `LLM_CONCURRENCY=10`, `LLM_TOKEN_LIMIT=16_000`. `CRAWL_MAX_DEPTH` and `CRAWL_KEYWORD_WEIGHT` are defined but **unused** (leftovers).
 
-4. **Export** (`export.py`) — reads `analyze_status='done'` rows and writes a fresh CSV (always write mode, never append) to `data/outputs/export.csv` with three columns: `url`, `emails`, `contact_links`. By default it scopes to the most recent ingestion (`batch_id = (SELECT MAX(batch_id) ...)`); `export(all_batches=True)` (CLI `--all`/`-a`, also accepted by `run`) exports every analyzed row across all ingestions. Also provides `dump_markdown(url=None)` to reconstruct `.md` files from DB on demand, written to `data/outputs/md_dumps/{md5(url)[:12]}.md`.
+**`utils.py`** — `is_blocked_url(url)`: true if the host (minus `www.`) is in or under a `BLOCKED_DOMAINS` entry.
 
-**Entry point** (`pipeline.py`) — single CLI tying all stages together. Commands: `ingest`, `crawl`, `analyze`, `export`, `run` (all four in sequence), `status` (per-stage row counts), `dump-md`. Calls `init_db()` at startup (idempotent). Logging goes to `logs/pipeline.log` (file only); user-facing progress uses `print()`.
+## Invariants and gotchas
 
-**DB schema** (`db.py`) — single `authors` table, `url` as PRIMARY KEY. `crawl_status` and `analyze_status` columns are the only inter-stage communication. Additional columns: `markdown` (TEXT), `crawl_error`, `analyze_error`, `emails`, `contact_links` (semicolons), `batch_id` (INTEGER — the ingestion run that last claimed this URL; export scopes to the latest), `created_at`, `updated_at`. `get_conn()` is the sole DB access point (WAL mode, `row_factory=sqlite3.Row`, auto-commit/rollback context manager). `init_db()` is safe to call on every startup and migrates pre-`batch_id` databases (adds the column, folds legacy rows into batch 0).
-
-**Config** (`config.py`) — all paths and tunable parameters in one place, no logic. Imported as `from config import ...` (bare module name), so all stage scripts must be run with `src/author_crawler/` on `sys.path` — the `pipeline.py` entry point handles this automatically. Crawl settings (`CRAWL_CONCURRENCY`, `CRAWL_MAX_DEPTH`, `CRAWL_MAX_PAGES`, `CRAWL_KEYWORDS`, `CRAWL_KEYWORD_WEIGHT`) and LLM settings (`LLM_MODEL`, `LLM_MAX_TOKENS`, `LLM_CONCURRENCY`, `LLM_TOKEN_LIMIT`) live here.
-
-**`awards_crawl.py`** is a standalone scraper for the National Indie Excellence Awards finalist pages. It is not part of the main pipeline.
-
-**`mca_store_crawl.py`** is a standalone two-phase scraper for the Mom's Choice Awards store. Phase 1 collects all product page URLs from the category listing (tries a single bulk `?limit=1000` request first, falls back to pagination). Phase 2 fetches each product page concurrently and extracts the `Website:` field using BeautifulSoup. Outputs a single-column `author_website_url` CSV to feed into the pipeline.
-
-**`bookfest_crawl.py`** is a standalone two-phase scraper for The Book Fest (`thebookfest.com`). Phase 1 iterates all season listing pages (`books-{spring|fall}-{year}/`) from `--start-year` down to `--end-year`, paginating each until a 404 or empty page. Phase 2 fetches each book detail page concurrently and extracts the "Author's Website" link (identified by link text; books without a valid external href are skipped). Outputs a two-column CSV (`author_website_url`, `bookfest_book_url`) — pipeline reads the first column only.
-
-**`ibpa_crawl.py`** is a standalone single-phase scraper for the IBPA Book Awards (`ibpabookaward.org`). Reads `categories.csv` (Category, URL columns) and for each category page extracts all "Click to Purchase" links that point to external author or publisher sites. Amazon, social media, and other non-author domains are filtered out. Outputs a two-column CSV (`author_website_url`, `ibpa_category_url`) — pipeline reads the first column only.
-
-**`bea_crawl.py`** is a standalone single-phase scraper for the Book Excellence Awards honorees site (`honorees.bookexcellenceawards.com`). Reads `links.csv` (one listing URL per line) and paginates through each using `/offset=N` URLs. The offset step is auto-detected from the first page. Content is JS-rendered (hash-based SPA), so crawl4ai uses a 3-second post-load delay to allow the SPA to render. Outputs a single-column CSV (`book_url`) of individual book honoree page URLs — pipeline reads the first column.
-
-**`ipa_crawl.py`** is a standalone **data extraction** script (not a URL collector) for the Independent Press Award (`independentpressaward.com`). Scrapes 12 pages (winners + distinguished favorites for 2017–2022) and extracts structured book records — author name, title, category — anchored on the "by [Author]" attribution line in the markdown output. Outputs two CSVs: `ipa_winners.csv` and `ipa_distinguished.csv`, each with columns `year, category, title, author`.
-
-**`naiwe_crawl.py`** is a standalone single-phase scraper for NAIWE book review pages (`news.naiwe.org`). Reads a list of review page URLs (one per line or single-column CSV), fetches each page, and extracts the author's website from the `Author: [Name](URL)` link present in every review. Amazon, social media, and naiwe.com URLs are filtered out. Outputs a single-column CSV (`author_website_url`) to feed into the pipeline.
+- **Imports are package-relative** (`from .config import …`). Install with `pip install -e .`; tests work without it (`pythonpath` in `pyproject.toml`). `config.PROJECT_ROOT` is derived from the source path, so a non-editable install would put `data/` in the wrong place.
+- **`.env` is loaded once at import of `analyze.py`** (`load_dotenv(PROJECT_ROOT / ".env")`). Only `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` are read.
+- **DB writes happen only in the main coroutine** after each `as_completed` yield, in both async stages. Keep it that way; worker coroutines return tuples, they never open connections.
+- **Exit codes**: `crawl` and `analyze` return 1 when there was work and none of it succeeded, which makes `run` stop. So `run` right after `retry` can stop at crawl if every retried site is still dead; run `analyze` and `export` directly then.
+- **`reset` destroys data** (markdown, emails, links) for every row in every batch. It asks first; `--yes` skips. `--hard` backs up to `data/backups/`.
+- **crawl4ai prints to the terminal** — `BrowserConfig()` and `CrawlerRunConfig()` default `verbose=True`, and crawl4ai's logger bypasses Python `logging`. The crawl stage is noisy despite the "terminal stays clean" comment in `pipeline.py`.
+- **`crawl.py` never logs.** `logs/pipeline.log` is mostly `httpx` INFO lines from the analyze stage.
+- **Crawl failures all read `"No successful pages returned"`** — `root.error_message` is discarded.
+- **Same-host check is strict** (`parsed.netloc != base_host`): sites that redirect between `example.com` and `www.example.com` may get no sub-pages crawled. See roadmap item 1.
+- **`batch_id` means "the last input file that named this URL."** Re-ingesting an old CSV pulls its URLs into the newest batch. There is no record of which award site a URL came from.
+- **Separator mismatch**: analyze joins with `"; "`, export splits on `";"`. Works because `urlsplit` strips leading whitespace on Python ≥ 3.11.
+- **Dependencies are pinned** in `pyproject.toml`; there is no `requirements.txt`.
+- The `new-award-scraper` skill (`.claude/skills/`) still has a wrong `arun` example and pagination pattern; see roadmap item 4.
 
 ## Testing
 
-Tests use `unittest` with `patch.object(db, "DB_PATH", tmp_path)` to redirect all DB access to a temp file — every test that touches the DB must apply this patch. Integration test fixtures (`AUTHOR_URLS`, `make_authors_csv`) live in `tests/integration/__init__.py`.
+`unittest`-style classes run by pytest. Every DB-touching test does `patch.object(db, "DB_PATH", tmp_path / "x.db")` then `db.init_db()` — patch `db.DB_PATH`, not `config.DB_PATH`. crawl4ai and openai are replaced with fakes at the module attribute (`patch.object(crawl, "AsyncWebCrawler", Fake)`, `patch.object(analyze, "AsyncOpenAI", fake_cls)`). `tests/conftest.py` overrides the API key and base URL so no test can reach OpenRouter; tests that call `cmd_run` must fake or patch the preflight. Integration fixtures (`AUTHOR_URLS`, `make_authors_csv`) are in `tests/integration/__init__.py`. Nothing tests the award scrapers or the crawl-failure details.
 
-The `scripts/` directory contains pre-refactor file-based scripts and is not part of the current pipeline.
+## Data on disk
+
+`data/pipeline.db` holds the only copy of the last real run (369 rows, 2026-06-25). Don't delete it. `data/` inputs, outputs and the DB, and `logs/`, are gitignored. `data/inputs/authors.csv` currently contains IBPA scraper output, not a hand-made list.
 
 ## Preferences
-* Use python3 instead of python when running or showing me any bash commands.
+
+- Use `python3`, not `python`, in any command you run or show.
+- Don't commit `data/` or `.env`.
