@@ -2,6 +2,8 @@ import csv
 import hashlib
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,151 +11,118 @@ from author_crawler import db
 from author_crawler import export
 
 
+COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note"]
+
+
 class TestExport(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.tmp = Path(self._tmp.name)
-        self.db_path = self.tmp / "test.db"
-        self.csv_path = self.tmp / "export.csv"
-        with patch.object(db, "DB_PATH", self.db_path):
-            db.init_db()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.csv_path = tmp / "export.csv"
+        for p in (patch.object(db, "DB_PATH", tmp / "test.db"),
+                  patch.object(export, "AUTHORS_CONTACTS_CSV", self.csv_path)):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init_db()
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def _insert(self, url="https://a.test/", **columns):
+        row = {"url": url, "crawl_status": "crawled", "analyze_status": "done", "batch_id": 1,
+               "author_emails": "", "rep_emails": "", "check_emails": "", "contact_links": "",
+               "page_status": "ok", **columns}
+        with db.get_conn() as conn:
+            conn.execute(
+                f"INSERT INTO authors ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()),
+            )
 
-    def _insert_row(self, url, analyze_status="done", emails="", contact_links="",
-                    crawl_status="crawled", markdown=None, batch_id=1):
-        with patch.object(db, "DB_PATH", self.db_path):
-            with db.get_conn() as conn:
-                conn.execute(
-                    """INSERT INTO authors
-                           (url, crawl_status, analyze_status, emails, contact_links, markdown, batch_id)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (url, crawl_status, analyze_status, emails, contact_links, markdown, batch_id),
-                )
-
-    def _run_export(self, all_batches=False):
-        with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(export, "AUTHORS_CONTACTS_CSV", self.csv_path):
-            return export.export(all_batches=all_batches)
-
-    def test_writes_header_row(self):
-        self._insert_row("https://example.com/", emails="a@b.com")
-        self._run_export()
+    def _export(self, **kwargs):
+        with redirect_stdout(StringIO()):
+            self.assertEqual(export.export(**kwargs), 0)
         with self.csv_path.open() as f:
-            header = next(csv.reader(f))
-        self.assertEqual(header, ["url", "emails", "contact_links"])
+            return list(csv.DictReader(f))
 
-    def test_writes_correct_data(self):
-        self._insert_row("https://example.com/", emails="a@b.com",
-                         contact_links="https://example.com/contact")
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["url"], "https://example.com/")
-        self.assertEqual(rows[0]["emails"], "a@b.com")
-        self.assertEqual(rows[0]["contact_links"], "https://example.com/contact")
+    def _one(self, **columns):
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM authors")
+        self._insert(**columns)
+        (row,) = self._export()
+        return row
 
-    def test_only_done_rows_exported(self):
-        self._insert_row("https://done.com/", analyze_status="done", emails="d@b.com")
-        self._insert_row("https://failed.com/", analyze_status="failed")
-        self._insert_row("https://pending.com/", analyze_status="pending")
-        self._insert_row("https://skipped.com/", analyze_status="skipped")
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["url"], "https://done.com/")
+    def test_columns(self):
+        self.assertEqual(list(self._one()), COLUMNS)
 
-    def test_fresh_write_does_not_append(self):
-        self._insert_row("https://a.com/", emails="a@b.com")
-        self._run_export()
-        self._run_export()  # second run on identical data
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 1)
+    def test_emails_stay_in_their_own_columns(self):
+        row = self._one(author_emails="a@b.test; c@d.test", rep_emails="sam@agency.test",
+                        check_emails="x@y.test", contact_links="https://a.test/contact")
+        self.assertEqual(row["status"], "ok")
+        self.assertEqual(row["author_emails"], "a@b.test; c@d.test")
+        self.assertEqual(row["rep_emails"], "sam@agency.test")
+        self.assertEqual(row["check_emails"], "x@y.test")
+        self.assertIn("not for bulk", row["note"])
 
-    def test_no_done_rows_returns_zero_and_no_file(self):
-        self._insert_row("https://failed.com/", analyze_status="failed")
-        result = self._run_export()
-        self.assertEqual(result, 0)
+    def test_status(self):
+        link = "https://a.test/contact"
+        cases = [
+            ("ok", dict(author_emails="a@b.test")),
+            ("ok", dict(rep_emails="a@b.test")),
+            ("ok", dict(author_emails="a@b.test", crawl_error="blocked: https://a.test/contact")),
+            ("check by hand", dict(check_emails="a@b.test", contact_links=link)),
+            ("check by hand", dict(crawl_status="failed", crawl_error="blocked: x", analyze_status="pending")),
+            ("check by hand", dict(crawl_status="pending", analyze_status="pending")),
+            ("check by hand", dict(analyze_status="failed", analyze_error="refused: cyber")),
+            ("check by hand", dict(analyze_status="skipped", analyze_error="too short")),
+            ("check by hand", dict(author_emails=None)),
+            ("form only", dict(contact_links=link)),
+            ("check by hand", dict(page_status="blocked")),
+            ("check by hand", dict(crawl_error="blocked: https://a.test/contact")),
+            ("check by hand", dict(contact_links="https://facebook.com/a", page_status="parked")),
+            ("nothing found", dict()),
+            ("nothing found", dict(page_status=None)),
+        ]
+        for expected, columns in cases:
+            with self.subTest(columns):
+                row = self._one(**columns)
+                self.assertEqual(row["status"], expected)
+                if expected == "check by hand":
+                    self.assertTrue(row["note"])  # always says why
+
+    def test_notes_carry_the_reason(self):
+        self.assertIn("blocked: x", self._one(crawl_status="failed", crawl_error="blocked: x")["note"])
+        self.assertIn("refused", self._one(analyze_status="failed", analyze_error="refused: cyber")["note"])
+        self.assertIn("parked", self._one(page_status="parked")["note"])
+        self.assertEqual(self._one(author_emails="a@b.test")["note"], "")
+
+    def test_note_says_where_the_email_was(self):
+        row = self._one(author_emails="a@b.test", email_pages="https://a.test/; https://a.test/contact")
+        self.assertEqual(row["note"], "from https://a.test/; from https://a.test/contact")
+
+    def test_every_site_gets_a_row(self):
+        for n, status in enumerate(("done", "failed", "pending", "skipped")):
+            self._insert(f"https://{n}.test/", analyze_status=status)
+        self._insert("https://dead.test/", crawl_status="failed", analyze_status="pending")
+        self.assertEqual(len(self._export()), 5)
+
+    def test_no_rows_writes_no_file(self):
+        with redirect_stdout(StringIO()):
+            self.assertEqual(export.export(), 0)
         self.assertFalse(self.csv_path.exists())
 
-    def test_null_fields_become_empty_string(self):
-        self._insert_row("https://example.com/", emails=None, contact_links=None)
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(rows[0]["emails"], "")
-        self.assertEqual(rows[0]["contact_links"], "")
+    def test_rewrites_instead_of_appending(self):
+        self._insert()
+        self._export()
+        self.assertEqual(len(self._export()), 1)
 
-    def test_multiple_rows_all_exported(self):
-        for i in range(3):
-            self._insert_row(f"https://author{i}.com/", emails=f"a{i}@b.com")
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 3)
-
-    def test_default_exports_only_latest_batch(self):
-        self._insert_row("https://old.com/", emails="o@b.com", batch_id=1)
-        self._insert_row("https://new.com/", emails="n@b.com", batch_id=2)
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["url"], "https://new.com/")
-
-    def test_all_batches_exports_every_done_row(self):
-        self._insert_row("https://old.com/", emails="o@b.com", batch_id=1)
-        self._insert_row("https://new.com/", emails="n@b.com", batch_id=2)
-        self._run_export(all_batches=True)
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual({r["url"] for r in rows},
-                         {"https://old.com/", "https://new.com/"})
-
-    def test_latest_batch_still_filters_by_status(self):
-        # A failed row in the latest batch must not be exported.
-        self._insert_row("https://done.com/", analyze_status="done", batch_id=3)
-        self._insert_row("https://failed.com/", analyze_status="failed", batch_id=3)
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["url"], "https://done.com/")
+    def test_latest_batch_by_default_all_on_request(self):
+        self._insert("https://old.test/", batch_id=1)
+        self._insert("https://new.test/", batch_id=2)
+        self.assertEqual([r["url"] for r in self._export()], ["https://new.test/"])
+        self.assertEqual(len(self._export(all_batches=True)), 2)
 
     def test_blocked_contact_links_are_stripped(self):
-        self._insert_row(
-            "https://example.com/",
-            emails="a@b.com",
-            contact_links="https://example.com/contact;https://www.amazon.com/dp/B001;https://facebook.com/page",
-        )
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(rows[0]["contact_links"], "https://example.com/contact")
-
-    def test_all_contact_links_blocked_yields_empty(self):
-        self._insert_row(
-            "https://example.com/",
-            contact_links="https://instagram.com/author;https://twitter.com/author",
-        )
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(rows[0]["contact_links"], "")
-
-    def test_amazon_shortener_links_stripped(self):
-        self._insert_row(
-            "https://example.com/",
-            contact_links="https://amzn.to/abc;https://a.co/xyz;https://example.com/contact",
-        )
-        self._run_export()
-        with self.csv_path.open() as f:
-            rows = list(csv.DictReader(f))
-        self.assertEqual(rows[0]["contact_links"], "https://example.com/contact")
+        row = self._one(contact_links="https://a.test/contact; https://www.amazon.com/dp/1; "
+                                      "https://a.co/x;https://a.test/form")
+        self.assertEqual(row["contact_links"], "https://a.test/contact; https://a.test/form")
 
 
 class TestDumpMarkdown(unittest.TestCase):

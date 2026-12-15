@@ -8,10 +8,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from author_crawler import analyze
+from author_crawler import crawl as crawl_mod
 from author_crawler import db
 from author_crawler import export
 from author_crawler import ingest as ingest_mod
 from author_crawler import pipeline
+from tests.fakes import create_of, fake_anthropic
 
 
 class TestBuildParser(unittest.TestCase):
@@ -153,6 +155,9 @@ class TestCmdRunInputRouting(unittest.TestCase):
         async def fake_analyze(concurrency=None):
             return 0
 
+        async def fake_rescan(concurrency=None):
+            return 0
+
         def fake_export(all_batches=False):
             return 0
 
@@ -164,6 +169,7 @@ class TestCmdRunInputRouting(unittest.TestCase):
         from author_crawler import export as export_mod
         with patch.object(ingest_mod, "ingest", fake_ingest), \
              patch.object(crawl_mod, "crawl", fake_crawl), \
+             patch.object(crawl_mod, "rescan", fake_rescan), \
              patch.object(analyze_mod, "analyze", fake_analyze), \
              patch.object(export_mod, "export", fake_export), \
              patch.object(pipeline, "_preflight", return_value=True):
@@ -292,7 +298,7 @@ class _TempDbCase(unittest.TestCase):
     def _insert(self, url, crawl_status="crawled", analyze_status="done"):
         with db.get_conn() as conn:
             conn.execute(
-                """INSERT INTO authors (url, crawl_status, analyze_status, markdown, emails)
+                """INSERT INTO authors (url, crawl_status, analyze_status, markdown, author_emails)
                    VALUES (?, ?, ?, 'page', 'a@b.com')""",
                 (url, crawl_status, analyze_status),
             )
@@ -322,7 +328,9 @@ class TestReset(_TempDbCase):
         self._insert("https://a.com/")
         code, _ = self._main("reset", "--yes")
         self.assertEqual(code, 0)
-        self.assertIsNone(self._rows()["https://a.com/"]["markdown"])
+        row = self._rows()["https://a.com/"]
+        self.assertIsNone(row["markdown"])
+        self.assertIsNone(row["author_emails"])
 
     def test_refuses_without_terminal_or_yes(self):
         self._insert("https://a.com/")
@@ -357,22 +365,88 @@ class TestRetry(_TempDbCase):
         self.assertEqual(rows["https://crawl-failed.com/"]["crawl_status"], "pending")
         self.assertEqual(rows["https://llm-failed.com/"]["analyze_status"], "pending")
         self.assertEqual(rows["https://skipped.com/"]["analyze_status"], "pending")
-        self.assertEqual(rows["https://done.com/"]["emails"], "a@b.com")
+        # Earlier results stay until new ones replace them.
+        for url in ("https://done.com/", "https://llm-failed.com/"):
+            self.assertEqual(rows[url]["author_emails"], "a@b.com")
+
+    def test_crawl_also_takes_sites_whose_contact_page_failed(self):
+        with db.get_conn() as conn:
+            conn.execute("UPDATE authors SET crawl_error = 'blocked: x' WHERE url = 'https://done.com/'")
+            conn.execute("""INSERT INTO authors (url, crawl_status, analyze_status, crawl_error, markdown, contact_links)
+                            VALUES ('https://blocked-contact.com/', 'crawled', 'done', 'blocked: x', 'page', 'l')""")
+        self._main("retry", "--crawl")
+        rows = self._rows()
+        self.assertEqual(rows["https://blocked-contact.com/"]["crawl_status"], "pending")
+        self.assertEqual(rows["https://blocked-contact.com/"]["contact_links"], "l")
+        # Has an email already, so it isn't worth another crawl.
+        self.assertEqual(rows["https://done.com/"]["crawl_status"], "crawled")
 
     def test_analyze_only(self):
         self._main("retry", "--analyze")
         self.assertEqual(self._rows()["https://crawl-failed.com/"]["crawl_status"], "failed")
 
 
+class TestRunOrder(_TempDbCase):
+    """What cmd_run does with each stage's result."""
+
+    def _run(self, ingest=0, crawl=0, analyze_codes=(0, 0), rescan=0):
+        calls, codes = [], list(analyze_codes)
+
+        def stage(name, result):
+            def record(*_a, **_k):
+                calls.append(name)
+                if isinstance(result, BaseException):
+                    raise result
+                return result
+            return record
+
+        def analyze_stage(*_a, **_k):
+            calls.append("analyze")
+            return codes.pop(0)
+
+        with patch.object(pipeline, "_preflight", return_value=True), \
+             patch.object(ingest_mod, "ingest", stage("ingest", ingest)), \
+             patch.object(crawl_mod, "crawl", AsyncMock(side_effect=stage("crawl", crawl))), \
+             patch.object(crawl_mod, "rescan", AsyncMock(side_effect=stage("rescan", rescan))), \
+             patch.object(analyze, "analyze", AsyncMock(side_effect=analyze_stage)), \
+             patch.object(export, "export", stage("export", 0)):
+            code, _ = self._main("run")
+        return code, calls
+
+    def test_second_analysis_only_after_a_rescan_found_something(self):
+        self.assertEqual(self._run(), (0, ["ingest", "crawl", "analyze", "rescan", "export"]))
+        self.assertEqual(self._run(rescan=2),
+                         (0, ["ingest", "crawl", "analyze", "rescan", "analyze", "export"]))
+
+    def test_exports_the_reasons_when_every_site_failed(self):
+        for failed in ({"crawl": 1}, {"analyze_codes": (1, 0)}):
+            code, calls = self._run(**failed)
+            self.assertEqual((code, calls[-1]), (1, "export"))
+
+    def test_bad_key_midway_stops_before_export(self):
+        for kwargs in ({"analyze_codes": (analyze.ABORTED,)},
+                       {"analyze_codes": (0, analyze.ABORTED), "rescan": 1}):
+            code, calls = self._run(**kwargs)
+            self.assertEqual(code, 1)
+            self.assertNotIn("export", calls)
+
+    def test_failed_ingest_stops_the_run(self):
+        self.assertEqual(self._run(ingest=1), (1, ["ingest"]))
+
+    def test_failed_rescan_does_not_stop_the_run(self):
+        code, calls = self._run(rescan=RuntimeError("browser died"))
+        self.assertEqual((code, calls[-1]), (0, "export"))
+
+
 class TestDebugAnalyze(_TempDbCase):
     def test_sends_the_same_request_as_analyze(self):
         self._insert("https://a.com/")
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock()
-        with patch.object(analyze, "make_client", return_value=client):
-            code, _ = self._main("debug-analyze", "https://a.com/")
+        fake = fake_anthropic("raw reply")
+        with patch.object(analyze, "AsyncAnthropic", fake):
+            code, out = self._main("debug-analyze", "https://a.com/")
         self.assertEqual(code, 0)
-        client.chat.completions.create.assert_awaited_once_with(**analyze.build_request("page"))
+        self.assertIn("raw reply", out)
+        create_of(fake).assert_awaited_once_with(**analyze.build_request("page"))
 
 
 class TestMain(_TempDbCase):

@@ -4,7 +4,9 @@ Guidance for Claude Code when working in this repository. This file describes **
 
 ## What this is
 
-A four-stage CLI pipeline: a CSV of author-website URLs → headless-browser crawl (crawl4ai/Playwright) → LLM extraction of emails and contact-form links (OpenRouter via the `openai` SDK) → CSV of contacts. All inter-stage state is one SQLite table (`data/pipeline.db`); every stage is resumable because it only picks up rows in the status it expects.
+A four-stage CLI pipeline: a CSV of author-website URLs → headless-browser crawl (crawl4ai/Playwright) → extraction of emails and contact links with Claude Haiku 5.5 (`anthropic` SDK) → CSV of contacts. All inter-stage state is one SQLite table (`data/pipeline.db`); every stage is resumable because it only picks up rows in the status it expects.
+
+**Outreach goes out in bulk, so a wrong email is worse than a missed one.** When a change trades recall against precision, choose precision.
 
 Six standalone scraper scripts (`src/author_crawler/scrapers/*_crawl.py`) each scrape one book-award website to *produce* the input CSV. They are not wired into the pipeline.
 
@@ -13,7 +15,7 @@ Six standalone scraper scripts (`src/author_crawler/scrapers/*_crawl.py`) each s
 ```bash
 pip install -e ".[dev]"
 crawl4ai-setup                                  # one-time: installs Playwright Chromium
-cp .env.example .env                            # then set OPENROUTER_API_KEY
+cp .env.example .env                            # then set ANTHROPIC_API_KEY
 
 # Full pipeline (default input: data/inputs/authors.csv)
 python3 -m author_crawler run [--input FILE] [--all] [--concurrency N]
@@ -26,7 +28,7 @@ python3 -m author_crawler export [--all]        # default: latest ingestion only
 
 # Inspection / recovery
 python3 -m author_crawler status
-python3 -m author_crawler retry [--crawl] [--analyze]   # failed/skipped rows → pending
+python3 -m author_crawler retry [--crawl] [--analyze]   # failed/skipped rows, and sites without an email whose contact page failed → pending
 python3 -m author_crawler dump-md [URL]         # markdown → data/outputs/md_dumps/
 python3 -m author_crawler debug-analyze URL     # send the same request analyze sends, print raw reply
 python3 -m author_crawler reset [--yes]         # DESTRUCTIVE: wipes markdown + results, all rows → pending
@@ -42,44 +44,49 @@ python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pagetur
 
 ## Architecture
 
-**Entry point** — `pipeline.py` (run via `__main__.py`). argparse CLI; `_COMMANDS` dict maps subcommand → `cmd_*`. Arguments are parsed before `_configure_logging()` and `init_db()`, so `--help` creates no files. `_preflight()` runs `analyze.check_llm()` and/or `crawl.check_browser()` before `run`, `crawl` and `analyze`. Ctrl-C exits 130. Logging goes to `logs/pipeline.log` only; user-facing text uses `print()`.
+**Entry point** — `pipeline.py` (run via `__main__.py`). `cmd_run` is ingest → crawl → analyze → rescan → analyze again if the rescan gained a page → export. argparse CLI; `_COMMANDS` dict maps subcommand → `cmd_*`. Arguments are parsed before `_configure_logging()` and `init_db()`, so `--help` creates no files. `_preflight()` runs `analyze.check_llm()` and/or `crawl.check_browser()` before `run`, `crawl` and `analyze`. Ctrl-C exits 130. Logging goes to `logs/pipeline.log` only; user-facing text uses `print()`.
 
 **Stages**
 
 1. `ingest.py` — reads column 0 of the CSV. Row 1 is treated as a header if it is a known header word *or* doesn't parse as `scheme://netloc`. URLs on `BLOCKED_DOMAINS` (config) are skipped via `utils.is_blocked_url`. Each run computes `batch_id = MAX(batch_id)+1` and stamps it on **every** URL in the file — new and pre-existing — via `INSERT … ON CONFLICT(url) DO UPDATE SET batch_id`. Crawl/analyze columns are never touched by ingest. URLs are stored **verbatim** (no normalization).
-2. `crawl.py` — one shared `AsyncWebCrawler`, one `asyncio.Semaphore(CRAWL_CONCURRENCY)`, one task per `pending` row, drained with `as_completed`. Per site: fetch the root with `crawler.arun()`, then fetch up to `CRAWL_MAX_PAGES-1` **same-host** internal links whose path or anchor text matches `CRAWL_KEYWORDS` (`contact`, `email`), sequentially inside the same semaphore slot. Markdown is joined with `\n\n` and stored in `authors.markdown`. There is no `BestFirstCrawlingStrategy` (removed in `4382e5c`) and no deep-crawl beyond one hop.
-3. `analyze.py` — rows where `crawl_status='crawled' AND analyze_status='pending'`. Token-counts with tiktoken (`cl100k_base`); `< 20` tokens → `skipped`; `> LLM_TOKEN_LIMIT` (16 000) → **truncated** from the bottom, not skipped. `build_request()` is the one definition of the request (used by the stage, the preflight and `debug-analyze`). Calls `AsyncOpenAI(base_url=OPENROUTER_BASE_URL)` with `response_format={"type":"json_object"}` and `extra_body={"reasoning":{"effort":"low"}}`. Retries `RateLimitError/APITimeoutError/InternalServerError/APIConnectionError` up to 6 attempts (exponential, stretched to `Retry-After`, capped at 60 s; SDK retries are off). HTTP 401/402/404 raise `StageAbort`: the stage stops, returns 1, and unprocessed rows stay `pending`. Any other error marks the row `failed`. Parses JSON with a fallback that extracts the first `{…}` block. Writes `emails`/`contact_links` as `"; "`-joined strings.
-4. `export.py` — `analyze_status='done'` rows, scoped to `batch_id = MAX(batch_id)` unless `--all`. Always overwrites `data/outputs/export.csv` with columns `url,emails,contact_links`. Re-filters `contact_links` through `is_blocked_url`. `dump_markdown(url=None)` writes `data/outputs/md_dumps/{md5(url)[:12]}.md`.
+2. `crawl.py` — one shared `AsyncWebCrawler`, one `asyncio.Semaphore(CRAWL_CONCURRENCY)`, one task per `pending` row (`_run_browser`, shared with rescan). Per site: the root page, then up to `CRAWL_MAX_PAGES-1` **same-site** links whose path or anchor text matches `CRAWL_KEYWORDS` (`contact`, `email`), sequentially in the same semaphore slot. "Same site" ignores `www.` and uses the address after redirects. Every page goes through `check_page()`: `blank`, `blocked`, `parked` and `error_page` pages are never stored; blank and blocked ones are loaded once more after `CRAWL_RETRY_DELAY` seconds. A bad root fails the site; a bad sub-page is only noted in `crawl_error`. Each stored page starts with `<!-- page: FINAL_URL -->` (`emails.page_marker`), pages are joined with `\n\n`. There is no `BestFirstCrawlingStrategy` (removed in `4382e5c`).
+   **Rescan** (`rescan()`, part of `run` only) fetches, once per site, the contact page the model named in `contact_page_url` when no email was found. The URL is untrusted model output: it must be on the same site, appear in the stored text and not be stored already.
+3. `analyze.py` — rows where `crawl_status='crawled' AND analyze_status='pending'`. Token-counts with tiktoken (`cl100k_base`, about 30% lower than Claude's count); `< 20` tokens → `skipped`; `> LLM_TOKEN_LIMIT` → **truncated** from the bottom. `build_request()` is the one definition of the request (used by the stage, the preflight and `debug-analyze`): structured output with `RESPONSE_SCHEMA`, effort from `LLM_EFFORT`, no sampling parameters (Haiku 5.5 rejects them). A refusal or a reply cut off at `max_tokens` marks the row `failed`. Retries rate limits, overload, timeouts and connection errors up to 6 attempts (exponential, stretched to `Retry-After`, capped at 60 s; SDK retries are off). HTTP 401/402/404 and spend-limit errors raise `StageAbort`: the stage returns `ABORTED` (2) and unprocessed rows stay `pending`. A 400 or 403 can be one bad page or your own spend limit, so the preflight request is sent to tell which. Provider-specific code is confined to `make_client()`, `build_request()`, `_create_with_retry()` and `_reply_text()`.
+   **`emails.py`** then decides what is safe to send; the model only proposes. An address must be on the page, written plainly or obfuscated (`[at]`, `(dot)`, ` AT `…); otherwise, or if its type is `other`, it goes to `check_emails`. `on_page()` builds a regex from the address instead of rewriting the page. A bare " at " counts only for free-mail domains or with an obfuscated dot, because "visit me at janedoe.com" is not an address.
+4. `export.py` — **every** row with `batch_id = MAX(batch_id)`, or all rows with `--all`, whatever its status. Always overwrites `data/outputs/export.csv` with columns `url,status,author_emails,rep_emails,check_emails,contact_links,note`. `_status()` holds the rules for `ok` / `form only` / `check by hand` / `nothing found`. Re-filters `contact_links` through `is_blocked_url`. `dump_markdown(url=None)` writes `data/outputs/md_dumps/{md5(url)[:12]}.md`.
 
-**DB** — `db.py`. Single `authors` table: `url` PK; `crawl_status`, `markdown`, `crawl_error`; `analyze_status`, `analyze_error`, `emails`, `contact_links`; `batch_id`; `created_at`, `updated_at`. `get_conn()` is the only access point (WAL, `row_factory=sqlite3.Row`, commit on clean exit / rollback on exception, new connection per call). `init_db()` is idempotent and migrates pre-`batch_id` DBs by adding the column and setting legacy rows to batch 0. There is no schema-version table.
+**DB** — `db.py`. Single `authors` table: `url` PK; `crawl_status`, `markdown`, `crawl_error`; `analyze_status`, `analyze_error`, `author_emails`, `rep_emails`, `check_emails`, `contact_links`, `page_status`, `contact_page_url`, `email_pages`; `rescanned`; `batch_id`; `created_at`, `updated_at`. `emails` is the pre-Haiku column and is no longer written or read. `get_conn()` is the only access point (WAL, `row_factory=sqlite3.Row`, commit on clean exit / rollback on exception, new connection per call). `init_db()` is idempotent and adds any column in `_ADDED_COLUMNS` that an older database lacks. There is no schema-version table.
 
-**Config** — `config.py`. Paths, `CRAWL_*`, `LLM_*`, `BLOCKED_DOMAINS`. Pure constants; not env-overridable except `OPENROUTER_BASE_URL` (read in `analyze.py`). Live values: `CRAWL_CONCURRENCY=10`, `CRAWL_MAX_PAGES=8`, `LLM_MODEL="openai/gpt-oss-20b"`, `LLM_MAX_TOKENS=1_000`, `LLM_CONCURRENCY=10`, `LLM_TOKEN_LIMIT=16_000`. `CRAWL_MAX_DEPTH` and `CRAWL_KEYWORD_WEIGHT` are defined but **unused** (leftovers).
+**Config** — `config.py`. Paths, `CRAWL_*`, `LLM_*`, `BLOCKED_DOMAINS` (links), `JUNK_EMAIL_DOMAINS` (placeholders and website builders, dropped), `FREE_MAIL_DOMAINS`. Pure constants; not env-overridable except `ANTHROPIC_BASE_URL` (read in `analyze.py`). `LLM_EFFORT` is `medium` because `low` listed carts and homepages as contact links (tested on 342 sites). `CRAWL_MAX_DEPTH` and `CRAWL_KEYWORD_WEIGHT` are defined but **unused** (leftovers).
 
 **`utils.py`** — `is_blocked_url(url)`: true if the host (minus `www.`) is in or under a `BLOCKED_DOMAINS` entry.
 
 ## Invariants and gotchas
 
 - **Imports are package-relative** (`from .config import …`). Install with `pip install -e .`; tests work without it (`pythonpath` in `pyproject.toml`). `config.PROJECT_ROOT` is derived from the source path, so a non-editable install would put `data/` in the wrong place.
-- **`.env` is loaded once at import of `analyze.py`** (`load_dotenv(PROJECT_ROOT / ".env")`). Only `OPENROUTER_API_KEY` and `OPENROUTER_BASE_URL` are read.
-- **DB writes happen only in the main coroutine** after each `as_completed` yield, in both async stages. Keep it that way; worker coroutines return tuples, they never open connections.
-- **Exit codes**: `crawl` and `analyze` return 1 when there was work and none of it succeeded, which makes `run` stop. So `run` right after `retry` can stop at crawl if every retried site is still dead; run `analyze` and `export` directly then.
+- **`.env` is loaded once at import of `analyze.py`** (`load_dotenv(PROJECT_ROOT / ".env")`). Only `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL` are read. A variable already set in the shell wins over `.env`.
+- **DB writes happen only in the main coroutine** after each `as_completed` yield, in both async stages. Keep it that way; workers return their result, they never open connections.
+- **`author_emails` NULL means "never analyzed by Haiku"; `''` means "nothing found".** Export relies on the difference.
+- **Earlier results survive** a failed re-crawl or re-analysis; only a new successful analysis (or `reset`) replaces them. A successful crawl always sets `analyze_status` back to `pending`.
+- **Exit codes**: `crawl` and `analyze` return 1 when there was work and none of it succeeded. `run` then still exports the reasons and returns 1 at the end. Only a failed preflight, a failed ingest or `ABORTED` stops `run` before export.
 - **`reset` destroys data** (markdown, emails, links) for every row in every batch. It asks first; `--yes` skips. `--hard` backs up to `data/backups/`.
 - **crawl4ai prints to the terminal** — `BrowserConfig()` and `CrawlerRunConfig()` default `verbose=True`, and crawl4ai's logger bypasses Python `logging`. The crawl stage is noisy despite the "terminal stays clean" comment in `pipeline.py`.
-- **`crawl.py` never logs.** `logs/pipeline.log` is mostly `httpx` INFO lines from the analyze stage.
-- **Crawl failures all read `"No successful pages returned"`** — `root.error_message` is discarded.
-- **Same-host check is strict** (`parsed.netloc != base_host`): sites that redirect between `example.com` and `www.example.com` may get no sub-pages crawled. See roadmap item 1.
+- **`crawl.py` never logs.** Its reasons are only in `crawl_error` and the export's `note`.
+- **`result.status_code` is the first hop's status** in crawl4ai, so any redirect reads 301. `check_page()` trusts it only from 400 up; the page text decides.
+- **WordPress.com walls**: "Checking your browser" clears after a few seconds, but is often followed by a "Confirm you are human" page. The crawler stops there on purpose: no CAPTCHA solving, no stealth mode.
+- **`brotli>=1.2` is needed** by the Anthropic SDK; with 1.1 every API call fails as a "Connection error" (after being billed).
 - **`batch_id` means "the last input file that named this URL."** Re-ingesting an old CSV pulls its URLs into the newest batch. There is no record of which award site a URL came from.
-- **Separator mismatch**: analyze joins with `"; "`, export splits on `";"`. Works because `urlsplit` strips leading whitespace on Python ≥ 3.11.
+- **Lists are stored joined with `"; "`** and split on `";"`, so a URL containing `;` would be torn apart.
 - **Dependencies are pinned** in `pyproject.toml`; there is no `requirements.txt`.
 - The `new-award-scraper` skill (`.claude/skills/`) still has a wrong `arun` example and pagination pattern; see roadmap item 4.
 
 ## Testing
 
-`unittest`-style classes run by pytest. Every DB-touching test does `patch.object(db, "DB_PATH", tmp_path / "x.db")` then `db.init_db()` — patch `db.DB_PATH`, not `config.DB_PATH`. crawl4ai and openai are replaced with fakes at the module attribute (`patch.object(crawl, "AsyncWebCrawler", Fake)`, `patch.object(analyze, "AsyncOpenAI", fake_cls)`). `tests/conftest.py` overrides the API key and base URL so no test can reach OpenRouter; tests that call `cmd_run` must fake or patch the preflight. Integration fixtures (`AUTHOR_URLS`, `make_authors_csv`) are in `tests/integration/__init__.py`. Nothing tests the award scrapers or the crawl-failure details.
+`unittest`-style classes run by pytest. Every DB-touching test does `patch.object(db, "DB_PATH", tmp_path / "x.db")` then `db.init_db()` — patch `db.DB_PATH`, not `config.DB_PATH`. crawl4ai and anthropic are replaced with fakes at the module attribute (`patch.object(crawl, "AsyncWebCrawler", Fake)`, `patch.object(analyze, "AsyncAnthropic", fake_cls)`); the Anthropic fakes are in `tests/fakes.py`. `tests/conftest.py` overrides the API key and base URL so no test can spend money; tests that call `cmd_run` must fake or patch the preflight. Integration fixtures (`AUTHOR_URLS`, `make_authors_csv`) are in `tests/integration/__init__.py`. Nothing tests the award scrapers. The repo is public: use made-up addresses in tests, never real ones.
 
 ## Data on disk
 
-`data/pipeline.db` holds the only copy of the last real run (369 rows, 2026-06-25). Don't delete it. `data/` inputs, outputs and the DB, and `logs/`, are gitignored. `data/inputs/authors.csv` currently contains IBPA scraper output, not a hand-made list.
+`data/pipeline.db` holds every run's pages and results. Don't delete it; use a copy for experiments. Rows from before the Haiku switch (June 2026) have been processed and exported; they need no repair or migration. `data/` inputs, outputs and the DB, and `logs/`, are gitignored. `data/inputs/authors.csv` currently contains IBPA scraper output, not a hand-made list.
 
 ## Preferences
 

@@ -1,13 +1,11 @@
 import argparse
 import asyncio
 import csv
-import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from author_crawler import db
 from author_crawler import ingest
@@ -15,17 +13,15 @@ from author_crawler import crawl
 from author_crawler import analyze
 from author_crawler import export
 from author_crawler import pipeline
+from tests.fakes import fake_anthropic, reply
 from tests.integration import AUTHOR_URLS, make_authors_csv
 
 FAKE_MARKDOWN = (
     "Welcome to my author website. For speaking engagements and media inquiries, "
-    "email me at author@example.com or use the contact form at https://example.com/contact. "
+    "email me at jane@janedoe.test or use the contact form at https://janedoe.test/contact. "
     "I write award-winning fiction and non-fiction for readers of all ages. "
 ) * 3
-FAKE_LLM_RESPONSE = json.dumps({
-    "emails": ["author@example.com"],
-    "contact_links": ["https://example.com/contact"],
-})
+FAKE_REPLY = reply([("jane@janedoe.test", "author")], ["https://janedoe.test/contact"])
 
 
 class FakeCrawler:
@@ -34,6 +30,9 @@ class FakeCrawler:
             success=True,
             markdown=FAKE_MARKDOWN,
             links={"internal": [], "external": []},
+            status_code=200,
+            redirected_url=None,
+            error_message="",
         )
 
 
@@ -46,18 +45,6 @@ def _make_crawler_ctx():
         async def __aexit__(self, *_):
             return False
     return FakeCtx
-
-
-def _make_fake_openai():
-    mock_cls = MagicMock()
-    mock_client = MagicMock()
-    mock_cls.return_value = mock_client
-    mock_client.chat.completions.create = AsyncMock(
-        return_value=SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=FAKE_LLM_RESPONSE))]
-        )
-    )
-    return mock_cls
 
 
 class TestFullPipeline(unittest.TestCase):
@@ -102,16 +89,15 @@ class TestFullPipeline(unittest.TestCase):
 
         # ── Stage 3: analyze ──────────────────────────────────────────────────
         with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(analyze, "AsyncOpenAI", _make_fake_openai()), \
-             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+             patch.object(analyze, "AsyncAnthropic", fake_anthropic(FAKE_REPLY)):
             result = asyncio.run(analyze.analyze())
         self.assertEqual(result, 0)
 
         rows = self._all_rows()
         for row in rows:
             self.assertEqual(row["analyze_status"], "done")
-            self.assertIn("author@example.com", row["emails"])
-            self.assertIn("https://example.com/contact", row["contact_links"])
+            self.assertIn("jane@janedoe.test", row["author_emails"])
+            self.assertIn("https://janedoe.test/contact", row["contact_links"])
 
         # ── Stage 4: export ───────────────────────────────────────────────────
         out_csv = self.tmp / "export.csv"
@@ -127,8 +113,8 @@ class TestFullPipeline(unittest.TestCase):
         exported_urls = {r["url"] for r in exported}
         self.assertEqual(exported_urls, set(AUTHOR_URLS))
         for row in exported:
-            self.assertEqual(row["emails"], "author@example.com")
-            self.assertEqual(row["contact_links"], "https://example.com/contact")
+            self.assertEqual(row["author_emails"], "jane@janedoe.test")
+            self.assertEqual(row["contact_links"], "https://janedoe.test/contact")
 
     def test_pipeline_is_resumable(self):
         """Re-running each stage leaves already-processed rows untouched."""
@@ -156,9 +142,8 @@ class TestFullPipeline(unittest.TestCase):
         with patch.object(db, "DB_PATH", self.db_path), \
              patch.object(ingest, "AUTHORS_CSV", self.csv_path), \
              patch.object(crawl, "AsyncWebCrawler", _make_crawler_ctx()), \
-             patch.object(analyze, "AsyncOpenAI", _make_fake_openai()), \
-             patch.object(export, "AUTHORS_CONTACTS_CSV", out_csv), \
-             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+             patch.object(analyze, "AsyncAnthropic", fake_anthropic(FAKE_REPLY)), \
+             patch.object(export, "AUTHORS_CONTACTS_CSV", out_csv):
             result = pipeline.cmd_run(argparse.Namespace(input=None, all=False, concurrency=None))
 
         self.assertEqual(result, 0)
@@ -169,8 +154,8 @@ class TestFullPipeline(unittest.TestCase):
         self.assertEqual(len(exported), len(AUTHOR_URLS))
         for row in exported:
             self.assertIn(row["url"], AUTHOR_URLS)
-            self.assertEqual(row["emails"], "author@example.com")
-            self.assertEqual(row["contact_links"], "https://example.com/contact")
+            self.assertEqual(row["author_emails"], "jane@janedoe.test")
+            self.assertEqual(row["contact_links"], "https://janedoe.test/contact")
 
     def test_cmd_run_aborts_on_stage_failure(self):
         """cmd_run stops and returns non-zero if any stage fails."""

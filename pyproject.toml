@@ -8,7 +8,8 @@ version = "0.1.0"
 description = "Crawl author websites and extract contact information with an LLM"
 requires-python = ">=3.11"
 dependencies = [
-  "openai==1.109.1",
+  "anthropic==2.21.0",
+  "brotli>=1.2",  # the anthropic SDK can't read replies with the 1.1 that crawl4ai allows
   "crawl4ai==0.7.4",
   "tiktoken==0.11.0",
   "python-dotenv==1.1.1",

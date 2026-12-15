@@ -2,14 +2,21 @@
 Export stage.
 
 Two responsibilities:
-1. export()     — write a fresh CSV of successfully analyzed authors.
+1. export()     — write a fresh CSV with one row per site in scope, whatever
+                  happened to it, so nothing silently disappears.
                   Defaults to the most recent ingestion (latest batch_id);
-                  pass all_batches=True to export every analyzed row.
+                  pass all_batches=True to export every site.
 2. dump_markdown() — write markdown from the DB back to disk for inspection.
 
 The CSV is always written fresh (not appended) so re-running export
 never produces duplicates or stale rows.  The URL column is included
 so every row can be traced back to its source.
+
+Each row gets a status that says what to do with it:
+  ok             author_emails / rep_emails can be bulk-sent
+  form only      no email, but a contact form link was found
+  check by hand  a person should look: unverified emails, failed or odd pages
+  nothing found  the page was read and has no contact info
 """
 
 from __future__ import annotations
@@ -26,51 +33,104 @@ from .utils import is_blocked_url
 
 logger = logging.getLogger(__name__)
 
+_COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note"]
+_STATUSES = ["ok", "form only", "check by hand", "nothing found"]
+
 
 # ── CSV export ────────────────────────────────────────────────────────────────
+
+def _join(value: str | None) -> str:
+    """Re-join a stored list with one "; " separator, dropping blanks."""
+    return "; ".join(v.strip() for v in (value or "").split(";") if v.strip())
+
 
 def _filter_links(links_str: str | None) -> str:
     if not links_str:
         return ""
-    return ";".join(l for l in links_str.split(";") if l and not is_blocked_url(l))
+    return "; ".join(
+        l.strip() for l in links_str.split(";") if l.strip() and not is_blocked_url(l.strip())
+    )
+
+
+def _status(row, links: str) -> str:
+    """First matching rule wins. See the module docstring for the meanings."""
+    if row["author_emails"] or row["rep_emails"]:
+        return "ok"
+    if row["check_emails"]:
+        return "check by hand"
+    if row["crawl_status"] != "crawled" or row["analyze_status"] != "done":
+        return "check by hand"
+    if row["author_emails"] is None:
+        return "check by hand"  # analyzed by the old model; its results are not trusted
+    if links:
+        return "form only"
+    if row["crawl_error"] or row["page_status"] not in (None, "", "ok"):
+        return "check by hand"
+    return "nothing found"
+
+
+def _note(row) -> str:
+    """Short reasons a person might want to know, joined with "; "."""
+    notes = []
+    if row["author_emails"] or row["rep_emails"] or row["check_emails"]:
+        notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
+    if row["crawl_error"]:
+        notes.append(row["crawl_error"])
+    if row["analyze_error"]:
+        notes.append(row["analyze_error"])
+    if row["crawl_status"] == "pending":
+        notes.append("not crawled yet")
+    elif row["crawl_status"] == "crawled" and row["analyze_status"] == "pending":
+        notes.append("not analyzed yet")
+    if row["analyze_status"] == "done" and row["author_emails"] is None:
+        notes.append("analyzed before the Haiku switch")
+    if row["page_status"] not in (None, "", "ok"):
+        notes.append(f"page_status: {row['page_status']}")
+    if row["check_emails"]:
+        notes.append("check_emails: not for bulk sending")
+    return "; ".join(notes)
 
 
 def export(all_batches: bool = False) -> int:
+    query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
+                      author_emails, rep_emails, check_emails, contact_links, page_status,
+                      email_pages
+               FROM authors"""
+    if not all_batches:
+        # Scope to the most recent ingestion only.
+        query += " WHERE batch_id = (SELECT MAX(batch_id) FROM authors)"
     with get_conn() as conn:
-        if all_batches:
-            rows = conn.execute(
-                """SELECT url, emails, contact_links
-                   FROM authors
-                   WHERE analyze_status = 'done'"""
-            ).fetchall()
-        else:
-            # Scope to the most recent ingestion only.
-            rows = conn.execute(
-                """SELECT url, emails, contact_links
-                   FROM authors
-                   WHERE analyze_status = 'done'
-                     AND batch_id = (SELECT MAX(batch_id) FROM authors)"""
-            ).fetchall()
+        rows = conn.execute(query + " ORDER BY rowid").fetchall()
 
     scope = "all batches" if all_batches else "latest ingestion"
     if not rows:
-        print(f"No analyzed authors to export ({scope}).")
+        print(f"No authors to export ({scope}).")
         return 0
 
     AUTHORS_CONTACTS_CSV.parent.mkdir(parents=True, exist_ok=True)
 
+    counts = dict.fromkeys(_STATUSES, 0)
     with AUTHORS_CONTACTS_CSV.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["url", "emails", "contact_links"])
+        writer.writerow(_COLUMNS)
         for row in rows:
+            links = _filter_links(row["contact_links"])
+            status = _status(row, links)
+            counts[status] += 1
             writer.writerow([
                 row["url"],
-                row["emails"] or "",
-                _filter_links(row["contact_links"]),
+                status,
+                _join(row["author_emails"]),
+                _join(row["rep_emails"]),
+                _join(row["check_emails"]),
+                links,
+                _note(row),
             ])
 
     print(f"Exported {len(rows)} row(s) to {AUTHORS_CONTACTS_CSV} ({scope})")
-    logger.info("Exported %d rows to %s (%s)", len(rows), AUTHORS_CONTACTS_CSV, scope)
+    for status in _STATUSES:
+        print(f"  {status:<14} {counts[status]}")
+    logger.info("Exported %d rows to %s (%s): %s", len(rows), AUTHORS_CONTACTS_CSV, scope, counts)
     return 0
 
 

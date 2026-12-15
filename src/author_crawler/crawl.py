@@ -1,10 +1,10 @@
 """
 Crawl stage.
 
-Fetches all `pending` authors from the database and deep-crawls each
-site concurrently, bounded by CRAWL_CONCURRENCY.  Results (combined
-markdown or error) are written back to the DB row immediately so a
-restart picks up exactly where it left off.
+Fetches all `pending` authors from the database and crawls each site
+concurrently, bounded by CRAWL_CONCURRENCY.  Results (combined markdown or
+error) are written back to the DB row immediately so a restart picks up
+exactly where it left off.
 
 Design notes
 ------------
@@ -12,9 +12,16 @@ Design notes
   simple arun() calls — no BestFirstCrawlingStrategy. That strategy
   spawns its own internal crawlers per sub-page, causing an uncontrolled
   browser-instance explosion at scale.
-- Per-author logic: crawl the root page, extract internal links whose
-  URL path or anchor text matches contact/email/about keywords, then
-  crawl up to CRAWL_MAX_PAGES-1 of those sequentially.
+- Per-author logic: crawl the root page, extract same-site links whose
+  URL path or anchor text matches CRAWL_KEYWORDS, then crawl up to
+  CRAWL_MAX_PAGES-1 of those sequentially.
+- Every page is checked (check_page): blank, bot-wall, parked and error pages
+  are never stored. A blank or bot-wall page is fetched once more after a wait,
+  since many clear by themselves. A bad sub-page does not fail the site; it is
+  noted in crawl_error. A bad root page does.
+- Each stored page sits behind a marker line with its final URL, so later
+  stages know which page an address came from.
+- rescan() fetches, once, the contact page the model said it could not see.
 - A semaphore gates concurrent author sessions. Sub-page fetches happen
   inside the same semaphore slot, so concurrent page count ≤ CRAWL_CONCURRENCY.
 - DB writes happen sequentially in the main coroutine after each
@@ -25,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
 from crawl4ai import AsyncWebCrawler
@@ -34,46 +41,145 @@ from .config import (
     CRAWL_CONCURRENCY,
     CRAWL_KEYWORDS,
     CRAWL_MAX_PAGES,
+    CRAWL_RETRY_DELAY,
 )
 
 from .db import get_conn
+from .emails import IMAGE_EXTENSIONS, links_on_page, page_marker, split_pages
 
 logger = logging.getLogger(__name__)
 
 _KEYWORD_RE = re.compile("|".join(re.escape(k) for k in CRAWL_KEYWORDS), re.IGNORECASE)
 
 
+# ── URLs ──────────────────────────────────────────────────────────────────────
+
+def _site(url: str) -> str:
+    """Lowercase host without a leading "www.": the unit for "same site"."""
+    return (urlparse(url).hostname or "").removeprefix("www.")
+
+
+def _page_key(url: str) -> str:
+    """Host + path + query: identifies a page whatever the scheme, www,
+    fragment or trailing slash."""
+    parsed = urlparse(url)
+    key = _site(url) + parsed.path.rstrip("/")
+    return f"{key}?{parsed.query}" if parsed.query else key
+
+
 # ── Link extraction ───────────────────────────────────────────────────────────
 
 def _contact_links(result, base_url: str, limit: int) -> list[str]:
     """
-    Return up to `limit` internal URLs from a CrawlResult whose path or
-    link text matches CRAWL_KEYWORDS.
+    Return up to `limit` same-site URLs from a CrawlResult whose path or
+    link text matches CRAWL_KEYWORDS. base_url is where the page ended up
+    after redirects.
     """
     internal = result.links.get("internal", [])
-    base_host = urlparse(base_url).netloc
-    seen: set[str] = set()
+    base_site = _site(base_url)
+    seen = {_page_key(base_url)}
     out: list[str] = []
     for link in internal:
         href = link.get("href", "").strip()
         if not href:
             continue
-        full = urljoin(base_url, href)
-        parsed = urlparse(full)
-        # Same host, no fragment-only links
-        if parsed.netloc != base_host:
+        try:
+            full = urljoin(base_url, href)
+            parsed = urlparse(full)
+            same_site = parsed.scheme in ("http", "https") and _site(full) == base_site
+        except ValueError:  # a malformed href must not cost the site its other pages
             continue
-        # Strip fragment for dedup; normalize trailing slash for base comparison
-        full_clean = parsed._replace(fragment="").geturl()
-        if full_clean in seen or full_clean.rstrip("/") == base_url.rstrip("/"):
+        if not same_site or _page_key(full) in seen:
             continue
         text = link.get("text", "")
         if _KEYWORD_RE.search(parsed.path) or _KEYWORD_RE.search(text):
-            seen.add(full_clean)
-            out.append(full_clean)
+            seen.add(_page_key(full))
+            out.append(parsed._replace(fragment="").geturl())
         if len(out) >= limit:
             break
     return out
+
+
+# ── Page health ───────────────────────────────────────────────────────────────
+
+_EMAIL_RE = re.compile(r"[\w.+%-]+@[\w-]+\.[\w.-]+")
+_SHORT = 1_000  # a bot wall or parked notice is short; a real page is not
+_BOT_WALL = (
+    "checking your browser", "just a moment", "verify you are human",
+    "verifying you are human", "are you a robot",
+    "enable javascript and cookies to continue", "attention required",
+    "confirm you are human", "not a robot",
+)
+# Not "coming soon": authors say that about books.
+_PARKED = (
+    "website expired", "domain is for sale", "buy this domain",
+    "domain has expired", "account has been suspended", "site is under construction",
+    "domain isn't connected to a site",  # Wix
+)
+
+
+def check_page(markdown: str, status_code: int | None) -> str | None:
+    """None for a usable page, else "blank", "blocked", "parked" or "error_page".
+
+    First match wins. A page with an email address on it is always usable.
+    status_code is the first hop (301 for any redirect), so it counts as
+    evidence only from 400 up. It can be None.
+    """
+    text = markdown.strip()
+    low = text.lower().replace("\u2019", "'")  # curly and straight apostrophes alike
+    # "logo@2x.png" is an image name, not an address.
+    if any(not m.group(0).lower().endswith(IMAGE_EXTENSIONS) for m in _EMAIL_RE.finditer(text)):
+        return None
+    if len(text) < 50:
+        return "blank"
+    if len(text) < _SHORT and any(p in low for p in _BOT_WALL):
+        return "blocked"
+    if "parastorage.com" in low and "/error-pages/" in low:
+        return "error_page"  # Wix host error page
+    if len(text) < _SHORT and any(p in low for p in _PARKED):
+        return "parked"
+    if status_code in (403, 429, 503):
+        return "blocked"
+    if status_code is not None and status_code >= 400:
+        return "error_page"
+    return None
+
+
+def _why_unreachable(error: str) -> str:
+    """A short reason from a long browser error."""
+    found = re.search(r"net::ERR_[A-Z_]+", error)
+    if found:
+        return found.group(0)
+    if "timeout" in error.lower():
+        return "timeout"
+    return " ".join(error.split())[:100] or "unknown"
+
+
+async def _fetch_once(crawler, url: str, run_config) -> tuple[object, str | None, str | None]:
+    """One fetch. Returns (result, markdown, problem); problem has no URL yet."""
+    try:
+        result = await crawler.arun(url, config=run_config)
+    except Exception as exc:  # CancelledError is not an Exception, and passes
+        return None, None, f"unreachable: {_why_unreachable(str(exc))}"
+    if not result.success:
+        reason = _why_unreachable(getattr(result, "error_message", None) or "")
+        return result, None, f"unreachable: {reason}"
+    markdown = str(result.markdown or "")
+    return result, markdown, check_page(markdown, getattr(result, "status_code", None))
+
+
+async def _fetch_page(crawler, url: str, run_config) -> tuple[object, str | None, str | None]:
+    """Fetch one page and judge it. Returns (result, markdown, problem).
+
+    problem is None for a usable page, else "<kind>: <url>" (unreachable ones
+    read "unreachable: <reason>: <url>"). A blank or bot-wall page gets one more
+    try after a wait, and that second result is the one judged.
+    """
+    result, markdown, problem = await _fetch_once(crawler, url, run_config)
+    if problem in ("blank", "blocked"):
+        slower = run_config.clone(delay_before_return_html=CRAWL_RETRY_DELAY)
+        result, markdown, problem = await _fetch_once(crawler, url, slower)
+    return result, markdown, f"{problem}: {url}" if problem else None
 
 
 # ── Per-author crawl ──────────────────────────────────────────────────────────
@@ -85,43 +191,56 @@ async def _crawl_one(
     semaphore: asyncio.Semaphore,
 ) -> tuple[str, Optional[str], Optional[str]]:
     """
-    Returns (url, markdown, error).
-    Exactly one of markdown / error will be None.
+    Returns (url, markdown, note).
+    A bad root page gives (url, None, problem). Otherwise markdown is every
+    good page, each behind its marker, and note lists the sub-pages that were
+    bad (None if there were none).
     """
     async with semaphore:
         try:
-            pages: list[str] = []
+            root, markdown, problem = await _fetch_page(crawler, url, run_config)
+            if problem:
+                return url, None, problem
 
-            root = await crawler.arun(url, config=run_config)
-            if root.success and root.markdown:
-                pages.append(root.markdown)
+            root_url = root.redirected_url or url
+            pages = [(root_url, markdown)]
+            stored = {_page_key(root_url), _page_key(url)}
+            problems: list[str] = []
 
-            if root.success:
-                sub_urls = _contact_links(root, url, limit=CRAWL_MAX_PAGES - 1)
-                for sub_url in sub_urls:
-                    sub = await crawler.arun(sub_url, config=run_config)
-                    if sub.success and sub.markdown:
-                        pages.append(sub.markdown)
+            for sub_url in _contact_links(root, root_url, limit=CRAWL_MAX_PAGES - 1):
+                sub, markdown, problem = await _fetch_page(crawler, sub_url, run_config)
+                if problem:
+                    problems.append(problem)
+                    continue
+                final = sub.redirected_url or sub_url
+                # A sub-page that redirects home or off-site adds nothing.
+                if _page_key(final) in stored or _site(final) != _site(root_url):
+                    continue
+                stored.add(_page_key(final))
+                pages.append((final, markdown))
 
-            if not pages:
-                return url, None, "No successful pages returned"
-            return url, "\n\n".join(pages), None
+            joined = "\n\n".join(page_marker(u) + md for u, md in pages)
+            return url, joined, "; ".join(problems) or None
         except Exception as exc:
             return url, None, str(exc)
 
 
 # ── DB writes (called from main coroutine, no concurrency) ────────────────────
 
-def _mark_crawled(url: str, markdown: str) -> None:
+def _mark_crawled(url: str, markdown: str, note: str | None = None) -> None:
+    """Also sends the site back to analysis, or a re-crawl would never be re-read."""
     with get_conn() as conn:
         conn.execute(
             """UPDATE authors
-               SET crawl_status = 'crawled',
-                   markdown     = ?,
-                   crawl_error  = NULL,
-                   updated_at   = datetime('now')
+               SET crawl_status   = 'crawled',
+                   markdown       = ?,
+                   crawl_error    = ?,
+                   analyze_status = 'pending',
+                   analyze_error  = NULL,
+                   rescanned      = 0,
+                   updated_at     = datetime('now')
                WHERE url = ?""",
-            (markdown, url),
+            (markdown, note, url),
         )
 
 
@@ -134,6 +253,49 @@ def _mark_crawl_failed(url: str, error: str) -> None:
                    updated_at   = datetime('now')
                WHERE url = ?""",
             (error, url),
+        )
+
+
+def _without_problems_for(crawl_error: str, link: str) -> str | None:
+    """crawl_error minus the entries about `link` (each ends in ": <url>")."""
+    keep = [e for e in crawl_error.split("; ")
+            if e and _page_key(e.rsplit(": ", 1)[-1]) != _page_key(link)]
+    return "; ".join(keep) or None
+
+
+def _mark_rescanned(
+    url: str, page: tuple[str, str] | None, problem: str | None, link: str = ""
+) -> None:
+    """Record the one rescan. A good page is appended and sent to analysis, and
+    the earlier problem for its link is dropped; a bad one is only noted."""
+    with get_conn() as conn:
+        if page:
+            final, markdown = page
+            error = conn.execute(
+                "SELECT crawl_error FROM authors WHERE url = ?", (url,)
+            ).fetchone()["crawl_error"] or ""
+            conn.execute(
+                """UPDATE authors
+                   SET markdown       = markdown || ?,
+                       crawl_error    = ?,
+                       analyze_status = 'pending',
+                       analyze_error  = NULL,
+                       rescanned      = 1,
+                       updated_at     = datetime('now')
+                   WHERE url = ?""",
+                ("\n\n" + page_marker(final) + markdown, _without_problems_for(error, link), url),
+            )
+            return
+        error = conn.execute(
+            "SELECT crawl_error FROM authors WHERE url = ?", (url,)
+        ).fetchone()["crawl_error"] or ""
+        if problem and problem not in error:
+            error = f"{error}; {problem}" if error else problem
+        conn.execute(
+            """UPDATE authors
+               SET crawl_error = ?, rescanned = 1, updated_at = datetime('now')
+               WHERE url = ?""",
+            (error or None, url),
         )
 
 
@@ -151,7 +313,41 @@ async def check_browser() -> str | None:
     return None
 
 
-# ── Stage entry point ─────────────────────────────────────────────────────────
+# ── Stage entry points ────────────────────────────────────────────────────────
+
+async def _run_browser(
+    items: list,
+    worker: Callable[..., Awaitable],
+    handle: Callable[[object], None],
+    concurrency: int,
+) -> None:
+    """Run worker(crawler, item, run_config, semaphore) for every item in one
+    browser, calling handle(result) here in the main coroutine as each finishes.
+    Workers never touch the DB; handle may."""
+    run_config = CrawlerRunConfig()
+    semaphore = asyncio.Semaphore(concurrency)
+
+    try:
+        async with AsyncWebCrawler(config=BrowserConfig()) as crawler:
+            tasks = [
+                asyncio.create_task(worker(crawler, item, run_config, semaphore))
+                for item in items
+            ]
+            try:
+                for coro in asyncio.as_completed(tasks):
+                    handle(await coro)
+            finally:
+                # On Ctrl-C, stop the workers before the browser closes under them.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except Exception:
+        # Ctrl-C also kills Playwright's driver, so closing the browser fails.
+        # Report the interrupt, not that error.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError from None
+        raise
+
 
 async def crawl(concurrency: int | None = None) -> int:
     with get_conn() as conn:
@@ -167,42 +363,100 @@ async def crawl(concurrency: int | None = None) -> int:
     concurrency = concurrency or CRAWL_CONCURRENCY
     print(f"Crawling {len(urls)} author(s) (concurrency={concurrency})...")
 
-    run_config = CrawlerRunConfig()
+    counts = {"succeeded": 0, "failed": 0}
 
-    semaphore = asyncio.Semaphore(concurrency)
-    succeeded = 0
-    failed = 0
+    def handle(outcome: tuple[str, Optional[str], Optional[str]]) -> None:
+        url, markdown, note = outcome
+        if markdown is None:
+            _mark_crawl_failed(url, note or "No successful pages returned")
+            counts["failed"] += 1
+        else:
+            _mark_crawled(url, markdown, note)
+            counts["succeeded"] += 1
+        completed = counts["succeeded"] + counts["failed"]
+        if completed % 100 == 0:
+            print(f"  {completed}/{len(urls)} complete …")
 
+    await _run_browser(urls, _crawl_one, handle, concurrency)
+
+    print(f"Crawl complete: {counts['succeeded']} succeeded, {counts['failed']} failed.")
+    return 0 if counts["succeeded"] else 1
+
+
+# ── Rescan ────────────────────────────────────────────────────────────────────
+
+def _rescan_target(url: str, markdown: str, link: str) -> tuple[str, set[str], set[str]] | None:
+    """The page to fetch, with the sites and page keys already stored, or None.
+
+    The link comes from the model, so it is untrusted: it must be http(s), on
+    this site, written out in the stored text, and not a page we already have.
+    """
+    stored = [u for u, _ in split_pages(markdown)]
     try:
-        async with AsyncWebCrawler(config=BrowserConfig()) as crawler:
-            tasks = [
-                asyncio.create_task(_crawl_one(crawler, url, run_config, semaphore))
-                for url in urls
-            ]
-            try:
-                for coro in asyncio.as_completed(tasks):
-                    url, markdown, error = await coro
-                    if error:
-                        _mark_crawl_failed(url, error)
-                        failed += 1
-                    else:
-                        _mark_crawled(url, markdown)
-                        succeeded += 1
+        sites = {_site(u) for u in [url, *stored]}
+        keys = {_page_key(u) for u in [url, *stored]}
+        if not links_on_page([link], markdown):
+            return None
+        if _site(link) not in sites or _page_key(link) in keys:
+            return None
+    except ValueError:  # an unparseable URL, e.g. "http://[x"
+        return None
+    return link, sites, keys
 
-                    completed = succeeded + failed
-                    if completed % 100 == 0:
-                        print(f"  {completed}/{len(urls)} complete …")
-            finally:
-                # On Ctrl-C, stop the workers before the browser closes under them.
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-    except Exception:
-        # Ctrl-C also kills Playwright's driver, so closing the browser fails.
-        # Report the interrupt, not that error.
-        if asyncio.current_task().cancelling():
-            raise asyncio.CancelledError from None
-        raise
 
-    print(f"Crawl complete: {succeeded} succeeded, {failed} failed.")
-    return 0 if succeeded else 1
+async def _rescan_one(crawler, job, run_config, semaphore):
+    """Returns (url, page, problem). page is (final_url, markdown) if the fetch
+    gained a new on-site page, and both are None if it gained nothing."""
+    url, link, sites, keys = job
+    async with semaphore:
+        result, markdown, problem = await _fetch_page(crawler, link, run_config)
+        if problem:
+            return url, None, problem
+        final = result.redirected_url or link
+        if _site(final) not in sites or _page_key(final) in keys:
+            return url, None, None
+        return url, (final, markdown), None
+
+
+async def rescan(concurrency: int | None = None) -> int:
+    """Fetch, once, the contact page the model said it could not see.
+
+    Returns how many sites got a new page. Those go back to 'pending' for
+    analysis. Every candidate is marked rescanned, so none is tried twice.
+    """
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT url, markdown, contact_page_url FROM authors
+               WHERE crawl_status = 'crawled' AND analyze_status = 'done'
+                 AND rescanned = 0 AND page_status = 'contact_page_missing'
+                 AND COALESCE(contact_page_url, '') != ''
+                 AND COALESCE(author_emails, '') = ''
+                 AND COALESCE(rep_emails, '') = ''
+                 AND COALESCE(check_emails, '') = ''"""
+        ).fetchall()
+
+    jobs = []
+    for row in rows:
+        target = _rescan_target(row["url"], row["markdown"] or "", row["contact_page_url"].strip())
+        if target:
+            link, sites, keys = target
+            jobs.append((row["url"], link, sites, keys))
+    if not jobs:
+        return 0
+
+    concurrency = concurrency or CRAWL_CONCURRENCY
+    print(f"Rescanning {len(jobs)} contact page(s) (concurrency={concurrency})...")
+
+    gained = 0
+    links = {job[0]: job[1] for job in jobs}
+
+    def handle(outcome) -> None:
+        nonlocal gained
+        url, page, problem = outcome
+        _mark_rescanned(url, page, problem, links[url])
+        gained += page is not None
+
+    await _run_browser(jobs, _rescan_one, handle, concurrency)
+
+    print(f"Rescan complete: {gained} new page(s) of {len(jobs)}.")
+    return gained
