@@ -86,7 +86,7 @@ python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pagetur
 
 ## Data on disk
 
-`data/pipeline.db` holds the only copy of the last real run (369 rows, 2026-06-25). Don't delete it. `data/` inputs, outputs and the DB, and `logs/`, are gitignored. `data/inputs/authors.csv` currently contains IBPA scraper output, not a hand-made list.
+`data/pipeline.db` holds every run's pages and results. Don't delete it; use a copy for experiments. Rows from before the Haiku switch (June 2026) have been processed and exported; they need no repair or migration. `data/` inputs, outputs and the DB, and `logs/`, are gitignored. `data/inputs/authors.csv` currently contains IBPA scraper output, not a hand-made list.
 
 ## Preferences
 
