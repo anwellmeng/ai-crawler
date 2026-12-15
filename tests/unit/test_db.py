@@ -26,7 +26,7 @@ class TestInitDb(unittest.TestCase):
             "url", "crawl_status", "markdown", "crawl_error",
             "analyze_status", "analyze_error", "emails", "contact_links",
             "author_emails", "rep_emails", "check_emails", "page_status",
-            "contact_page_url", "rescanned", "batch_id", "created_at", "updated_at",
+            "contact_page_url", "email_pages", "rescanned", "batch_id", "created_at", "updated_at",
         }
         self.assertTrue(expected.issubset(cols))
 

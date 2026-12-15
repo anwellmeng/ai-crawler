@@ -30,6 +30,9 @@ class FakeCrawler:
             success=True,
             markdown=FAKE_MARKDOWN,
             links={"internal": [], "external": []},
+            status_code=200,
+            redirected_url=None,
+            error_message="",
         )
 
 

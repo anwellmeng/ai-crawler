@@ -22,6 +22,7 @@ _ADDED_COLUMNS = {
     "check_emails": "TEXT",
     "page_status": "TEXT",
     "contact_page_url": "TEXT",
+    "email_pages": "TEXT",
     "rescanned": "INTEGER DEFAULT 0",
 }
 
@@ -65,6 +66,7 @@ def init_db() -> None:
                 contact_links    TEXT,   -- semicolon-separated
                 page_status      TEXT,   -- model's verdict on the page (ok, blocked, ...)
                 contact_page_url TEXT,   -- unread contact page the site links to
+                email_pages      TEXT,   -- pages the emails were found on; semicolon-separated
                 rescanned        INTEGER DEFAULT 0,
 
                 -- ingestion batch: stamped by ingest, scopes export to a single run

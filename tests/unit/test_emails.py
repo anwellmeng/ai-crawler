@@ -111,8 +111,13 @@ class TestSortEmails(unittest.TestCase):
                              ([], [], ["x@one.com"]))
 
     def test_cleans_and_deduplicates(self):
-        found = [(" mailto:A@One.com ", "author"), ("a@one.com", "other")]
+        found = [(" mailto:A@One.com ", "author"), ("a@one.com", "author")]
         self.assertEqual(emails.sort_emails(found, self.PAGE), (["a@one.com"], [], []))
+
+    def test_conflicting_labels_need_a_person(self):
+        for found in ([("a@one.com", "author"), ("a@one.com", "other")],
+                      [("a@one.com", "other"), ("a@one.com", "author")]):
+            self.assertEqual(emails.sort_emails(found, self.PAGE), ([], [], ["a@one.com"]))
 
     def test_drops_junk(self):
         junk = ["abc@xyz.com", "you@example.com", "x@mail.example.com", "support@wix.com",
@@ -136,6 +141,20 @@ class TestLinksOnPage(unittest.TestCase):
     def test_deduplicates(self):
         links = ["https://site.com/contact", "https://site.com/contact/"]
         self.assertEqual(emails.links_on_page(links, self.PAGE), links[:1])
+
+
+class TestSourcePages(unittest.TestCase):
+    PAGE = ("<!-- page: https://a.test/ -->\nHome, jane@a.test\n\n"
+            "<!-- page: https://a.test/contact -->\njane@a.test and sam [at] agency [dot] test")
+
+    def test_first_page_each_address_is_on(self):
+        self.assertEqual(emails.source_pages(["jane@a.test"], self.PAGE), ["https://a.test/"])
+        self.assertEqual(emails.source_pages(["sam@agency.test", "jane@a.test"], self.PAGE),
+                         ["https://a.test/contact", "https://a.test/"])
+
+    def test_nothing_to_report(self):
+        self.assertEqual(emails.source_pages(["x@y.test"], self.PAGE), [])
+        self.assertEqual(emails.source_pages(["jane@a.test"], "jane@a.test"), [])
 
 
 if __name__ == "__main__":

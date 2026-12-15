@@ -10,48 +10,43 @@ from author_crawler import crawl
 
 TEST_URL = "https://example.com"
 FAKE_MARKDOWN = "Contact me at test@example.com or use my contact form."
+PROSE = "I write novels about the sea and the people who live beside it. " * 3
+WALL = "# Checking your browser\nThis will only take a few seconds..."
+
+# What WordPress.com shows after the first wall. We stop here.
+CAPTCHA = "# Confirm you are human\nWe need to check you're not a robot before you can enter this site. I am human"
 
 
-def _fake_result(markdown=FAKE_MARKDOWN, links=None):
+def _fake_result(markdown=FAKE_MARKDOWN, links=None, status_code=200, redirected_url=None,
+                 success=True, error_message=""):
     """Build a SimpleNamespace that matches crawl4ai's CrawlResult shape."""
     return SimpleNamespace(
-        success=True,
+        success=success,
         markdown=markdown,
-        links={"internal": links or [], "external": []},
+        links={"internal": [{"href": h, "text": ""} for h in links or []], "external": []},
+        status_code=status_code,
+        redirected_url=redirected_url,
+        error_message=error_message,
     )
 
 
-class FakeCrawler:
-    def __init__(self):
+class FakeSite:
+    """Serves `pages`: url -> result, exception, or a list of them (one per visit)."""
+
+    def __init__(self, pages=None):
+        self.pages = pages or {}
         self.called_urls: list[str] = []
+        self.delays: list[float] = []
 
     async def arun(self, url, config=None):
         self.called_urls.append(url)
-        return _fake_result()
-
-
-class FakeCrawlerWithLinks:
-    """Simulates a site where the root page links to a /contact page."""
-
-    def __init__(self):
-        self.called_urls: list[str] = []
-
-    async def arun(self, url, config=None):
-        self.called_urls.append(url)
-        if url == TEST_URL:
-            return _fake_result(
-                markdown="Home page",
-                links=[
-                    {"href": "https://example.com/contact", "text": "Contact"},
-                    {"href": "https://example.com/blog", "text": "Blog"},
-                ],
-            )
-        return _fake_result(markdown=f"Content of {url}")
-
-
-class ErrorCrawler:
-    async def arun(self, url, config=None):
-        raise RuntimeError("network error")
+        self.delays.append(config.delay_before_return_html)
+        page = self.pages.get(url, _fake_result())
+        if isinstance(page, list):
+            page = page.pop(0)
+        if isinstance(page, Exception):
+            raise page
+        return page
 
 
 def _make_crawler_ctx(crawler_instance):
@@ -127,82 +122,219 @@ class TestContactLinks(unittest.TestCase):
         links = crawl._contact_links(result, "https://example.com/", limit=10)
         self.assertEqual(links, [])
 
+    def test_www_is_the_same_site(self):
+        for base, href in (("https://example.com", "https://www.example.com/contact"),
+                           ("https://www.example.com", "https://example.com/contact"),
+                           ("https://Example.com", "https://example.com/contact")):
+            with self.subTest(base=base):
+                result = self._result([{"href": href, "text": "Contact"}])
+                self.assertEqual(crawl._contact_links(result, base, limit=10), [href])
 
-class TestCrawl(unittest.TestCase):
+    def test_www_and_bare_links_count_once(self):
+        result = self._result([
+            {"href": "https://example.com/contact", "text": ""},
+            {"href": "https://www.example.com/contact/", "text": ""},
+            {"href": "https://www.example.com/", "text": "Contact home"},
+        ])
+        self.assertEqual(crawl._contact_links(result, "https://example.com", limit=10),
+                         ["https://example.com/contact"])
+
+    def test_lookalike_hosts_are_other_sites(self):
+        result = self._result([
+            {"href": "https://notexample.com/contact", "text": ""},
+            {"href": "https://shop.example.com/contact", "text": ""},
+        ])
+        self.assertEqual(crawl._contact_links(result, "https://example.com", limit=10), [])
+
+
+class TestCheckPage(unittest.TestCase):
+    def test_verdicts(self):
+        wix = "[ ![](https://static.parastorage.com/services/wix-public/1.7/images/error-pages/logo.png) ] " * 5
+        cases = [
+            (None, PROSE, 200),
+            (None, PROSE, None),
+            (None, PROSE, 301),
+            ("blank", "", 200),
+            ("blank", "  \n ", 200),
+            ("blocked", WALL, 200),
+            ("blocked", WALL, 503),
+            ("blocked", PROSE, 403),
+            ("error_page", wix, 200),
+            ("error_page", PROSE, 404),
+            ("parked", "Squarespace - Website Expired. This account has expired. Please log in.", 200),
+            ("parked", "# This domain isn't connected to a site\nIf this domain is yours, go to Domains.", 200),
+            ("parked", "# This domain isn\u2019t connected to a site\nIf this domain is yours, go to Domains.", 200),
+            ("blocked", CAPTCHA, 200),
+            ("blocked", CAPTCHA.replace("'", "\u2019"), 200),
+            # An image name is not an address, but may sit next to one.
+            ("error_page", PROSE + "![](https://a.test/logo@2x.png)", 404),
+            (None, PROSE + "![](https://a.test/logo@2x.png) jane@janedoe.test", 404),
+            # A short contact page is real if it has an address on it.
+            (None, "jane@janedoe.test", 200),
+            (None, "Write to jane@janedoe.test", 404),
+            # The same phrases inside a full page are ordinary text.
+            (None, PROSE * 8 + "Checking your browser", 200),
+            (None, PROSE * 8 + "Buy this domain", 200),
+            (None, "My new novel is coming soon! Sign up and I will let you know the day.", 200),
+        ]
+        for expected, markdown, status in cases:
+            with self.subTest(markdown=markdown[:40], status=status):
+                self.assertEqual(crawl.check_page(markdown, status), expected)
+
+
+CONTACT = "https://example.com/contact"
+
+
+class _CrawlCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmp.name) / "test.db"
-        with patch.object(db, "DB_PATH", self.db_path):
-            db.init_db()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = patch.object(db, "DB_PATH", Path(self._tmp.name) / "test.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
 
-    def tearDown(self):
-        self._tmp.cleanup()
+    def _insert(self, url=TEST_URL, **columns):
+        row = {"url": url, **columns}
+        with db.get_conn() as conn:
+            conn.execute(
+                f"INSERT INTO authors ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                tuple(row.values()),
+            )
 
-    def _insert_url(self, url: str, crawl_status: str = "pending") -> None:
-        with patch.object(db, "DB_PATH", self.db_path):
-            with db.get_conn() as conn:
-                conn.execute(
-                    "INSERT INTO authors (url, crawl_status) VALUES (?, ?)",
-                    (url, crawl_status),
-                )
+    def _row(self, url=TEST_URL):
+        with db.get_conn() as conn:
+            return dict(conn.execute("SELECT * FROM authors WHERE url = ?", (url,)).fetchone())
 
-    def _get_row(self, url: str):
-        with patch.object(db, "DB_PATH", self.db_path):
-            with db.get_conn() as conn:
-                return conn.execute(
-                    "SELECT * FROM authors WHERE url = ?", (url,)
-                ).fetchone()
+    def _run(self, site, stage=None):
+        with patch.object(crawl, "AsyncWebCrawler", _make_crawler_ctx(site)):
+            return asyncio.run((stage or crawl.crawl)())
 
-    def _run_crawl(self, crawler_instance):
-        ctx = _make_crawler_ctx(crawler_instance)
-        with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(crawl, "AsyncWebCrawler", ctx):
-            return asyncio.run(crawl.crawl())
 
-    def test_crawl_stores_markdown_in_db(self):
-        self._insert_url(TEST_URL)
-        self._run_crawl(FakeCrawler())
-        row = self._get_row(TEST_URL)
+class TestCrawl(_CrawlCase):
+    def test_stores_each_page_under_its_url(self):
+        self._insert()
+        site = FakeSite({
+            TEST_URL: _fake_result("Home page. " + PROSE, [CONTACT, "https://example.com/blog"]),
+            CONTACT: _fake_result("Contact page. " + PROSE),
+        })
+        self.assertEqual(self._run(site), 0)
+        row = self._row()
+        self.assertEqual((row["crawl_status"], row["crawl_error"]), ("crawled", None))
+        self.assertEqual(site.called_urls, [TEST_URL, CONTACT])
+        self.assertIn(f"<!-- page: {TEST_URL} -->\nHome page.", row["markdown"])
+        self.assertIn(f"<!-- page: {CONTACT} -->\nContact page.", row["markdown"])
+
+    def test_follows_contact_links_on_the_redirected_host(self):
+        self._insert()
+        contact = "https://www.janedoe.test/contact"
+        site = FakeSite({
+            TEST_URL: _fake_result(PROSE, [contact], 301, "https://www.janedoe.test/"),
+            contact: _fake_result("Contact page. " + PROSE),
+        })
+        self._run(site)
+        self.assertIn("Contact page.", self._row()["markdown"])
+
+    def test_waits_and_retries_a_bot_wall_once(self):
+        self._insert()
+        site = FakeSite({TEST_URL: [_fake_result(WALL), _fake_result(PROSE)]})
+        self._run(site)
+        row = self._row()
         self.assertEqual(row["crawl_status"], "crawled")
-        self.assertEqual(row["markdown"], FAKE_MARKDOWN)
-        self.assertIsNone(row["crawl_error"])
+        self.assertIn(PROSE.strip(), row["markdown"])
+        self.assertNotIn("Checking your browser", row["markdown"])
+        self.assertEqual(len(site.delays), 2)
+        self.assertGreaterEqual(site.delays[1], 5)
+        self.assertLess(site.delays[0], 1)
 
-    def test_crawl_marks_failed_on_error(self):
-        self._insert_url(TEST_URL)
-        self._run_crawl(ErrorCrawler())
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["crawl_status"], "failed")
-        self.assertIsNotNone(row["crawl_error"])
+    def test_gives_up_at_a_captcha(self):
+        self._insert()
+        site = FakeSite({TEST_URL: [_fake_result(WALL), _fake_result(CAPTCHA)]})
+        self._run(site)
+        self.assertEqual(self._row()["crawl_error"], f"blocked: {TEST_URL}")
+        self.assertEqual(len(site.called_urls), 2)
 
-    def test_crawl_skips_non_pending_rows(self):
-        self._insert_url(TEST_URL, crawl_status="crawled")
-        fake = FakeCrawler()
-        self._run_crawl(fake)
-        self.assertEqual(fake.called_urls, [])
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["crawl_status"], "crawled")
+    def test_junk_homepage_fails_with_the_reason(self):
+        cases = {
+            "blocked": _fake_result(WALL),
+            "blank": _fake_result(""),
+            "error_page": _fake_result(PROSE, status_code=404),
+        }
+        for kind, page in cases.items():
+            with self.subTest(kind):
+                url = f"https://{kind.replace('_', '')}.test"
+                self._insert(url)
+                self.assertEqual(self._run(FakeSite({url: [page, page]})), 1)
+                row = self._row(url)
+                self.assertEqual(row["crawl_status"], "failed")
+                self.assertTrue(row["crawl_error"].startswith(f"{kind}: "), row["crawl_error"])
+                self.assertIsNone(row["markdown"])
 
-    def test_crawl_no_pending_returns_zero(self):
-        fake = FakeCrawler()
-        result = self._run_crawl(fake)
-        self.assertEqual(result, 0)
-        self.assertEqual(fake.called_urls, [])
+    def test_error_pages_are_not_retried(self):
+        self._insert()
+        site = FakeSite({TEST_URL: _fake_result(PROSE, status_code=404)})
+        self._run(site)
+        self.assertEqual(len(site.called_urls), 1)
 
-    def test_crawl_follows_contact_links(self):
-        """Root page contact links are crawled; non-contact links are not."""
-        self._insert_url(TEST_URL)
-        fake = FakeCrawlerWithLinks()
-        self._run_crawl(fake)
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["crawl_status"], "crawled")
-        self.assertIn("https://example.com/contact", fake.called_urls)
-        self.assertNotIn("https://example.com/blog", fake.called_urls)
-        self.assertIn("Home page", row["markdown"])
-        self.assertIn("Content of https://example.com/contact", row["markdown"])
+    def test_unreachable_site_keeps_the_network_error(self):
+        long = "Unexpected error in _crawl_web\nPage.goto: net::ERR_NAME_NOT_RESOLVED at https://x\nCall log"
+        for n, page in enumerate((RuntimeError(long), _fake_result(None, success=False, error_message=long))):
+            with self.subTest(n):
+                url = f"https://dead{n}.test"
+                self._insert(url)
+                self._run(FakeSite({url: page}))
+                error = self._row(url)["crawl_error"]
+                self.assertTrue(error.startswith("unreachable: "), error)
+                self.assertIn("ERR_NAME_NOT_RESOLVED", error)
+                self.assertNotIn("\n", error)
 
-    def test_returns_1_when_every_site_fails(self):
-        self._insert_url(TEST_URL)
-        self.assertEqual(self._run_crawl(ErrorCrawler()), 1)
+    def test_a_bad_contact_page_does_not_lose_the_site(self):
+        problems = {
+            "blocked": [_fake_result(WALL), _fake_result(WALL)],
+            "unreachable": RuntimeError("boom"),
+        }
+        for kind, page in problems.items():
+            with self.subTest(kind):
+                url = f"https://{kind}.test"
+                contact = url + "/contact"
+                self._insert(url)
+                self.assertEqual(self._run(FakeSite({url: _fake_result(PROSE, [contact]), contact: page})), 0)
+                row = self._row(url)
+                self.assertEqual(row["crawl_status"], "crawled")
+                self.assertTrue(row["crawl_error"].startswith(f"{kind}: "))
+                self.assertIn(contact, row["crawl_error"])
+                self.assertNotIn("Checking your browser", row["markdown"])
+                self.assertNotIn(contact + " -->", row["markdown"])
+
+    def test_contact_link_that_redirects_home_is_not_stored_twice(self):
+        self._insert()
+        site = FakeSite({
+            TEST_URL: _fake_result(PROSE, [CONTACT]),
+            CONTACT: _fake_result(PROSE, redirected_url="https://www.example.com/"),
+        })
+        self._run(site)
+        self.assertEqual(self._row()["markdown"].count("<!-- page:"), 1)
+
+    def test_recrawled_site_is_analyzed_again_and_keeps_results_until_then(self):
+        self._insert(analyze_status="done", analyze_error="old", author_emails="jane@janedoe.test", rescanned=1)
+        self._run(FakeSite())
+        row = self._row()
+        self.assertEqual(row["analyze_status"], "pending")
+        self.assertIsNone(row["analyze_error"])
+        self.assertEqual(row["rescanned"], 0)
+        self.assertEqual(row["author_emails"], "jane@janedoe.test")
+
+    def test_failed_recrawl_keeps_old_text_and_results(self):
+        self._insert(markdown="old text", author_emails="jane@janedoe.test")
+        self._run(FakeSite({TEST_URL: RuntimeError("down")}))
+        row = self._row()
+        self.assertEqual((row["markdown"], row["author_emails"]), ("old text", "jane@janedoe.test"))
+
+    def test_only_takes_pending_rows(self):
+        self._insert(crawl_status="crawled")
+        site = FakeSite()
+        self.assertEqual(self._run(site), 0)
+        self.assertEqual(site.called_urls, [])
 
     def test_interrupt_survives_a_failing_browser_close(self):
         class ClosingFails:
@@ -224,11 +356,102 @@ class TestCrawl(unittest.TestCase):
             task.cancel()
             await task
 
-        self._insert_url(TEST_URL)
-        with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(crawl, "AsyncWebCrawler", ClosingFails), \
+        self._insert()
+        with patch.object(crawl, "AsyncWebCrawler", ClosingFails), \
              self.assertRaises(asyncio.CancelledError):
             asyncio.run(interrupt())
+
+
+class TestRescan(_CrawlCase):
+    HOME = f"<!-- page: {TEST_URL}/ -->\n{PROSE} [Say hello]({TEST_URL}/hello)"
+    HELLO = f"{TEST_URL}/hello"
+
+    def _candidate(self, **columns):
+        self._insert(**{
+            "crawl_status": "crawled", "analyze_status": "done", "markdown": self.HOME,
+            "author_emails": "", "rep_emails": "", "check_emails": "", "contact_links": "",
+            "page_status": "contact_page_missing", "contact_page_url": self.HELLO, **columns,
+        })
+
+    def _rescan(self, pages=None):
+        site = FakeSite(pages)
+        return self._run(site, crawl.rescan), site
+
+    def test_adds_the_page_and_asks_for_a_new_analysis(self):
+        self._candidate()
+        gained, site = self._rescan({self.HELLO: _fake_result("Write to jane@janedoe.test")})
+        row = self._row()
+        self.assertEqual((gained, site.called_urls), (1, [self.HELLO]))
+        self.assertTrue(row["markdown"].startswith(self.HOME))
+        self.assertIn(f"<!-- page: {self.HELLO} -->\nWrite to jane@janedoe.test", row["markdown"])
+        self.assertEqual((row["analyze_status"], row["rescanned"]), ("pending", 1))
+
+    def test_bad_page_changes_nothing_but_the_note(self):
+        self._candidate()
+        gained, _ = self._rescan({self.HELLO: RuntimeError("boom")})
+        row = self._row()
+        self.assertEqual(gained, 0)
+        self.assertEqual((row["markdown"], row["analyze_status"], row["rescanned"]), (self.HOME, "done", 1))
+        self.assertIn("unreachable: ", row["crawl_error"])
+
+    def test_a_page_that_loads_this_time_is_no_longer_a_problem(self):
+        page = {self.HELLO: _fake_result("Write to jane@janedoe.test")}
+        self._candidate(crawl_error=f"blocked: {self.HELLO}/")
+        self._rescan(page)
+        self.assertIsNone(self._row()["crawl_error"])
+
+    def test_other_problems_stay_noted(self):
+        other = f"unreachable: timeout: {TEST_URL}/email"
+        self._candidate(crawl_error=f"{other}; blocked: {self.HELLO}")
+        self._rescan({self.HELLO: _fake_result("Write to jane@janedoe.test")})
+        self.assertEqual(self._row()["crawl_error"], other)
+
+    def test_happens_once(self):
+        self._candidate(rescanned=1)
+        self.assertEqual(self._rescan()[1].called_urls, [])
+
+    def test_skips_sites_that_do_not_need_it(self):
+        cases = {
+            "a": {"author_emails": "jane@janedoe.test"}, "b": {"rep_emails": "sam@agency.test"},
+            "c": {"check_emails": "x@y.test"}, "d": {"page_status": "ok"},
+            "e": {"contact_page_url": ""}, "f": {"analyze_status": "failed"},
+            "g": {"analyze_status": "pending"}, "h": {"crawl_status": "failed"},
+        }
+        for name, columns in cases.items():
+            self._candidate(url=f"https://example.com/{name}", **columns)
+        self.assertEqual(self._rescan()[1].called_urls, [])
+
+    def test_never_fetches_a_url_the_model_should_not_have_given(self):
+        # The page text is untrusted, so the URL is too.
+        for n, url in enumerate((
+            "https://evil.test/contact",                  # another site
+            "https://example.com.evil.test/contact",
+            "https://example.com@evil.test/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            f"{TEST_URL}/invented",                       # not in the text
+            f"{TEST_URL}/",                               # already read
+            "https://www.example.com",
+        )):
+            text = self.HOME if "invented" in url else f"{self.HOME} [x]({url})"
+            self._candidate(url=f"https://example.com/{n}", contact_page_url=url, markdown=text)
+        gained, site = self._rescan()
+        self.assertEqual((gained, site.called_urls), (0, []))
+
+    def test_redirect_to_another_site_is_not_stored(self):
+        self._candidate()
+        gained, _ = self._rescan({self.HELLO: _fake_result(PROSE, redirected_url="https://forms.test/x")})
+        row = self._row()
+        self.assertEqual((gained, row["markdown"], row["analyze_status"]), (0, self.HOME, "done"))
+        self.assertEqual(row["rescanned"], 1)
+
+    def test_same_site_includes_where_the_homepage_redirected(self):
+        hello = "https://newname.test/hello"
+        self._candidate(
+            markdown=f"<!-- page: https://www.newname.test/ -->\n{PROSE} [hi]({hello})",
+            contact_page_url=hello,
+        )
+        self.assertEqual(self._rescan()[0], 1)
 
 
 class TestCheckBrowser(unittest.TestCase):

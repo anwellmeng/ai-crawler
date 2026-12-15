@@ -20,6 +20,7 @@ CRAWL_MAX_DEPTH = 2
 CRAWL_MAX_PAGES = 8
 CRAWL_KEYWORDS = ["contact","email"]
 CRAWL_KEYWORD_WEIGHT = 0.7
+CRAWL_RETRY_DELAY = 8.0   # seconds to wait before reading a blank or bot-wall page on the second try
 # -------
 # Blocked domains — URLs on these domains are skipped at ingest and stripped
 # from contact_links at export. Subdomains (e.g. m.facebook.com) are matched too.

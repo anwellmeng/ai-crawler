@@ -72,6 +72,8 @@ def _status(row, links: str) -> str:
 def _note(row) -> str:
     """Short reasons a person might want to know, joined with "; "."""
     notes = []
+    if row["author_emails"] or row["rep_emails"] or row["check_emails"]:
+        notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
     if row["crawl_error"]:
         notes.append(row["crawl_error"])
     if row["analyze_error"]:
@@ -91,7 +93,8 @@ def _note(row) -> str:
 
 def export(all_batches: bool = False) -> int:
     query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
-                      author_emails, rep_emails, check_emails, contact_links, page_status
+                      author_emails, rep_emails, check_emails, contact_links, page_status,
+                      email_pages
                FROM authors"""
     if not all_batches:
         # Scope to the most recent ingestion only.

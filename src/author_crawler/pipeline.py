@@ -8,9 +8,9 @@ Usage  (python3 -m author_crawler <command>)
   crawl                  Crawl pending author websites
   analyze                Analyze crawled markdown with LLM
   export [-a]            Write results to CSV (latest ingestion; -a for all)
-  run [-i FILE] [-a]     Run all four stages in sequence
+  run [-i FILE] [-a]     Run ingest, crawl, analyze, rescan, export in sequence
   status                 Show per-stage row counts
-  retry [--crawl] [--analyze]  Set failed/skipped rows back to pending
+  retry [--crawl] [--analyze]  Set failed rows (and crawls with a bad page) back to pending
   reset [--yes]          Wipe results and set all rows to pending (keeps URLs)
   reset --hard [--yes]   Back up, then delete the database
   debug-analyze <url>    Replay LLM call and print raw response
@@ -91,32 +91,69 @@ def cmd_export(args: argparse.Namespace) -> int:
     return export(all_batches=args.all)
 
 
+def _stage_header(name: str) -> None:
+    print(f"\n{'─' * 40}")
+    print(f"  {name.upper()}")
+    print(f"{'─' * 40}")
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    """Run all stages in sequence, stopping on the first non-zero exit."""
+    """Run ingest, crawl, analyze, rescan, (analyze again), export.
+
+    Stops early if ingest fails or analyze aborts (bad key, spend limit). A
+    crawl or analyze where nothing succeeded does not stop the run: export
+    still writes the reason for every site, and the run returns 1 at the end.
+    """
     from .ingest  import ingest
-    from .crawl   import crawl
-    from .analyze import analyze
+    from .crawl   import crawl, rescan
+    from .analyze import ABORTED, analyze
     from .export  import export
 
     if not _preflight(llm=True, browser=True):
         return 1
 
-    stages = [
-        ("ingest",  lambda: ingest(args.input),                        False),
-        ("crawl",   lambda: crawl(concurrency=args.concurrency),       True),
-        ("analyze", lambda: analyze(concurrency=args.concurrency),     True),
-        ("export",  lambda: export(all_batches=args.all),              False),
-    ]
+    nothing_succeeded = False
 
-    for name, fn, is_async in stages:
-        print(f"\n{'─' * 40}")
-        print(f"  {name.upper()}")
-        print(f"{'─' * 40}")
-        rc = asyncio.run(fn()) if is_async else fn()
-        if rc != 0:
-            print(f"\nStage '{name}' exited with code {rc}. Pipeline aborted.")
-            return rc
+    def run_stage(name: str, fn, is_async: bool = True) -> int:
+        _stage_header(name)
+        return asyncio.run(fn()) if is_async else fn()
 
+    def run_analyze(label: str) -> bool:
+        """False if analyze aborted. Notes a stage where nothing succeeded."""
+        nonlocal nothing_succeeded
+        rc = run_stage(label, lambda: analyze(concurrency=args.concurrency))
+        if rc == ABORTED:
+            print("\nAnalyze stopped early. Pipeline aborted.")
+            return False
+        nothing_succeeded |= rc != 0
+        return True
+
+    rc = run_stage("ingest", lambda: ingest(args.input), is_async=False)
+    if rc != 0:
+        print(f"\nStage 'ingest' exited with code {rc}. Pipeline aborted.")
+        return rc
+
+    nothing_succeeded |= run_stage("crawl", lambda: crawl(concurrency=args.concurrency)) != 0
+    if not run_analyze("analyze"):
+        return 1
+
+    try:
+        found = run_stage("rescan", lambda: rescan(concurrency=args.concurrency))
+    except Exception as exc:  # a failed bonus step must not cost the export
+        print(f"Rescan failed ({exc}); continuing.")
+        logging.getLogger(__name__).exception("Rescan failed")
+        found = 0
+    if found > 0 and not run_analyze("analyze (rescanned pages)"):
+        return 1
+
+    rc = run_stage("export", lambda: export(all_batches=args.all), is_async=False)
+    if rc != 0:
+        print(f"\nStage 'export' exited with code {rc}. Pipeline aborted.")
+        return rc
+
+    if nothing_succeeded:
+        print("\nPipeline finished, but a stage had work and none of it succeeded. See the export notes.")
+        return 1
     print("\nPipeline complete.")
     return 0
 
@@ -153,7 +190,12 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
 
 def cmd_retry(args: argparse.Namespace) -> int:
-    """Set failed (and skipped) rows back to pending."""
+    """Set failed (and skipped) rows back to pending.
+
+    Crawls also include sites that were crawled but had a bad page (crawl_error
+    is set) and still have no email to send to. Earlier results stay until the
+    new analysis replaces them.
+    """
     both = not (args.crawl or args.analyze)
     n_crawl = n_analyze = 0
     with get_conn() as conn:
@@ -162,7 +204,11 @@ def cmd_retry(args: argparse.Namespace) -> int:
                 """UPDATE authors
                    SET crawl_status = 'pending', crawl_error = NULL,
                        updated_at = datetime('now')
-                   WHERE crawl_status = 'failed'"""
+                   WHERE crawl_status = 'failed'
+                      OR (crawl_status = 'crawled'
+                          AND COALESCE(crawl_error, '') != ''
+                          AND COALESCE(author_emails, '') = ''
+                          AND COALESCE(rep_emails, '') = '')"""
             ).rowcount
         if args.analyze or both:
             n_analyze = conn.execute(
@@ -265,6 +311,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
                 contact_links  = NULL,
                 page_status    = NULL,
                 contact_page_url = NULL,
+                email_pages    = NULL,
                 rescanned      = 0,
                 crawl_error    = NULL,
                 analyze_error  = NULL,
@@ -387,7 +434,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status",  help="Show per-stage row counts")
 
     retry_p = sub.add_parser("retry", help="Set failed and skipped rows back to pending")
-    retry_p.add_argument("--crawl", action="store_true", help="Only failed crawls")
+    retry_p.add_argument("--crawl", action="store_true", help="Only failed crawls, and crawled sites with a bad page and no email")
     retry_p.add_argument("--analyze", action="store_true", help="Only failed/skipped analyses")
 
     reset = sub.add_parser("reset", help="Reset pipeline state for a fresh run")

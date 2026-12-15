@@ -11,6 +11,7 @@ import brotli
 import httpx2
 
 from author_crawler import analyze, db
+from author_crawler.emails import page_marker
 from tests.fakes import create_of, fake_anthropic, message, reply
 
 TEST_URL = "https://janedoe.test"
@@ -111,6 +112,11 @@ class TestAnalyze(_AnalyzeCase):
         self.assertEqual(row["page_status"], "contact_page_missing")
         self.assertEqual(row["contact_page_url"], CONTACT_URL)
 
+    def test_stores_the_page_each_email_came_from(self):
+        self._insert(markdown=f"<!-- page: {TEST_URL} -->\n{'Books. ' * 30}\n\n<!-- page: {CONTACT_URL} -->\n{PAGE}")
+        self._run(fake_anthropic(GOOD_REPLY))
+        self.assertEqual(self._row()["email_pages"], CONTACT_URL)
+
     def test_unusable_replies_fail_the_row(self):
         cases = {
             "not json": (message("not json"), "invalid response"),
@@ -165,7 +171,7 @@ class TestFailureHandling(_AnalyzeCase):
                 with db.get_conn() as conn:
                     conn.execute("DELETE FROM authors")
                 code, statuses, create = self._run_three(raises=status_error(status))
-                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual((code, statuses), (analyze.ABORTED, ["pending"] * 3))
                 self.assertEqual(create.call_count, 1)
 
     def test_spend_cap_stops_without_retrying(self):
@@ -174,7 +180,7 @@ class TestFailureHandling(_AnalyzeCase):
                 with db.get_conn() as conn:
                     conn.execute("DELETE FROM authors")
                 code, statuses, create = self._run_three(raises=status_error(429, cls=cls))
-                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual((code, statuses), (analyze.ABORTED, ["pending"] * 3))
                 self.assertEqual(create.call_count, 1)
 
     def test_your_own_spend_limit_is_a_400_and_stops_the_stage(self):
@@ -184,7 +190,7 @@ class TestFailureHandling(_AnalyzeCase):
                 with db.get_conn() as conn:
                     conn.execute("DELETE FROM authors")
                 code, statuses, create = self._run_three(raises=status_error(status))
-                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual((code, statuses), (analyze.ABORTED, ["pending"] * 3))
                 self.assertEqual(create.call_count, 2)
 
     def test_a_400_caused_by_one_page_fails_only_that_row(self):
@@ -199,6 +205,11 @@ class TestFailureHandling(_AnalyzeCase):
         self.assertEqual(code, 0)
         self.assertEqual(self._row("https://bad.test")["analyze_status"], "failed")
         self.assertEqual(self._row("https://good.test")["analyze_status"], "done")
+
+    def test_missing_key_counts_as_stopped_early(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            code, statuses, create = self._run_three()
+        self.assertEqual((code, statuses), (analyze.ABORTED, ["pending"] * 3))
 
     def test_rate_limit_gets_six_attempts_per_row(self):
         code, statuses, create = self._run_three(raises=status_error(429))
@@ -260,6 +271,9 @@ class TestRequest(unittest.TestCase):
             self.assertIs(obj["additionalProperties"], False)
             self.assertEqual(set(obj["required"]), set(obj["properties"]))
 
+    def test_prompt_explains_the_page_markers(self):
+        self.assertIn(page_marker("URL").strip(), analyze.build_request("x")["system"])
+
     def test_sends_nothing_haiku_rejects(self):
         request = analyze.build_request("x")
         self.assertFalse({"temperature", "top_p", "top_k", "response_format", "extra_body"} & request.keys())
@@ -268,6 +282,10 @@ class TestRequest(unittest.TestCase):
         # brotli < 1.2 makes every API call fail as a "Connection error".
         response = httpx2.Response(200, headers={"content-encoding": "br"}, content=brotli.compress(b"ok"))
         self.assertEqual(response.text, "ok")
+
+    def test_empty_base_url_means_the_default(self):
+        with patch.dict(os.environ, {"ANTHROPIC_BASE_URL": ""}):
+            self.assertIn("api.anthropic.com", str(analyze.make_client().base_url))
 
     def test_client_leaves_retries_to_us(self):
         self.assertEqual(analyze.make_client().max_retries, 0)

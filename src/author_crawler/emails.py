@@ -17,7 +17,7 @@ import unicodedata
 
 from .config import FREE_MAIL_DOMAINS, JUNK_EMAIL_DOMAINS
 
-_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 
 _WELL_FORMED = re.compile(
     r"[a-z0-9_%+'\-]+(?:\.[a-z0-9_%+'\-]+)*"          # local part, no empty dot parts
@@ -38,7 +38,7 @@ def _clean(address: str) -> str:
 
 def _is_junk(address: str) -> bool:
     """Malformed, an image filename, or on a placeholder/platform domain."""
-    if not _WELL_FORMED.fullmatch(address) or address.endswith(_IMAGE_EXTENSIONS):
+    if not _WELL_FORMED.fullmatch(address) or address.endswith(IMAGE_EXTENSIONS):
         return True
     domain = address.rsplit("@", 1)[1]
     return any(domain == d or domain.endswith("." + d) for d in JUNK_EMAIL_DOMAINS)
@@ -51,18 +51,22 @@ def sort_emails(
 
     author and rep are what may be bulk-sent. Anything the model typed "other",
     or that is not verifiably on the page, goes to check. Junk is dropped.
-    Each address appears once, in the first list it qualified for.
+    Each address appears once, in the first list it qualified for. If the model
+    gave one address conflicting types and one was "other", it goes to check,
+    whatever the order.
     """
     page = _prepare(markdown)  # once per site, not once per address
+    kinds: dict[str, list[str]] = {}
+    for raw, kind in found:
+        address = _clean(raw)
+        if not _is_junk(address):
+            kinds.setdefault(address, []).append(kind)
+
     author: list[str] = []
     rep: list[str] = []
     check: list[str] = []
-    seen: set[str] = set()
-    for raw, kind in found:
-        address = _clean(raw)
-        if address in seen or _is_junk(address):
-            continue
-        seen.add(address)
+    for address, given in kinds.items():
+        kind = "other" if any(k != "author" and k not in _REP_TYPES for k in given) else given[0]
         if not on_page(address, page):
             check.append(address)
         elif kind == "author":
@@ -72,6 +76,39 @@ def sort_emails(
         else:
             check.append(address)
     return author, rep, check
+
+
+# ── Page markers ──────────────────────────────────────────────────────────────
+# The crawl stores each page behind a marker line so a later stage can tell
+# which page an address came from. The format lives here, in one place.
+
+_MARKER_RE = re.compile(r"^<!-- page: (.+?) -->[ \t]*\n?", re.MULTILINE)
+
+
+def page_marker(url: str) -> str:
+    return f"<!-- page: {url} -->\n"
+
+
+def split_pages(markdown: str) -> list[tuple[str, str]]:
+    """The (url, text) of each marked page. Text before the first marker is ignored."""
+    parts = _MARKER_RE.split(markdown)  # [before, url, text, url, text, ...]
+    return [(parts[i], parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
+
+
+def source_pages(addresses: list[str], markdown: str) -> list[str]:
+    """Distinct URLs of the first page each address appears on, in order.
+
+    Returns [] when the markdown has no page markers.
+    """
+    pages = [(url, _prepare(text)) for url, text in split_pages(markdown)]
+    found: list[str] = []
+    for address in addresses:
+        for url, page in pages:
+            if on_page(address, page):
+                if url not in found:
+                    found.append(url)
+                break
+    return found
 
 
 # ── Page verification ─────────────────────────────────────────────────────────

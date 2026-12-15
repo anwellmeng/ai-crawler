@@ -93,6 +93,10 @@ class TestExport(unittest.TestCase):
         self.assertIn("parked", self._one(page_status="parked")["note"])
         self.assertEqual(self._one(author_emails="a@b.test")["note"], "")
 
+    def test_note_says_where_the_email_was(self):
+        row = self._one(author_emails="a@b.test", email_pages="https://a.test/; https://a.test/contact")
+        self.assertEqual(row["note"], "from https://a.test/; from https://a.test/contact")
+
     def test_every_site_gets_a_row(self):
         for n, status in enumerate(("done", "failed", "pending", "skipped")):
             self._insert(f"https://{n}.test/", analyze_status=status)
