@@ -5,13 +5,14 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 from author_crawler import analyze
 from author_crawler import db
 from author_crawler import export
 from author_crawler import ingest as ingest_mod
 from author_crawler import pipeline
+from tests.fakes import create_of, fake_anthropic
 
 
 class TestBuildParser(unittest.TestCase):
@@ -292,7 +293,7 @@ class _TempDbCase(unittest.TestCase):
     def _insert(self, url, crawl_status="crawled", analyze_status="done"):
         with db.get_conn() as conn:
             conn.execute(
-                """INSERT INTO authors (url, crawl_status, analyze_status, markdown, emails)
+                """INSERT INTO authors (url, crawl_status, analyze_status, markdown, author_emails)
                    VALUES (?, ?, ?, 'page', 'a@b.com')""",
                 (url, crawl_status, analyze_status),
             )
@@ -322,7 +323,9 @@ class TestReset(_TempDbCase):
         self._insert("https://a.com/")
         code, _ = self._main("reset", "--yes")
         self.assertEqual(code, 0)
-        self.assertIsNone(self._rows()["https://a.com/"]["markdown"])
+        row = self._rows()["https://a.com/"]
+        self.assertIsNone(row["markdown"])
+        self.assertIsNone(row["author_emails"])
 
     def test_refuses_without_terminal_or_yes(self):
         self._insert("https://a.com/")
@@ -357,7 +360,9 @@ class TestRetry(_TempDbCase):
         self.assertEqual(rows["https://crawl-failed.com/"]["crawl_status"], "pending")
         self.assertEqual(rows["https://llm-failed.com/"]["analyze_status"], "pending")
         self.assertEqual(rows["https://skipped.com/"]["analyze_status"], "pending")
-        self.assertEqual(rows["https://done.com/"]["emails"], "a@b.com")
+        # Earlier results stay until new ones replace them.
+        for url in ("https://done.com/", "https://llm-failed.com/"):
+            self.assertEqual(rows[url]["author_emails"], "a@b.com")
 
     def test_analyze_only(self):
         self._main("retry", "--analyze")
@@ -367,12 +372,12 @@ class TestRetry(_TempDbCase):
 class TestDebugAnalyze(_TempDbCase):
     def test_sends_the_same_request_as_analyze(self):
         self._insert("https://a.com/")
-        client = MagicMock()
-        client.chat.completions.create = AsyncMock()
-        with patch.object(analyze, "make_client", return_value=client):
-            code, _ = self._main("debug-analyze", "https://a.com/")
+        fake = fake_anthropic("raw reply")
+        with patch.object(analyze, "AsyncAnthropic", fake):
+            code, out = self._main("debug-analyze", "https://a.com/")
         self.assertEqual(code, 0)
-        client.chat.completions.create.assert_awaited_once_with(**analyze.build_request("page"))
+        self.assertIn("raw reply", out)
+        create_of(fake).assert_awaited_once_with(**analyze.build_request("page"))
 
 
 class TestMain(_TempDbCase):

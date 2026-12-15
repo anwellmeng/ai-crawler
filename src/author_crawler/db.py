@@ -14,6 +14,18 @@ from typing import Generator
 from .config import DB_PATH
 
 
+# Columns added after the first release; init_db adds any an old database lacks.
+_ADDED_COLUMNS = {
+    "batch_id": "INTEGER",
+    "author_emails": "TEXT",
+    "rep_emails": "TEXT",
+    "check_emails": "TEXT",
+    "page_status": "TEXT",
+    "contact_page_url": "TEXT",
+    "rescanned": "INTEGER DEFAULT 0",
+}
+
+
 @contextmanager
 def get_conn() -> Generator[sqlite3.Connection, None, None]:
     """
@@ -46,8 +58,14 @@ def init_db() -> None:
                 -- analyze stage
                 analyze_status   TEXT NOT NULL DEFAULT 'pending',
                 analyze_error    TEXT,
-                emails           TEXT,   -- semicolon-separated
+                emails           TEXT,   -- legacy (pre-Haiku model), no longer written
+                author_emails    TEXT,   -- semicolon-separated; safe to bulk-send
+                rep_emails       TEXT,   -- agent / publicist / booking; safe to bulk-send
+                check_emails     TEXT,   -- not verified or not clearly the author's; by hand
                 contact_links    TEXT,   -- semicolon-separated
+                page_status      TEXT,   -- model's verdict on the page (ok, blocked, ...)
+                contact_page_url TEXT,   -- unread contact page the site links to
+                rescanned        INTEGER DEFAULT 0,
 
                 -- ingestion batch: stamped by ingest, scopes export to a single run
                 batch_id         INTEGER,
@@ -56,11 +74,12 @@ def init_db() -> None:
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
             )
         """)
-        # Migrate pre-batch databases: add the column and fold legacy rows into
-        # batch 0 so the first new ingest becomes batch 1+ and export can scope.
+        # Migrate older databases: add any missing column, and fold pre-batch rows
+        # into batch 0 so the first new ingest becomes batch 1+ and export can scope.
         columns = {r["name"] for r in conn.execute("PRAGMA table_info(authors)")}
-        if "batch_id" not in columns:
-            conn.execute("ALTER TABLE authors ADD COLUMN batch_id INTEGER")
+        for name, decl in _ADDED_COLUMNS.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE authors ADD COLUMN {name} {decl}")
         conn.execute("UPDATE authors SET batch_id = 0 WHERE batch_id IS NULL")
         # Indexes on status columns so stage queries stay fast at 6k rows.
         conn.execute("""

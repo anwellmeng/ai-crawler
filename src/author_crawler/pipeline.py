@@ -168,7 +168,6 @@ def cmd_retry(args: argparse.Namespace) -> int:
             n_analyze = conn.execute(
                 """UPDATE authors
                    SET analyze_status = 'pending', analyze_error = NULL,
-                       emails = NULL, contact_links = NULL,
                        updated_at = datetime('now')
                    WHERE crawl_status = 'crawled'
                      AND analyze_status IN ('failed', 'skipped')"""
@@ -260,7 +259,13 @@ def cmd_reset(args: argparse.Namespace) -> int:
                 analyze_status = 'pending',
                 markdown       = NULL,
                 emails         = NULL,
+                author_emails  = NULL,
+                rep_emails     = NULL,
+                check_emails   = NULL,
                 contact_links  = NULL,
+                page_status    = NULL,
+                contact_page_url = NULL,
+                rescanned      = 0,
                 crawl_error    = NULL,
                 analyze_error  = NULL,
                 updated_at     = datetime('now')
@@ -271,7 +276,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
 
 def cmd_debug_analyze(args: argparse.Namespace) -> int:
     """Replay the LLM call for a single URL and print the raw response."""
-    from openai import APIError
+    from anthropic import APIError
 
     from .analyze import build_request, make_client, _truncate, _token_count
     from .config import LLM_TOKEN_LIMIT
@@ -297,19 +302,22 @@ def cmd_debug_analyze(args: argparse.Namespace) -> int:
 
     client = make_client()
     if client is None:
-        print("Error: OPENROUTER_API_KEY is not set.")
+        print("Error: ANTHROPIC_API_KEY is not set.")
         return 1
 
-    async def _call() -> str:
-        completion = await client.chat.completions.create(**build_request(markdown))
-        return completion.choices[0].message.content
+    async def _call():
+        return await client.messages.create(**build_request(markdown))
 
     try:
-        content = asyncio.run(_call())
+        message = asyncio.run(_call())
     except APIError as exc:
         print(f"Request failed: {exc}")
         return 1
 
+    # Join the text blocks directly (not via _reply_text) so a refusal or a
+    # reply cut off at max_tokens still shows what came back.
+    content = "".join(b.text for b in message.content if getattr(b, "type", None) == "text")
+    print(f"stop_reason    : {message.stop_reason}")
     print("\n── raw LLM response ──────────────────────────────────────────────")
     print(content)
     print("──────────────────────────────────────────────────────────────────")
@@ -373,7 +381,7 @@ def _build_parser() -> argparse.ArgumentParser:
     for stage_p in (crawl_p, analyze_p, run_p):
         stage_p.add_argument(
             "--concurrency", type=_positive_int, metavar="N", default=None,
-            help="Parallel sites/requests (use 2 on a free OpenRouter key)",
+            help="Parallel sites/requests",
         )
 
     sub.add_parser("status",  help="Show per-stage row counts")

@@ -4,305 +4,285 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
-import httpx
-import openai
+import anthropic
+import brotli
+import httpx2
 
-from author_crawler import db
-from author_crawler import analyze
+from author_crawler import analyze, db
+from tests.fakes import create_of, fake_anthropic, message, reply
 
-TEST_URL = "https://example.com"
-GOOD_RESPONSE = json.dumps({"emails": ["author@example.com"], "contact_links": ["https://example.com/contact"]})
-SHORT_TEXT = "hi"
-# Realistic-length markdown for tests that should reach the LLM (> _MIN_USEFUL_TOKENS=20)
-CONTACT_MARKDOWN = (
+TEST_URL = "https://janedoe.test"
+CONTACT_URL = "https://janedoe.test/contact"
+GOOD_REPLY = reply([("jane@janedoe.test", "author")], [CONTACT_URL])
+# Realistic length, so it reaches the LLM (> _MIN_USEFUL_TOKENS=20)
+PAGE = (
     "Welcome to my author website. I write literary fiction and non-fiction. "
-    "For speaking engagements and media inquiries, email me at author@example.com. "
-    "You can also fill in the contact form at https://example.com/contact."
-) * 3
-# Large enough to exceed LLM_TOKEN_LIMIT (122_000 tokens); "word " ≈ 1 token each
-LONG_TEXT = "word " * 130_000
+    "For speaking engagements and media inquiries, email me at jane@janedoe.test. "
+    "My agent is sam@agency.test. "
+    f"You can also fill in the [contact form]({CONTACT_URL})."
+)
+LONG_PAGE = "word " * 70_000  # over LLM_TOKEN_LIMIT; "word " is about 1 token
+
+SPEND_LIMITS = (anthropic.EnforcedSpendLimitReachedError, anthropic.ContractSpendLimitReachedError)
 
 
-def _make_fake_openai(content: str = GOOD_RESPONSE, raises=None):
-    """Return a mock AsyncOpenAI class whose completions return `content`."""
-    mock_cls = MagicMock()
-    mock_client = MagicMock()
-    mock_cls.return_value = mock_client
-
-    if raises:
-        mock_client.chat.completions.create = AsyncMock(side_effect=raises)
-    else:
-        mock_client.chat.completions.create = AsyncMock(
-            return_value=SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content=content))]
-            )
-        )
-    return mock_cls
-
-
-class TestTokenHelpers(unittest.TestCase):
-    def test_token_count_returns_positive_int(self):
-        result = analyze._token_count("hello world")
-        self.assertIsInstance(result, int)
-        self.assertGreater(result, 0)
-
-    def test_truncate_shortens_long_text(self):
-        result = analyze._truncate(LONG_TEXT, 10)
-        self.assertLessEqual(analyze._token_count(result), 10)
-
-    def test_truncate_noop_when_short(self):
-        short = "hello world"
-        result = analyze._truncate(short, 1000)
-        self.assertEqual(result, short)
-
-
-class TestAnalyze(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.db_path = Path(self._tmp.name) / "test.db"
-        with patch.object(db, "DB_PATH", self.db_path):
-            db.init_db()
-
-    def tearDown(self):
-        self._tmp.cleanup()
-
-    def _insert_url(self, url: str, markdown: str = "", analyze_status: str = "pending",
-                    crawl_status: str = "crawled") -> None:
-        with patch.object(db, "DB_PATH", self.db_path):
-            with db.get_conn() as conn:
-                conn.execute(
-                    """INSERT INTO authors (url, crawl_status, markdown, analyze_status)
-                       VALUES (?, ?, ?, ?)""",
-                    (url, crawl_status, markdown, analyze_status),
-                )
-
-    def _get_row(self, url: str):
-        with patch.object(db, "DB_PATH", self.db_path):
-            with db.get_conn() as conn:
-                return conn.execute(
-                    "SELECT * FROM authors WHERE url = ?", (url,)
-                ).fetchone()
-
-    def _run_analyze(self, fake_openai_cls):
-        with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(analyze, "AsyncOpenAI", fake_openai_cls), \
-             patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
-            return asyncio.run(analyze.analyze())
-
-    # ── skipped ───────────────────────────────────────────────────────────────
-
-    def test_marks_skipped_for_empty_markdown(self):
-        self._insert_url(TEST_URL, markdown="")
-        self._run_analyze(_make_fake_openai())
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "skipped")
-
-    def test_marks_skipped_for_short_markdown(self):
-        self._insert_url(TEST_URL, markdown=SHORT_TEXT)
-        self._run_analyze(_make_fake_openai())
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "skipped")
-
-    # ── done ──────────────────────────────────────────────────────────────────
-
-    def test_marks_done_on_valid_response(self):
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai())
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "done")
-        self.assertIn("author@example.com", row["emails"])
-        self.assertIn("https://example.com/contact", row["contact_links"])
-
-    def test_emails_stored_semicolon_separated(self):
-        multi = json.dumps({"emails": ["a@x.com", "b@x.com"], "contact_links": []})
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(content=multi))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["emails"], "a@x.com; b@x.com")
-
-    # ── failed ────────────────────────────────────────────────────────────────
-
-    def test_marks_failed_on_bad_json(self):
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(content="not json at all"))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "failed")
-        self.assertIsNotNone(row["analyze_error"])
-
-    def test_marks_failed_on_api_error(self):
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(raises=RuntimeError("api down")))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "failed")
-
-    # ── truncation ────────────────────────────────────────────────────────────
-
-    def test_truncates_before_sending(self):
-        original_tokens = analyze._token_count(LONG_TEXT)
-        self.assertGreater(original_tokens, analyze.LLM_TOKEN_LIMIT)  # guard: must actually be over limit
-
-        self._insert_url(TEST_URL, markdown=LONG_TEXT)
-        fake_cls = _make_fake_openai()
-        self._run_analyze(fake_cls)
-        call_args = fake_cls.return_value.chat.completions.create.call_args
-        sent_content = call_args.kwargs["messages"][1]["content"]
-        self.assertLessEqual(analyze._token_count(sent_content), analyze.LLM_TOKEN_LIMIT)
-
-    # ── idempotency ───────────────────────────────────────────────────────────
-
-    def test_skips_already_done_rows(self):
-        self._insert_url(TEST_URL, markdown="Contact me at test@example.com.",
-                         analyze_status="done")
-        fake_cls = _make_fake_openai()
-        self._run_analyze(fake_cls)
-        fake_cls.return_value.chat.completions.create.assert_not_called()
-
-    # ── robust parsing ─────────────────────────────────────────────────────────
-
-    def test_parses_fenced_json(self):
-        fenced = "```json\n" + GOOD_RESPONSE + "\n```"
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(content=fenced))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "done")
-        self.assertIn("author@example.com", row["emails"])
-
-    def test_marks_failed_on_none_content(self):
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(content=None))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "failed")
-        self.assertIn("empty model response", row["analyze_error"])
-
-    def test_coerces_string_emails(self):
-        # Model returns emails as a bare string instead of a list.
-        weird = json.dumps({"emails": "solo@example.com", "contact_links": []})
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        self._run_analyze(_make_fake_openai(content=weird))
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["emails"], "solo@example.com")
-
-    def test_retries_transient_error_then_succeeds(self):
-        good = SimpleNamespace(
-            choices=[SimpleNamespace(message=SimpleNamespace(content=GOOD_RESPONSE))]
-        )
-        mock_cls = MagicMock()
-        mock_client = MagicMock()
-        mock_cls.return_value = mock_client
-        mock_client.chat.completions.create = AsyncMock(
-            side_effect=[RuntimeError("rate limited"), good]
-        )
-        self._insert_url(TEST_URL, markdown=CONTACT_MARKDOWN)
-        # Treat RuntimeError as transient and skip the real backoff sleep.
-        with patch.object(analyze, "_RETRYABLE", (RuntimeError,)), \
-             patch.object(analyze.asyncio, "sleep", new=AsyncMock()):
-            self._run_analyze(mock_cls)
-        row = self._get_row(TEST_URL)
-        self.assertEqual(row["analyze_status"], "done")
-        self.assertEqual(mock_client.chat.completions.create.call_count, 2)
-
-
-def _status_error(status, headers=None):
-    response = httpx.Response(status, headers=headers, request=httpx.Request("POST", "https://x"))
-    cls = {401: openai.AuthenticationError, 429: openai.RateLimitError}.get(status, openai.APIStatusError)
+def status_error(status, headers=None, cls=None):
+    response = httpx2.Response(status, headers=headers, request=httpx2.Request("POST", "https://x"))
+    cls = cls or {
+        400: anthropic.BadRequestError, 401: anthropic.AuthenticationError,
+        402: anthropic.PaymentRequiredError, 403: anthropic.PermissionDeniedError,
+        404: anthropic.NotFoundError, 429: anthropic.RateLimitError, 529: anthropic.OverloadedError,
+    }[status]
     return cls(f"status {status}", response=response, body=None)
 
 
-class TestFailureHandling(unittest.TestCase):
-    setUp = TestAnalyze.setUp
-    tearDown = TestAnalyze.tearDown
-    _insert_url = TestAnalyze._insert_url
-    _get_row = TestAnalyze._get_row
+class _AnalyzeCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        for p in (patch.object(db, "DB_PATH", Path(self._tmp.name) / "test.db"),
+                  patch.object(analyze.asyncio, "sleep", new=AsyncMock())):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init_db()
 
-    def _run(self, error):
+    def _insert(self, url=TEST_URL, markdown=PAGE, analyze_status="pending", crawl_status="crawled"):
+        with db.get_conn() as conn:
+            conn.execute(
+                "INSERT INTO authors (url, crawl_status, markdown, analyze_status) VALUES (?, ?, ?, ?)",
+                (url, crawl_status, markdown, analyze_status),
+            )
+
+    def _row(self, url=TEST_URL):
+        with db.get_conn() as conn:
+            return conn.execute("SELECT * FROM authors WHERE url = ?", (url,)).fetchone()
+
+    def _run(self, fake, **kwargs):
+        with patch.object(analyze, "AsyncAnthropic", fake):
+            return asyncio.run(analyze.analyze(**kwargs))
+
+
+class TestTokenHelpers(unittest.TestCase):
+    def test_truncate_shortens_long_text(self):
+        self.assertLessEqual(analyze._token_count(analyze._truncate(LONG_PAGE, 10)), 10)
+
+    def test_truncate_noop_when_short(self):
+        self.assertEqual(analyze._truncate("hello world", 1000), "hello world")
+
+
+class TestAnalyze(_AnalyzeCase):
+    def test_too_little_text_is_skipped_without_a_call(self):
+        self._insert("https://empty.test", markdown="")
+        self._insert("https://short.test", markdown="hi")
+        fake = fake_anthropic(GOOD_REPLY)
+        self._run(fake)
+        self.assertEqual(self._row("https://empty.test")["analyze_status"], "skipped")
+        self.assertEqual(self._row("https://short.test")["analyze_status"], "skipped")
+        create_of(fake).assert_not_called()
+
+    def test_stores_emails_by_type(self):
+        self._insert()
+        self._run(fake_anthropic(reply(
+            [("jane@janedoe.test", "author"), ("sam@agency.test", "agent"), ("jan@janedoe.test", "author")],
+            [CONTACT_URL, "https://janedoe.test/invented"],
+        )))
+        row = self._row()
+        self.assertEqual(row["analyze_status"], "done")
+        self.assertEqual(row["author_emails"], "jane@janedoe.test")
+        self.assertEqual(row["rep_emails"], "sam@agency.test")
+        self.assertEqual(row["check_emails"], "jan@janedoe.test")  # not on the page
+        self.assertEqual(row["contact_links"], CONTACT_URL)
+        self.assertEqual(row["page_status"], "ok")
+
+    def test_nothing_found_is_empty_not_null(self):
+        # Export tells "found nothing" from "never analyzed" by this.
+        self._insert()
+        self._run(fake_anthropic(reply()))
+        row = self._row()
+        for column in ("author_emails", "rep_emails", "check_emails", "contact_links"):
+            self.assertEqual(row[column], "")
+
+    def test_stores_page_status_and_contact_page(self):
+        self._insert()
+        self._run(fake_anthropic(reply(page_status="contact_page_missing", contact_page_url=CONTACT_URL)))
+        row = self._row()
+        self.assertEqual(row["page_status"], "contact_page_missing")
+        self.assertEqual(row["contact_page_url"], CONTACT_URL)
+
+    def test_unusable_replies_fail_the_row(self):
+        cases = {
+            "not json": (message("not json"), "invalid response"),
+            "empty": (message(None), "empty model response"),
+            "refused": (message(None, "refusal", "general_harms"), "general_harms"),
+            "cut off": (message(GOOD_REPLY[:30], "max_tokens"), "max_tokens"),
+        }
+        for name, (msg, expected) in cases.items():
+            with self.subTest(name):
+                url = f"https://{name.replace(' ', '')}.test"
+                self._insert(url)
+                self._run(fake_anthropic(message_=msg))
+                row = self._row(url)
+                self.assertEqual(row["analyze_status"], "failed")
+                self.assertIn(expected, row["analyze_error"])
+
+    def test_failure_keeps_earlier_results(self):
+        self._insert()
+        with db.get_conn() as conn:
+            conn.execute("UPDATE authors SET author_emails = 'jane@janedoe.test'")
+        self._run(fake_anthropic(raises=RuntimeError("down")))
+        row = self._row()
+        self.assertEqual((row["analyze_status"], row["author_emails"]), ("failed", "jane@janedoe.test"))
+
+    def test_truncates_before_sending_but_checks_the_whole_page(self):
+        self._insert(markdown=LONG_PAGE + " jane@janedoe.test")
+        fake = fake_anthropic(GOOD_REPLY)
+        self._run(fake)
+        sent = create_of(fake).call_args.kwargs["messages"][0]["content"]
+        self.assertLessEqual(analyze._token_count(sent), analyze.LLM_TOKEN_LIMIT)
+        self.assertEqual(self._row()["author_emails"], "jane@janedoe.test")
+
+    def test_only_takes_pending_crawled_rows(self):
+        self._insert("https://done.test", analyze_status="done")
+        self._insert("https://uncrawled.test", crawl_status="failed")
+        fake = fake_anthropic(GOOD_REPLY)
+        self.assertEqual(self._run(fake), 0)
+        create_of(fake).assert_not_called()
+
+
+class TestFailureHandling(_AnalyzeCase):
+    def _run_three(self, **fake_kwargs):
         for n in range(3):
-            self._insert_url(f"https://{n}.com", markdown=CONTACT_MARKDOWN)
-        fake = _make_fake_openai(raises=error)
-        with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(analyze, "AsyncOpenAI", fake), \
-             patch.object(analyze.asyncio, "sleep", new=AsyncMock()):
-            code = asyncio.run(analyze.analyze(concurrency=1))
-        statuses = [self._get_row(f"https://{n}.com")["analyze_status"] for n in range(3)]
-        return code, statuses, fake.return_value.chat.completions.create
+            self._insert(f"https://{n}.test")
+        fake = fake_anthropic(GOOD_REPLY, **fake_kwargs)
+        code = self._run(fake, concurrency=1)
+        return code, [self._row(f"https://{n}.test")["analyze_status"] for n in range(3)], create_of(fake)
 
-    def test_bad_key_aborts_and_leaves_rows_pending(self):
-        code, statuses, create = self._run(_status_error(401))
-        self.assertEqual(code, 1)
-        self.assertEqual(statuses, ["pending"] * 3)
-        self.assertLess(create.call_count, 3)
+    def test_errors_that_hit_every_row_stop_the_stage(self):
+        for status in (401, 402, 404):
+            with self.subTest(status):
+                with db.get_conn() as conn:
+                    conn.execute("DELETE FROM authors")
+                code, statuses, create = self._run_three(raises=status_error(status))
+                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual(create.call_count, 1)
 
-    def test_no_credits_aborts(self):
-        code, statuses, _ = self._run(_status_error(402))
-        self.assertEqual((code, statuses), (1, ["pending"] * 3))
+    def test_spend_cap_stops_without_retrying(self):
+        for cls in SPEND_LIMITS:
+            with self.subTest(cls.__name__):
+                with db.get_conn() as conn:
+                    conn.execute("DELETE FROM authors")
+                code, statuses, create = self._run_three(raises=status_error(429, cls=cls))
+                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual(create.call_count, 1)
 
-    def test_per_row_errors_return_1_when_nothing_succeeds(self):
-        code, statuses, _ = self._run(_status_error(403))
-        self.assertEqual((code, statuses), (1, ["failed"] * 3))
+    def test_your_own_spend_limit_is_a_400_and_stops_the_stage(self):
+        # Every request fails, including the known-good one sent to find out.
+        for status in (400, 403):
+            with self.subTest(status):
+                with db.get_conn() as conn:
+                    conn.execute("DELETE FROM authors")
+                code, statuses, create = self._run_three(raises=status_error(status))
+                self.assertEqual((code, statuses), (1, ["pending"] * 3))
+                self.assertEqual(create.call_count, 2)
+
+    def test_a_400_caused_by_one_page_fails_only_that_row(self):
+        async def create(**kwargs):
+            if "BADPAGE" in kwargs["messages"][0]["content"]:
+                raise status_error(400)
+            return message(GOOD_REPLY)
+
+        self._insert("https://bad.test", markdown=PAGE + "BADPAGE")
+        self._insert("https://good.test")
+        code = self._run(fake_anthropic(side_effect=create), concurrency=1)
+        self.assertEqual(code, 0)
+        self.assertEqual(self._row("https://bad.test")["analyze_status"], "failed")
+        self.assertEqual(self._row("https://good.test")["analyze_status"], "done")
 
     def test_rate_limit_gets_six_attempts_per_row(self):
-        _, statuses, create = self._run(_status_error(429))
-        self.assertEqual(statuses, ["failed"] * 3)
+        code, statuses, create = self._run_three(raises=status_error(429))
+        self.assertEqual((code, statuses), (1, ["failed"] * 3))
         self.assertEqual(create.call_count, 18)
 
+    def test_overload_is_retried_until_it_works(self):
+        self._insert()
+        fake = fake_anthropic(side_effect=[status_error(529), status_error(529), message(GOOD_REPLY)])
+        self._run(fake)
+        self.assertEqual(self._row()["analyze_status"], "done")
+
     def test_retry_delay_honors_retry_after_up_to_the_cap(self):
-        self.assertGreaterEqual(analyze._retry_delay(_status_error(429, {"retry-after": "7"}), 0), 7)
-        self.assertLessEqual(analyze._retry_delay(_status_error(429, {"retry-after": "900"}), 0), 60.5)
+        self.assertGreaterEqual(analyze._retry_delay(status_error(429, {"retry-after": "7"}), 0), 7)
+        self.assertLessEqual(analyze._retry_delay(status_error(429, {"retry-after": "900"}), 0), 60.5)
 
 
-class TestCheckLlm(unittest.TestCase):
-    def _check(self, **fake):
-        client = _make_fake_openai(**fake)
-        with patch.object(analyze, "AsyncOpenAI", client), \
-             patch.object(analyze.asyncio, "sleep", new=AsyncMock()):
-            return asyncio.run(analyze.check_llm()), client.return_value.chat.completions.create
+class TestCheckLlm(_AnalyzeCase):
+    def _check(self, **kwargs):
+        fake = fake_anthropic(GOOD_REPLY, **kwargs)
+        with patch.object(analyze, "AsyncAnthropic", fake):
+            return asyncio.run(analyze.check_llm()), create_of(fake)
 
     def test_sends_the_real_request_shape(self):
         problem, create = self._check()
         self.assertIsNone(problem)
-        sent = create.call_args.kwargs
-        self.assertEqual(sent.keys(), analyze.build_request("x").keys())
+        self.assertEqual(create.call_args.kwargs.keys(), analyze.build_request("x").keys())
 
-    def test_bad_key_is_reported(self):
-        problem, _ = self._check(raises=_status_error(401))
-        self.assertIn("401", problem)
+    def test_bad_key_and_spend_limits_are_reported(self):
+        self.assertIn("401", self._check(raises=status_error(401))[0])
+        for cls in SPEND_LIMITS:
+            self.assertIsNotNone(self._check(raises=status_error(429, cls=cls))[0])
 
     def test_rate_limit_is_not_a_problem(self):
-        problem, _ = self._check(raises=_status_error(429))
-        self.assertIsNone(problem)
+        self.assertIsNone(self._check(raises=status_error(429))[0])
 
     def test_missing_key_is_reported(self):
-        with patch.dict(os.environ, {"OPENROUTER_API_KEY": ""}):
-            problem, _ = self._check()
-        self.assertIn("OPENROUTER_API_KEY", problem)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}):
+            problem, create = self._check()
+        self.assertIn("ANTHROPIC_API_KEY", problem)
+        create.assert_not_called()
+
+
+class TestRequest(unittest.TestCase):
+    def _objects(self, schema):
+        if isinstance(schema, dict):
+            if schema.get("type") == "object":
+                yield schema
+            for value in schema.values():
+                yield from self._objects(value)
+
+    def test_schema_meets_the_api_rules(self):
+        # The API rejects objects without additionalProperties: false, and
+        # optional properties would let the model leave a field out.
+        schema = analyze.build_request("x")["output_config"]["format"]["schema"]
+        found = list(self._objects(schema))
+        self.assertEqual(len(found), 2)
+        for obj in found:
+            self.assertIs(obj["additionalProperties"], False)
+            self.assertEqual(set(obj["required"]), set(obj["properties"]))
+
+    def test_sends_nothing_haiku_rejects(self):
+        request = analyze.build_request("x")
+        self.assertFalse({"temperature", "top_p", "top_k", "response_format", "extra_body"} & request.keys())
+
+    def test_compressed_replies_can_be_read(self):
+        # brotli < 1.2 makes every API call fail as a "Connection error".
+        response = httpx2.Response(200, headers={"content-encoding": "br"}, content=brotli.compress(b"ok"))
+        self.assertEqual(response.text, "ok")
+
+    def test_client_leaves_retries_to_us(self):
+        self.assertEqual(analyze.make_client().max_retries, 0)
 
 
 class TestParseResponse(unittest.TestCase):
-    def test_plain_json(self):
-        emails, links = analyze._parse_response(GOOD_RESPONSE)
-        self.assertEqual(emails, ["author@example.com"])
-        self.assertEqual(links, ["https://example.com/contact"])
+    def test_enum_values_are_compared_without_case(self):
+        result = analyze._parse_response(
+            reply([("a@b.test", "Author"), ("c@d.test", "editor")], page_status="Blocked"))
+        self.assertEqual(result.emails, [("a@b.test", "author"), ("c@d.test", "other")])
+        self.assertEqual(result.page_status, "blocked")
 
-    def test_fenced_json(self):
-        emails, _ = analyze._parse_response("```json\n" + GOOD_RESPONSE + "\n```")
-        self.assertEqual(emails, ["author@example.com"])
-
-    def test_none_raises_value_error(self):
-        with self.assertRaises(ValueError):
-            analyze._parse_response(None)
-
-    def test_garbage_raises_json_error(self):
+    def test_garbage_raises(self):
         with self.assertRaises(json.JSONDecodeError):
             analyze._parse_response("not json at all")
-
-    def test_coerces_and_strips(self):
-        emails, links = analyze._parse_response(
-            json.dumps({"emails": "  a@x.com ", "contact_links": ["", "u", 5]})
-        )
-        self.assertEqual(emails, ["a@x.com"])
-        self.assertEqual(links, ["u"])
 
 
 if __name__ == "__main__":

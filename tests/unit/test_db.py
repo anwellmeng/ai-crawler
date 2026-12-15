@@ -25,7 +25,8 @@ class TestInitDb(unittest.TestCase):
         expected = {
             "url", "crawl_status", "markdown", "crawl_error",
             "analyze_status", "analyze_error", "emails", "contact_links",
-            "batch_id", "created_at", "updated_at",
+            "author_emails", "rep_emails", "check_emails", "page_status",
+            "contact_page_url", "rescanned", "batch_id", "created_at", "updated_at",
         }
         self.assertTrue(expected.issubset(cols))
 
@@ -57,7 +58,7 @@ class TestInitDb(unittest.TestCase):
                 batch = conn.execute(
                     "SELECT batch_id FROM authors WHERE url = 'https://legacy.com/'"
                 ).fetchone()[0]
-        self.assertIn("batch_id", cols)
+        self.assertLessEqual({"batch_id", "author_emails", "rescanned"}, cols)
         self.assertEqual(batch, 0)
 
 
