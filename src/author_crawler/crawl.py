@@ -30,13 +30,13 @@ from urllib.parse import urljoin, urlparse
 
 from crawl4ai import AsyncWebCrawler
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
-from config import (
+from .config import (
     CRAWL_CONCURRENCY,
     CRAWL_KEYWORDS,
     CRAWL_MAX_PAGES,
 )
 
-from db import get_conn
+from .db import get_conn
 
 logger = logging.getLogger(__name__)
 
@@ -137,9 +137,23 @@ def _mark_crawl_failed(url: str, error: str) -> None:
         )
 
 
+# ── Preflight ─────────────────────────────────────────────────────────────────
+
+async def check_browser() -> str | None:
+    """Launch and close the browser. Returns a problem, or None."""
+    try:
+        async with AsyncWebCrawler(config=BrowserConfig(verbose=False)):
+            pass
+    except Exception as exc:  # Playwright raises its own Error subclass
+        if "Executable doesn't exist" in str(exc):
+            return "Headless browser is not installed. Run: crawl4ai-setup"
+        return f"Browser failed to launch: {exc}"
+    return None
+
+
 # ── Stage entry point ─────────────────────────────────────────────────────────
 
-async def crawl() -> int:
+async def crawl(concurrency: int | None = None) -> int:
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT url FROM authors WHERE crawl_status = 'pending'"
@@ -150,31 +164,45 @@ async def crawl() -> int:
         print("No pending URLs to crawl.")
         return 0
 
-    print(f"Crawling {len(urls)} author(s) (concurrency={CRAWL_CONCURRENCY})...")
+    concurrency = concurrency or CRAWL_CONCURRENCY
+    print(f"Crawling {len(urls)} author(s) (concurrency={concurrency})...")
 
     run_config = CrawlerRunConfig()
 
-    semaphore = asyncio.Semaphore(CRAWL_CONCURRENCY)
+    semaphore = asyncio.Semaphore(concurrency)
     succeeded = 0
     failed = 0
 
-    async with AsyncWebCrawler(config=BrowserConfig()) as crawler:
-        tasks = [
-            asyncio.create_task(_crawl_one(crawler, url, run_config, semaphore))
-            for url in urls
-        ]
-        for coro in asyncio.as_completed(tasks):
-            url, markdown, error = await coro
-            if error:
-                _mark_crawl_failed(url, error)
-                failed += 1
-            else:
-                _mark_crawled(url, markdown)
-                succeeded += 1
+    try:
+        async with AsyncWebCrawler(config=BrowserConfig()) as crawler:
+            tasks = [
+                asyncio.create_task(_crawl_one(crawler, url, run_config, semaphore))
+                for url in urls
+            ]
+            try:
+                for coro in asyncio.as_completed(tasks):
+                    url, markdown, error = await coro
+                    if error:
+                        _mark_crawl_failed(url, error)
+                        failed += 1
+                    else:
+                        _mark_crawled(url, markdown)
+                        succeeded += 1
 
-            completed = succeeded + failed
-            if completed % 100 == 0:
-                print(f"  {completed}/{len(urls)} complete …")
+                    completed = succeeded + failed
+                    if completed % 100 == 0:
+                        print(f"  {completed}/{len(urls)} complete …")
+            finally:
+                # On Ctrl-C, stop the workers before the browser closes under them.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    except Exception:
+        # Ctrl-C also kills Playwright's driver, so closing the browser fails.
+        # Report the interrupt, not that error.
+        if asyncio.current_task().cancelling():
+            raise asyncio.CancelledError from None
+        raise
 
     print(f"Crawl complete: {succeeded} succeeded, {failed} failed.")
-    return 0
+    return 0 if succeeded else 1

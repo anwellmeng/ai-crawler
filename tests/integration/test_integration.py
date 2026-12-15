@@ -3,21 +3,18 @@ import asyncio
 import csv
 import json
 import os
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "author_crawler"))
-
-import db
-import ingest
-import crawl
-import analyze
-import export
-import pipeline
+from author_crawler import db
+from author_crawler import ingest
+from author_crawler import crawl
+from author_crawler import analyze
+from author_crawler import export
+from author_crawler import pipeline
 from tests.integration import AUTHOR_URLS, make_authors_csv
 
 FAKE_MARKDOWN = (
@@ -162,7 +159,7 @@ class TestFullPipeline(unittest.TestCase):
              patch.object(analyze, "AsyncOpenAI", _make_fake_openai()), \
              patch.object(export, "AUTHORS_CONTACTS_CSV", out_csv), \
              patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
-            result = pipeline.cmd_run(argparse.Namespace(input=None, all=False))
+            result = pipeline.cmd_run(argparse.Namespace(input=None, all=False, concurrency=None))
 
         self.assertEqual(result, 0)
         self.assertTrue(out_csv.exists())
@@ -178,8 +175,9 @@ class TestFullPipeline(unittest.TestCase):
     def test_cmd_run_aborts_on_stage_failure(self):
         """cmd_run stops and returns non-zero if any stage fails."""
         with patch.object(db, "DB_PATH", self.db_path), \
-             patch.object(ingest, "AUTHORS_CSV", self.tmp / "nonexistent.csv"):
-            result = pipeline.cmd_run(argparse.Namespace(input=None, all=False))
+             patch.object(ingest, "AUTHORS_CSV", self.tmp / "nonexistent.csv"), \
+             patch.object(pipeline, "_preflight", return_value=True):
+            result = pipeline.cmd_run(argparse.Namespace(input=None, all=False, concurrency=None))
 
         self.assertNotEqual(result, 0)
         # crawl never ran — all rows still pending (table is empty in this case)

@@ -20,9 +20,9 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from config import AUTHORS_CONTACTS_CSV, OUTPUTS_DIR
-from db import get_conn
-from utils import is_blocked_url
+from .config import AUTHORS_CONTACTS_CSV, OUTPUTS_DIR
+from .db import get_conn
+from .utils import is_blocked_url
 
 logger = logging.getLogger(__name__)
 

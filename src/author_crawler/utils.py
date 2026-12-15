@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from config import BLOCKED_DOMAINS
+from .config import BLOCKED_DOMAINS
 
 
 def is_blocked_url(url: str) -> bool:

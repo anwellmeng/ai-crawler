@@ -14,28 +14,33 @@ Status transitions:
   pending → done     (successful extraction)
   pending → failed   (API error or invalid JSON response)
   pending → skipped  (empty / too-short markdown)
+
+Errors that would fail every row (bad key, no credits, unknown model) abort
+the stage and leave the unprocessed rows pending.
 """
 from __future__ import annotations
 
-import asyncio, json, logging, os, re
+import asyncio, json, logging, os, random, re
 from pathlib import Path
 
 from dotenv import load_dotenv
 from openai import (
     AsyncOpenAI,
     APIConnectionError,
+    APIError,
+    APIStatusError,
     APITimeoutError,
     InternalServerError,
     RateLimitError,
 )
 
-from config import (
+from .config import (
     LLM_CONCURRENCY,
     LLM_MAX_TOKENS,
     LLM_MODEL,
     LLM_TOKEN_LIMIT,
 )
-from db import get_conn
+from .db import get_conn
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 
@@ -62,8 +67,18 @@ _MIN_USEFUL_TOKENS = 20
 
 # Transient API errors worth retrying with exponential backoff.
 _RETRYABLE = (RateLimitError, APITimeoutError, InternalServerError, APIConnectionError)
-_MAX_RETRIES = 4          # total attempts = _MAX_RETRIES (1 initial + 3 retries)
+_MAX_RETRIES = 6          # total attempts = _MAX_RETRIES (1 initial + 5 retries)
+_MAX_DELAY = 60.0         # longest single backoff, seconds
 _REQUEST_TIMEOUT = 60.0   # seconds per API call
+
+# HTTP statuses that will fail for every row: bad key, no credits, unknown model.
+# Matched by code because the SDK has no exception class for 402. 400 and 403
+# stay per-row, since one page's content can cause them.
+_FATAL_STATUS = {401, 402, 404}
+
+
+class StageAbort(Exception):
+    """Raised by a worker to stop the whole analyze stage."""
 
 # Matches the first {...} block (greedy), tolerating ```json fences / prose.
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
@@ -170,9 +185,13 @@ async def _analyze_one(
     semaphore: asyncio.Semaphore,
     url: str,
     markdown: str,
+    aborted: asyncio.Event,
 ) -> tuple[str, str, list[str], list[str], str | None]:
     """Returns (url, status, emails, contact_links, error_msg)."""
     async with semaphore:
+        # A queued worker can get the slot before the main coroutine cancels it.
+        if aborted.is_set():
+            raise asyncio.CancelledError
         tok = _token_count(markdown)
 
         if tok < _MIN_USEFUL_TOKENS:
@@ -189,8 +208,53 @@ async def _analyze_one(
             return url, "done", emails, contact_links, None
         except (json.JSONDecodeError, ValueError) as exc:
             return url, "failed", [], [], f"invalid response: {exc}"
+        except APIStatusError as exc:
+            if exc.status_code in _FATAL_STATUS:
+                aborted.set()
+                raise StageAbort(f"HTTP {exc.status_code}: {exc}") from exc
+            return url, "failed", [], [], str(exc)
         except Exception as exc:
             return url, "failed", [], [], str(exc)
+
+
+def build_request(markdown: str) -> dict:
+    """Arguments for chat.completions.create, shared by every caller."""
+    return {
+        "model": LLM_MODEL,
+        "max_tokens": LLM_MAX_TOKENS,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": markdown},
+        ],
+        "response_format": {"type": "json_object"},
+        "extra_body": {"reasoning": {"effort": "low"}},
+    }
+
+
+def make_client() -> AsyncOpenAI | None:
+    """Return an OpenRouter client, or None if no API key is set."""
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        return None
+    return AsyncOpenAI(
+        api_key=api_key,
+        base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+        timeout=_REQUEST_TIMEOUT,
+        max_retries=0,  # _create_with_retry is the only retry loop
+    )
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    """Exponential backoff, stretched to the server's Retry-After if longer."""
+    delay = 2 ** attempt
+    response = getattr(exc, "response", None)
+    if response is not None:
+        try:
+            delay = max(delay, float(response.headers.get("retry-after", 0)))
+        except ValueError:
+            pass  # HTTP-date form: keep the exponential delay
+    # Jitter so concurrent workers don't retry in lockstep.
+    return min(delay, _MAX_DELAY) + random.uniform(0, 0.5)
 
 
 async def _create_with_retry(client: AsyncOpenAI, url: str, markdown: str):
@@ -198,30 +262,35 @@ async def _create_with_retry(client: AsyncOpenAI, url: str, markdown: str):
     exponential backoff. Non-transient errors propagate immediately."""
     for attempt in range(_MAX_RETRIES):
         try:
-            return await client.chat.completions.create(
-                model=LLM_MODEL,
-                max_tokens=LLM_MAX_TOKENS,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": markdown},
-                ],
-                response_format={"type": "json_object"},
-                extra_body={"reasoning": {"effort": "low"}},
-            )
+            return await client.chat.completions.create(**build_request(markdown))
         except _RETRYABLE as exc:
             if attempt == _MAX_RETRIES - 1:
                 raise
-            delay = 2 ** attempt
+            delay = _retry_delay(exc, attempt)
             logger.warning(
-                "Transient API error for %s (attempt %d/%d): %s — retrying in %ds",
+                "Transient API error for %s (attempt %d/%d): %s — retrying in %.1fs",
                 url, attempt + 1, _MAX_RETRIES, exc, delay,
             )
             await asyncio.sleep(delay)
 
 
+async def check_llm() -> str | None:
+    """Send one small request of the real shape. Returns a problem, or None."""
+    client = make_client()
+    if client is None:
+        return "OPENROUTER_API_KEY is not set (see .env.example)."
+    try:
+        await _create_with_retry(client, "preflight", "Contact: jane@janedoe.com")
+    except RateLimitError:
+        return None  # the key works; the stage will back off on its own
+    except APIError as exc:
+        return f"Test call to {LLM_MODEL} failed: {exc}"
+    return None
+
+
 # ── Stage entry point ─────────────────────────────────────────────────────────
 
-async def analyze() -> int:
+async def analyze(concurrency: int | None = None) -> int:
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT url, markdown FROM authors
@@ -232,44 +301,52 @@ async def analyze() -> int:
         print("No rows ready to analyze.")
         return 0
 
-    print(f"Analyzing {len(rows)} author(s) (concurrency={LLM_CONCURRENCY})...")
-
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
+    client = make_client()
+    if client is None:
         print("Error: OPENROUTER_API_KEY is not set.")
         return 1
 
-    client = AsyncOpenAI(
-        api_key=api_key,
-        base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-        timeout=_REQUEST_TIMEOUT,
-    )
+    concurrency = concurrency or LLM_CONCURRENCY
+    print(f"Analyzing {len(rows)} author(s) (concurrency={concurrency})...")
 
-    semaphore = asyncio.Semaphore(LLM_CONCURRENCY)
+    semaphore = asyncio.Semaphore(concurrency)
     done = failed = skipped = 0
+    aborted = asyncio.Event()
 
     tasks = [
         asyncio.create_task(
-            _analyze_one(client, semaphore, row["url"], row["markdown"] or "")
+            _analyze_one(client, semaphore, row["url"], row["markdown"] or "", aborted)
         )
         for row in rows
     ]
 
-    for coro in asyncio.as_completed(tasks):
-        url, status, emails, contact_links, error = await coro
-        if status == "done":
-            _mark_done(url, emails, contact_links)
-            done += 1
-        elif status == "skipped":
-            _mark_skipped(url, error)
-            skipped += 1
-        else:
-            _mark_failed(url, error)
-            failed += 1
+    try:
+        for coro in asyncio.as_completed(tasks):
+            url, status, emails, contact_links, error = await coro
+            if status == "done":
+                _mark_done(url, emails, contact_links)
+                done += 1
+            elif status == "skipped":
+                _mark_skipped(url, error)
+                skipped += 1
+            else:
+                _mark_failed(url, error)
+                failed += 1
 
-        completed = done + failed + skipped
-        if completed % 100 == 0:
-            print(f"  {completed}/{len(rows)} complete …")
+            completed = done + failed + skipped
+            if completed % 100 == 0:
+                print(f"  {completed}/{len(rows)} complete …")
+    except StageAbort as abort:
+        left = len(rows) - done - failed - skipped
+        print(f"Analyze aborted: {abort}")
+        print(f"  {done} done, {failed} failed, {skipped} skipped, {left} left pending.")
+        logger.error("Analyze aborted: %s", abort)
+        return 1
+    finally:
+        # Covers abort and Ctrl-C: nothing is left running or unretrieved.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     print(f"Analyze complete: {done} done, {failed} failed, {skipped} skipped.")
-    return 0
+    return 1 if failed and not done else 0

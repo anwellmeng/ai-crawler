@@ -11,13 +11,12 @@ from __future__ import annotations
 import csv
 import itertools
 import logging
-import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
-from config import AUTHORS_CSV
-from db import get_conn, init_db
-from utils import is_blocked_url
+from .config import AUTHORS_CSV
+from .db import get_conn, init_db
+from .utils import is_blocked_url
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +93,3 @@ def ingest(csv_path: Path | None = None) -> int:
     blocked_msg = f" {blocked} blocked domain(s) skipped." if blocked else ""
     print(f"Ingested {inserted} new author(s). ({skipped} already in database.{blocked_msg})")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(ingest())

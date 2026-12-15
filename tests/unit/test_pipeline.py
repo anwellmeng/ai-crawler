@@ -1,18 +1,17 @@
 import argparse
 import csv
-import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "author_crawler"))
-
-import db
-import export
-import ingest as ingest_mod
-import pipeline
+from author_crawler import analyze
+from author_crawler import db
+from author_crawler import export
+from author_crawler import ingest as ingest_mod
+from author_crawler import pipeline
 
 
 class TestBuildParser(unittest.TestCase):
@@ -20,7 +19,8 @@ class TestBuildParser(unittest.TestCase):
         self.parser = pipeline._build_parser()
 
     def test_all_commands_registered(self):
-        for cmd in ("ingest", "crawl", "analyze", "export", "run", "status", "dump-md"):
+        for cmd in ("ingest", "crawl", "analyze", "export", "run", "status", "dump-md",
+                    "retry", "reset"):
             args = self.parser.parse_args([cmd])
             self.assertEqual(args.command, cmd)
 
@@ -147,25 +147,26 @@ class TestCmdRunInputRouting(unittest.TestCase):
             captured.append(csv_path)
             return 0
 
-        async def fake_crawl():
+        async def fake_crawl(concurrency=None):
             return 0
 
-        async def fake_analyze():
+        async def fake_analyze(concurrency=None):
             return 0
 
         def fake_export(all_batches=False):
             return 0
 
-        args = argparse.Namespace(input=input_val, all=False)
+        args = argparse.Namespace(input=input_val, all=False, concurrency=None)
         # cmd_run does local imports ("from ingest import ingest"), so patch
         # the function on the already-loaded module object.
-        import crawl as crawl_mod
-        import analyze as analyze_mod
-        import export as export_mod
+        from author_crawler import crawl as crawl_mod
+        from author_crawler import analyze as analyze_mod
+        from author_crawler import export as export_mod
         with patch.object(ingest_mod, "ingest", fake_ingest), \
              patch.object(crawl_mod, "crawl", fake_crawl), \
              patch.object(analyze_mod, "analyze", fake_analyze), \
-             patch.object(export_mod, "export", fake_export):
+             patch.object(export_mod, "export", fake_export), \
+             patch.object(pipeline, "_preflight", return_value=True):
             pipeline.cmd_run(args)
 
         return captured
@@ -275,6 +276,130 @@ class TestCmdDumpMd(unittest.TestCase):
         self.assertEqual(result, 0)
         files = list((self.outputs_dir / "md_dumps").iterdir())
         self.assertEqual(len(files), 2)
+
+
+class _TempDbCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.db_path = self.tmp / "test.db"
+        patcher = patch.object(db, "DB_PATH", self.db_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self._tmp.cleanup)
+        db.init_db()
+
+    def _insert(self, url, crawl_status="crawled", analyze_status="done"):
+        with db.get_conn() as conn:
+            conn.execute(
+                """INSERT INTO authors (url, crawl_status, analyze_status, markdown, emails)
+                   VALUES (?, ?, ?, 'page', 'a@b.com')""",
+                (url, crawl_status, analyze_status),
+            )
+
+    def _rows(self):
+        with db.get_conn() as conn:
+            return {r["url"]: dict(r) for r in conn.execute("SELECT * FROM authors")}
+
+    def _main(self, *argv, tty=True, answer="n"):
+        out = StringIO()
+        with patch.object(pipeline, "_configure_logging"), \
+             patch("sys.stdin.isatty", return_value=tty), \
+             patch("builtins.input", return_value=answer), \
+             redirect_stdout(out):
+            code = pipeline.main(list(argv))
+        return code, out.getvalue()
+
+
+class TestReset(_TempDbCase):
+    def test_declining_changes_nothing(self):
+        self._insert("https://a.com/")
+        code, _ = self._main("reset")
+        self.assertEqual(code, 1)
+        self.assertEqual(self._rows()["https://a.com/"]["markdown"], "page")
+
+    def test_yes_flag_resets(self):
+        self._insert("https://a.com/")
+        code, _ = self._main("reset", "--yes")
+        self.assertEqual(code, 0)
+        self.assertIsNone(self._rows()["https://a.com/"]["markdown"])
+
+    def test_refuses_without_terminal_or_yes(self):
+        self._insert("https://a.com/")
+        code, _ = self._main("reset", "--hard", tty=False)
+        self.assertEqual(code, 2)
+        self.assertTrue(self.db_path.exists())
+
+    def test_hard_backs_up_then_removes_all_db_files(self):
+        self._insert("https://a.com/")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{self.db_path}{suffix}").touch()
+        code, _ = self._main("reset", "--hard", "--yes")
+        self.assertEqual(code, 0)
+        self.assertEqual(list(self.tmp.glob("test.db*")), [])
+        (backup,) = (self.tmp / "backups").glob("*.db")
+        with patch.object(db, "DB_PATH", backup):
+            self.assertIn("https://a.com/", self._rows())
+
+
+class TestRetry(_TempDbCase):
+    def setUp(self):
+        super().setUp()
+        self._insert("https://crawl-failed.com/", "failed", "pending")
+        self._insert("https://llm-failed.com/", "crawled", "failed")
+        self._insert("https://skipped.com/", "crawled", "skipped")
+        self._insert("https://done.com/")
+
+    def test_retries_both_stages(self):
+        code, _ = self._main("retry")
+        rows = self._rows()
+        self.assertEqual(code, 0)
+        self.assertEqual(rows["https://crawl-failed.com/"]["crawl_status"], "pending")
+        self.assertEqual(rows["https://llm-failed.com/"]["analyze_status"], "pending")
+        self.assertEqual(rows["https://skipped.com/"]["analyze_status"], "pending")
+        self.assertEqual(rows["https://done.com/"]["emails"], "a@b.com")
+
+    def test_analyze_only(self):
+        self._main("retry", "--analyze")
+        self.assertEqual(self._rows()["https://crawl-failed.com/"]["crawl_status"], "failed")
+
+
+class TestDebugAnalyze(_TempDbCase):
+    def test_sends_the_same_request_as_analyze(self):
+        self._insert("https://a.com/")
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock()
+        with patch.object(analyze, "make_client", return_value=client):
+            code, _ = self._main("debug-analyze", "https://a.com/")
+        self.assertEqual(code, 0)
+        client.chat.completions.create.assert_awaited_once_with(**analyze.build_request("page"))
+
+
+class TestMain(_TempDbCase):
+    def test_help_creates_no_files(self):
+        with patch.object(db, "DB_PATH", self.tmp / "none.db"), \
+             patch.object(pipeline, "_configure_logging") as logging_setup, \
+             redirect_stdout(StringIO()), self.assertRaises(SystemExit):
+            pipeline.main(["--help"])
+        logging_setup.assert_not_called()
+        self.assertFalse((self.tmp / "none.db").exists())
+
+    def test_ctrl_c_returns_130(self):
+        with patch.dict(pipeline._COMMANDS, {"status": MagicMock(side_effect=KeyboardInterrupt)}):
+            code, out = self._main("status")
+        self.assertEqual(code, 130)
+        self.assertIn("re-run", out)
+
+    def test_run_stops_at_failed_preflight(self):
+        with patch.object(pipeline, "_preflight", return_value=False), \
+             patch.object(ingest_mod, "ingest") as ingest_stage:
+            code, _ = self._main("run")
+        self.assertEqual(code, 1)
+        ingest_stage.assert_not_called()
+
+    def test_concurrency_must_be_positive(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            pipeline._build_parser().parse_args(["analyze", "--concurrency", "0"])
 
 
 if __name__ == "__main__":

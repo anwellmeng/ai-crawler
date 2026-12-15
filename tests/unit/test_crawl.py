@@ -1,15 +1,12 @@
 import asyncio
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "author_crawler"))
-
-import db
-import crawl
+from author_crawler import db
+from author_crawler import crawl
 
 TEST_URL = "https://example.com"
 FAKE_MARKDOWN = "Contact me at test@example.com or use my contact form."
@@ -202,6 +199,59 @@ class TestCrawl(unittest.TestCase):
         self.assertNotIn("https://example.com/blog", fake.called_urls)
         self.assertIn("Home page", row["markdown"])
         self.assertIn("Content of https://example.com/contact", row["markdown"])
+
+    def test_returns_1_when_every_site_fails(self):
+        self._insert_url(TEST_URL)
+        self.assertEqual(self._run_crawl(ErrorCrawler()), 1)
+
+    def test_interrupt_survives_a_failing_browser_close(self):
+        class ClosingFails:
+            def __init__(self, config=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                raise RuntimeError("Browser.close: Connection closed")
+
+            async def arun(self, url, config=None):
+                await asyncio.sleep(10)
+
+        async def interrupt():
+            task = asyncio.create_task(crawl.crawl())
+            await asyncio.sleep(0.05)
+            task.cancel()
+            await task
+
+        self._insert_url(TEST_URL)
+        with patch.object(db, "DB_PATH", self.db_path), \
+             patch.object(crawl, "AsyncWebCrawler", ClosingFails), \
+             self.assertRaises(asyncio.CancelledError):
+            asyncio.run(interrupt())
+
+
+class TestCheckBrowser(unittest.TestCase):
+    def _check(self, error=None):
+        class Ctx:
+            def __init__(self, config=None):
+                pass
+
+            async def __aenter__(self):
+                if error:
+                    raise error
+
+            async def __aexit__(self, *_):
+                return False
+
+        with patch.object(crawl, "AsyncWebCrawler", Ctx):
+            return asyncio.run(crawl.check_browser())
+
+    def test_ok(self):
+        self.assertIsNone(self._check())
+
+    def test_missing_browser_says_how_to_install(self):
+        self.assertIn("crawl4ai-setup", self._check(Exception("Executable doesn't exist at /x")))
 
 
 if __name__ == "__main__":

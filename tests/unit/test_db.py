@@ -1,12 +1,9 @@
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "author_crawler"))
-
-import db
+from author_crawler import db
 
 
 def _temp_db():
