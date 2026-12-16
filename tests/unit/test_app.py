@@ -29,6 +29,31 @@ class TestEnvironment(unittest.TestCase):
                 for name in ("PLAYWRIGHT_BROWSERS_PATH", "CRAWL4_AI_BASE_DIRECTORY", "TIKTOKEN_CACHE_DIR"):
                     self.assertTrue(os.environ[name].startswith(str(home)), name)
 
+    def test_setup_tells_config_where_data_and_logs_go(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"AUTHOR_CRAWLER_HOME": ""}):
+            with patch.object(app, "app_home", return_value=Path(tmp) / "h"):
+                home = app.setup_environment()
+            self.assertEqual(os.environ["AUTHOR_CRAWLER_HOME"], str(home))
+
+    def test_config_folders_follow_the_variable_when_it_is_not_empty(self):
+        code = "from author_crawler import config as c; print(c.DATA_DIR, c.LOGS_DIR, c.DB_PATH, sep='|')"
+        src = Path(app.__file__).resolve().parents[1]
+        root = src.parent
+
+        def folders(value):
+            env = {**os.environ, "PYTHONPATH": str(src)}
+            env.pop("AUTHOR_CRAWLER_HOME", None)
+            if value is not None:
+                env["AUTHOR_CRAWLER_HOME"] = value
+            out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+            return out.stdout.strip().split("|")
+
+        self.assertEqual(folders("/somewhere/else"),
+                         ["/somewhere/else/data", "/somewhere/else/logs", "/somewhere/else/data/pipeline.db"])
+        for unset in (None, "", "  "):
+            self.assertEqual(folders(unset)[:2], [str(root / "data"), str(root / "logs")])
+
     def test_default_folder_per_system(self):
         env = {"HOME": "/Users/jane", "LOCALAPPDATA": "/local"}
         with patch.dict(os.environ, env, clear=True):
