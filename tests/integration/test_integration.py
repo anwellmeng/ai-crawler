@@ -112,9 +112,12 @@ class TestFullPipeline(unittest.TestCase):
         self.assertEqual(len(exported), len(AUTHOR_URLS))
         exported_urls = {r["url"] for r in exported}
         self.assertEqual(exported_urls, set(AUTHOR_URLS))
+        # Every site got the same reply; only the first row may send to that address.
+        self.assertEqual(exported[0]["author_emails"], "jane@janedoe.test")
         for row in exported:
-            self.assertEqual(row["author_emails"], "jane@janedoe.test")
             self.assertEqual(row["contact_links"], "https://janedoe.test/contact")
+        for row in exported[1:]:
+            self.assertEqual(row["author_emails"], "")
 
     def test_pipeline_is_resumable(self):
         """Re-running each stage leaves already-processed rows untouched."""
@@ -154,8 +157,9 @@ class TestFullPipeline(unittest.TestCase):
         self.assertEqual(len(exported), len(AUTHOR_URLS))
         for row in exported:
             self.assertIn(row["url"], AUTHOR_URLS)
-            self.assertEqual(row["author_emails"], "jane@janedoe.test")
             self.assertEqual(row["contact_links"], "https://janedoe.test/contact")
+        self.assertEqual(exported[0]["author_emails"], "jane@janedoe.test")
+        self.assertEqual([r["author_emails"] for r in exported[1:]], [""] * (len(exported) - 1))
 
     def test_cmd_run_aborts_on_stage_failure(self):
         """cmd_run stops and returns non-zero if any stage fails."""

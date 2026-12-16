@@ -402,10 +402,14 @@ async def _run_browser(
         raise
 
 
-async def crawl(concurrency: int | None = None) -> int:
+async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int | None = None) -> int:
+    """on_progress("crawl", done, total) is called after every site of the first
+    pass; batch_id limits the work to that ingestion's rows."""
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT url FROM authors WHERE crawl_status = 'pending'"
+            + ("" if batch_id is None else " AND batch_id = ?"),
+            () if batch_id is None else (batch_id,),
         ).fetchall()
 
     urls = [r["url"] for r in rows]
@@ -432,7 +436,11 @@ async def crawl(concurrency: int | None = None) -> int:
         completed = counts["succeeded"] + counts["failed"]
         if completed % 25 == 0:
             print(f"  {completed}/{len(urls)} complete …")
+        if on_progress:
+            on_progress("crawl", completed, len(urls))
 
+    if on_progress:
+        on_progress("crawl", 0, len(urls))
     await _run_browser(urls, _crawl_one, handle, concurrency)
 
     cleared = 0
@@ -501,7 +509,7 @@ async def _rescan_one(crawler, job, run_config, semaphore):
         return url, ((final, markdown) if gained else None), None
 
 
-async def rescan(concurrency: int | None = None) -> int:
+async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int | None = None) -> int:
     """Fetch, once, the contact page the model said it could not see.
 
     Returns how many sites got a new page. Those go back to 'pending' for
@@ -516,6 +524,8 @@ async def rescan(concurrency: int | None = None) -> int:
                  AND COALESCE(author_emails, '') = ''
                  AND COALESCE(rep_emails, '') = ''
                  AND COALESCE(check_emails, '') = ''"""
+            + ("" if batch_id is None else " AND batch_id = ?"),
+            () if batch_id is None else (batch_id,),
         ).fetchall()
 
     jobs = []
@@ -540,7 +550,13 @@ async def rescan(concurrency: int | None = None) -> int:
         url, page, problem = outcome
         _mark_rescanned(url, page, problem, links[url])
         gained += page is not None
+        done[0] += 1
+        if on_progress:
+            on_progress("rescan", done[0], len(jobs))
 
+    done = [0]
+    if on_progress:
+        on_progress("rescan", 0, len(jobs))
     await _run_browser(jobs, _rescan_one, handle, concurrency)
 
     print(f"Rescan complete: {gained} new page(s) of {len(jobs)}.")
