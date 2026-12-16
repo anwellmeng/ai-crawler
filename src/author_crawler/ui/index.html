@@ -64,8 +64,19 @@
     <div class="row">
       <label>Run <select id="pick-run"></select></label>
       <label>Show <select id="pick-status"></select></label>
+      <button type="button" id="rename" disabled>Rename…</button>
       <button type="button" id="save" class="primary" disabled>Save CSV…</button>
     </div>
+    <form id="rename-form" hidden>
+      <div class="row">
+        <input type="text" id="rename-input" maxlength="80" autocomplete="off" spellcheck="false"
+               aria-label="Name for this run">
+        <button type="submit" id="rename-save" class="primary">Save name</button>
+        <button type="button" id="rename-cancel">Cancel</button>
+        <span class="muted">Leave empty to use the file name.</span>
+      </div>
+    </form>
+    <p id="rename-error" class="error" role="alert"></p>
     <p id="results-message" role="status"></p>
     <p id="results-list-error" class="error" role="alert"></p>
     <div class="table-wrap">
@@ -106,7 +117,7 @@
     <div class="card">
       <h2>Do-not-email list</h2>
       <p>Addresses on this list are left out of every file the app saves. Enter @domain.com to leave
-         out a whole domain. Adding here never removes anything.</p>
+         out a whole domain.</p>
       <p id="list-count"></p>
       <div class="row">
         <button type="button" id="list-import">Import list…</button>
@@ -120,6 +131,31 @@
         </div>
       </form>
       <p id="list-message" role="status"></p>
+      <div id="list-edit" hidden>
+        <div class="row">
+          <input type="search" id="list-filter" autocomplete="off" spellcheck="false"
+                 placeholder="Search the list" aria-label="Search the list">
+          <button type="button" id="list-all">Select all</button>
+          <button type="button" id="list-none">Clear selection</button>
+        </div>
+        <p class="muted">Click to select one, Shift-click to select a range, ⌘-click (Ctrl-click) to
+           add or take away one.</p>
+        <ul id="list-entries" class="entries" role="listbox" aria-multiselectable="true"
+            aria-label="Entries on the list"></ul>
+        <div class="row">
+          <button type="button" id="list-remove" disabled>Remove selected…</button>
+          <span id="list-selected" class="muted"></span>
+        </div>
+        <div id="list-confirm" hidden>
+          <p id="list-question"></p>
+          <p class="muted">Results of runs that already finished still leave these addresses out. New
+             runs can include them. A copy of the old list is kept in the app's backups folder.</p>
+          <div class="row">
+            <button type="button" id="list-yes">Yes, remove</button>
+            <button type="button" id="list-no">Keep them</button>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 </main>

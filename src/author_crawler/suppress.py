@@ -4,7 +4,8 @@ Who export must not mail, and who it has mailed before.
 The do-not-email list is a file the user keeps: every address anywhere in it
 counts (so an old export.csv works as it is), and "@domain.com" covers a
 domain and its subdomains. It is applied to what export writes, never to the
-database. The app can only add to it (add_do_not_email). The exported table
+database. The app adds to it (add_do_not_email) and takes entries off it
+(remove_do_not_email, which keeps a copy of the old files). The exported table
 remembers which addresses have been written to a mailing list, so a later batch
 can point them out. A stopped app run writes its
 list but is not remembered.
@@ -17,6 +18,7 @@ import html
 import os
 import re
 import threading
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -32,7 +34,7 @@ _TOKEN_RE = re.compile(r'[^\s;,<>()"]+')
 REMOVED = "[removed]"
 IMPORT_TYPES = (".csv", ".txt", ".xlsx")
 
-_adding = threading.Lock()  # the app calls from several threads
+_changing = threading.Lock()  # the app calls from several threads
 
 
 # ── Do-not-email list ─────────────────────────────────────────────────────────
@@ -109,7 +111,7 @@ def scrub(text: str, entries: set[str]) -> str:
     return _TOKEN_RE.sub(clean, text) if entries else text
 
 
-# ── Adding to the list ────────────────────────────────────────────────────────
+# ── Changing the list ─────────────────────────────────────────────────────────
 
 def typed_entries(text: str) -> set[str]:
     """What the user typed, separated by spaces, commas or newlines. All of it
@@ -158,26 +160,68 @@ def add_do_not_email(entries: set[str]) -> set[str]:
     Nothing is ever removed. Raises ValueError, changing nothing, if the list
     as it stands can't be read or written."""
     path = DO_NOT_EMAIL.with_suffix(".txt")
-    with _adding:
+    with _changing:
         new = entries - (load_do_not_email() or set())
         if not new:
             return new
-        if path.is_symlink():
-            path = path.resolve()
         old = _read_text(path) if path.exists() else ""
         if old and not old.endswith(("\n", "\r")):
             old += "\n"
-        temp = path.with_name(path.name + ".tmp")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                temp.write_bytes((old + "".join(f"{e}\n" for e in sorted(new))).encode("utf-8"))
-                os.replace(temp, path)
-            finally:
-                temp.unlink(missing_ok=True)
-        except (OSError, UnicodeError):
-            raise ValueError(f"{path} could not be written.") from None
+        _write_list(path, old + "".join(f"{e}\n" for e in sorted(new)))
         return new
+
+
+def remove_do_not_email(entries: set[str]) -> set[str]:
+    """Take entries off the list and return those that were on it.
+
+    What is left is written to do_not_email.txt, one entry a line, and
+    do_not_email.csv is deleted, so anything else in those files (names, notes)
+    goes too. Copies of both are kept in data/backups first. Raises ValueError,
+    changing nothing, if the list can't be read, copied or written.
+    """
+    path = DO_NOT_EMAIL.with_suffix(".txt")
+    with _changing:
+        current = load_do_not_email() or set()
+        gone = {e.strip().lower() for e in entries} & current
+        if not gone:
+            return gone
+        _back_up()
+        # The .txt first: stopped half way, the .csv still lists everything.
+        _write_list(path, "".join(f"{e}\n" for e in sorted(current - gone)))
+        if DO_NOT_EMAIL.exists():
+            try:
+                DO_NOT_EMAIL.unlink()
+            except OSError:
+                raise ValueError(f"{DO_NOT_EMAIL} could not be changed, so its entries are "
+                                 "still on the list.") from None
+        return gone
+
+
+def _back_up() -> None:
+    folder = DO_NOT_EMAIL.parent.parent / "backups" / f"do_not_email-{datetime.now():%Y%m%d-%H%M%S-%f}"
+    try:
+        folder.mkdir(parents=True)
+        for path in (DO_NOT_EMAIL, DO_NOT_EMAIL.with_suffix(".txt")):
+            if path.exists():
+                (folder / path.name).write_bytes(path.read_bytes())
+    except OSError:
+        raise ValueError(f"A copy of the list could not be saved in {folder.parent}.") from None
+
+
+def _write_list(path: Path, text: str) -> None:
+    """Replace the list file in one step, following a link to it."""
+    if path.is_symlink():
+        path = path.resolve()
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            temp.write_bytes(text.encode("utf-8"))
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    except (OSError, UnicodeError):
+        raise ValueError(f"{path} could not be written.") from None
 
 
 # ── Exported before ───────────────────────────────────────────────────────────

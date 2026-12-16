@@ -115,6 +115,7 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS runs (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
                 file_name     TEXT,              -- the input file's name
+                name          TEXT,              -- what the user called the run; NULL: file_name
                 batch_id      INTEGER,           -- set once ingest has stamped the rows
                 state         TEXT NOT NULL DEFAULT 'running',  -- running, finished, stopped, failed
                 started_at    TEXT NOT NULL DEFAULT (datetime('now')),
@@ -128,12 +129,14 @@ def init_db() -> None:
                 error         TEXT
             )
         """)
+        if "name" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
+            conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
 
 
 # ── Runs ──────────────────────────────────────────────────────────────────────
 
 _RUN_COLUMNS = {"batch_id", "state", "ended_at", "sites", "counts", "input_tokens",
-                "output_tokens", "cost", "csv_path", "error"}
+                "output_tokens", "cost", "csv_path", "error", "name"}
 
 
 def create_run(file_name: str | None) -> int:

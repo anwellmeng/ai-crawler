@@ -65,6 +65,8 @@ function when(utc) {
   return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
+const runName = (run) => run.name || run.file_name || `Run ${run.id}`;
+
 function fillCounts(list, counts) {
   list.replaceChildren(...Object.keys(STATUSES)
     .filter((s) => counts[s])
@@ -80,10 +82,16 @@ function show(screen) {
     else tab.removeAttribute("aria-current");
     $("screen-" + tab.dataset.screen).hidden = !on;
   }
-  if (screen === "results") openResults($("pick-run").value);
+  if (screen === "results") {
+    closeRename();
+    openResults($("pick-run").value);
+  }
   if (screen === "settings") {
     refreshKey();
     $("list-message").textContent = "";
+    $("list-filter").value = "";
+    selected.clear();
+    anchor = null;
     refreshList();
   }
 }
@@ -121,7 +129,8 @@ function renderCurrent() {
   $("current").hidden = !s || s.state === "idle";
   if ($("current").hidden) return;
   const busy = isBusy();
-  $("current-title").textContent = `${s.file_name || "Run"}: ${RUN_STATES[s.state] || s.state}`;
+  const known = runs.find((r) => r.id === s.run_id);
+  $("current-title").textContent = `${(known && known.name) || s.file_name || "Run"}: ${RUN_STATES[s.state] || s.state}`;
   $("current-stage").hidden = !busy;
   $("current-stage").textContent = s.state === "stopping"
     ? "Stopping and saving what is finished…" : (STAGES[s.stage] || "Working") + "…";
@@ -146,8 +155,9 @@ function renderRuns() {
     const item = el("li");
     const live = isBusy() && status.run_id === run.id;
     const head = el("div");
-    head.append(el("strong", run.file_name || `Run ${run.id}`),
-      el("span", `  ${when(run.started_at)} · ${RUN_STATES[live ? status.state : run.state] || run.state}`, "muted"));
+    const source = run.name && run.file_name ? `${run.file_name} · ` : "";
+    head.append(el("strong", runName(run)),
+      el("span", `  ${source}${when(run.started_at)} · ${RUN_STATES[live ? status.state : run.state] || run.state}`, "muted"));
     item.append(head);
     if (!live) {
       const counts = el("ul", undefined, "counts");
@@ -261,11 +271,41 @@ async function watchSetup() {
 function fillRunPicker(selected) {
   const usable = runs.filter((r) => r.has_results);
   $("pick-run").replaceChildren(...usable.map((r) => {
-    const option = el("option", `${r.file_name || "Run " + r.id} (${when(r.started_at)})`);
+    const option = el("option", `${runName(r)} (${when(r.started_at)})`);
     option.value = r.id;
     return option;
   }));
   if (usable.some((r) => String(r.id) === String(selected))) $("pick-run").value = String(selected);
+  $("rename").disabled = !usable.length;
+}
+
+function closeRename() {
+  $("rename-form").hidden = true;
+  $("rename-error").textContent = "";
+}
+
+let renaming = null;  // the id of the run whose name is being typed
+
+function openRename() {
+  const run = runs.find((r) => String(r.id) === $("pick-run").value);
+  if (!run) return;
+  renaming = run.id;
+  $("rename-error").textContent = "";
+  $("rename-input").value = run.name || "";
+  $("rename-input").placeholder = run.file_name || `Run ${run.id}`;
+  $("rename-form").hidden = false;
+  $("rename-input").focus();
+}
+
+async function saveName(event) {
+  event.preventDefault();
+  const reply = await call("rename_run", renaming, $("rename-input").value);
+  if (reply.error) {
+    $("rename-error").textContent = reply.error;
+    return;
+  }
+  closeRename();
+  await refreshRuns();
 }
 
 function renderStatusPicker(counts, total) {
@@ -401,6 +441,77 @@ async function refreshList() {
   const reply = await call("get_do_not_email");
   $("list-count").className = reply.error ? "error" : "";
   $("list-count").textContent = reply.error || `The list has ${entries(reply.count)}.`;
+  listed = reply.error ? [] : reply.entries;
+  renderEntries();
+}
+
+let listed = [];             // every entry on the list
+const selected = new Set();  // those picked for removal
+let anchor = null;           // where a Shift-click range starts
+
+const shownEntries = () => {
+  const wanted = $("list-filter").value.trim().toLowerCase();
+  return listed.filter((e) => e.includes(wanted));
+};
+
+// Only what is on screen stays selected, so nothing hidden is ever removed.
+function renderEntries() {
+  const shown = shownEntries();
+  for (const entry of [...selected]) if (!shown.includes(entry)) selected.delete(entry);
+  $("list-edit").hidden = !listed.length;
+  $("list-entries").replaceChildren(...shown.map((entry) => {
+    const item = el("li", entry);
+    item.setAttribute("role", "option");
+    item.addEventListener("click", (event) => pick(entry, event));
+    return item;
+  }));
+  renderSelection();
+}
+
+// Without rebuilding the list, so it doesn't scroll away from the click.
+function renderSelection() {
+  for (const item of $("list-entries").children) {
+    item.setAttribute("aria-selected", String(selected.has(item.textContent)));
+  }
+  $("list-selected").textContent = selected.size ? `${selected.size} selected` : "";
+  $("list-remove").disabled = !selected.size;
+  $("list-confirm").hidden = true;
+}
+
+function pick(entry, event) {
+  const shown = shownEntries();
+  const add = event.metaKey || event.ctrlKey;
+  const from = shown.indexOf(anchor);
+  if (event.shiftKey && from !== -1) {
+    const to = shown.indexOf(entry);
+    if (!add) selected.clear();
+    for (const e of shown.slice(Math.min(from, to), Math.max(from, to) + 1)) selected.add(e);
+  } else {
+    if (!add) selected.clear();
+    if (add && selected.has(entry)) selected.delete(entry);
+    else selected.add(entry);
+    anchor = entry;
+  }
+  renderSelection();
+}
+
+function askRemove() {
+  const [only] = selected;
+  $("list-question").textContent = selected.size === 1
+    ? `Remove ${only} from the list?` : `Remove ${entries(selected.size)} from the list?`;
+  $("list-confirm").hidden = false;
+  $("list-confirm").scrollIntoView({ block: "nearest" });
+}
+
+async function removeSelected() {
+  $("list-yes").disabled = true;
+  const reply = await call("remove_do_not_email", [...selected]);
+  $("list-yes").disabled = false;
+  $("list-message").className = reply.error ? "error" : "muted";
+  $("list-message").textContent = reply.error || `Removed ${entries(reply.removed)}.`;
+  selected.clear();
+  anchor = null;
+  await refreshList();
 }
 
 async function addToList(name, ...args) {
@@ -448,7 +559,22 @@ $("setup-retry").addEventListener("click", async () => {
   await call("retry_setup");
   watchSetup();
 });
-$("pick-run").addEventListener("change", () => openResults($("pick-run").value));
+$("pick-run").addEventListener("change", () => {
+  closeRename();
+  openResults($("pick-run").value);
+});
+$("rename").addEventListener("click", openRename);
+$("rename-form").addEventListener("submit", saveName);
+$("rename-cancel").addEventListener("click", closeRename);
+$("list-filter").addEventListener("input", renderEntries);
+$("list-all").addEventListener("click", () => {
+  for (const entry of shownEntries()) selected.add(entry);
+  renderSelection();
+});
+$("list-none").addEventListener("click", () => { selected.clear(); anchor = null; renderSelection(); });
+$("list-remove").addEventListener("click", askRemove);
+$("list-yes").addEventListener("click", removeSelected);
+$("list-no").addEventListener("click", () => { $("list-confirm").hidden = true; });
 $("pick-status").addEventListener("change", renderTable);
 $("save").addEventListener("click", save);
 $("key-form").addEventListener("submit", (event) => {

@@ -115,7 +115,8 @@ Checked in the real window on a Mac, with a fake keychain, a fake pipeline and m
   `stopped` with its CSV. Dialog buttons were pressed from code, not with a mouse.
 
 **Do-not-email list (settled: it has a screen).** Settings imports a file or takes typed entries,
-add-only; the results table marks listed addresses; no exported file holds one, not even in the
+removes selected entries (click, Shift-click, ⌘-click; old list
+copied to `data/backups/` first); the results table marks listed addresses; no exported file holds one, not even in the
 note. Checked in the real window, light and dark, with made-up data: the card, the
 marked table, the unreadable-list warnings, adding during a fake run, the saved files. The real
 import dialog opened and was cancelled; a chosen file was fed in from code.
@@ -127,6 +128,10 @@ browser and crawl steps.
 Not checked: a real run with Claude from the window; writing to the real keychain (and whether macOS
 prompts for the unsigned app); how the window looks in the packaged build (screen capture was not
 permitted); a second computer; Windows.
+
+**Renaming runs** (Results, **Rename**) and removing list entries were added after the hand test.
+Checked in the real window with made-up data, including an older database gaining the `name`
+column; not yet tried by hand or in a packaged build.
 
 ## Next
 1. Try the built app by hand with a real key and a short list.

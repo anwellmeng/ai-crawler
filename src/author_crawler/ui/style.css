@@ -24,7 +24,7 @@ button:disabled { opacity: .45; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .tab { border-color: transparent; background: none; }
 .tab[aria-current] { background: var(--card); border-color: var(--line); font-weight: 600; }
-input[type="password"], textarea { flex: 1; min-width: 200px; }
+input[type="password"], input[type="text"], input[type="search"], textarea { flex: 1; min-width: 200px; }
 textarea { resize: vertical; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
 .card button:not(.primary) { background: var(--bg); }
@@ -35,6 +35,9 @@ textarea { resize: vertical; }
 progress { width: 100%; accent-color: var(--accent); }
 ul { list-style: none; margin: 0; padding: 0; }
 .counts { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.entries { max-height: 260px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; user-select: none; -webkit-user-select: none; }
+.entries li { padding: 3px 10px; overflow-wrap: anywhere; cursor: default; }
+.entries li[aria-selected="true"] { background: var(--accent); color: #fff; }
 .runs > li { border-top: 1px solid var(--line); padding: 10px 0; }
 .table-wrap { overflow: auto; max-height: calc(100vh - 170px); }
 table { border-collapse: collapse; background: var(--card); width: 100%; }

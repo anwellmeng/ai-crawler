@@ -30,6 +30,7 @@ from .suppress import listed_in, load_do_not_email, scrub
 logger = logging.getLogger(__name__)
 
 _INPUT_TYPES = (".csv", ".xlsx")
+_NAME_LENGTH = 80  # of a run's name
 
 MISSING_KEY = "No API key is set. Add your Anthropic API key in Settings."
 BAD_KEY = "Claude did not accept the API key. Check it in Settings."
@@ -358,7 +359,7 @@ class Api:
     def list_runs(self) -> dict:
         runs = []
         for row in db.list_runs():
-            run = {k: row[k] for k in ("id", "file_name", "state", "started_at", "ended_at", "sites",
+            run = {k: row[k] for k in ("id", "name", "file_name", "state", "started_at", "ended_at", "sites",
                                        "input_tokens", "output_tokens", "cost")}
             run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
             run["error"] = self._translate(row["id"], row["error"])
@@ -366,6 +367,18 @@ class Api:
             run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
             runs.append(run)
         return {"runs": runs}
+
+    @_safe
+    def rename_run(self, run_id: int, name: str) -> dict:
+        """An empty name goes back to the list's file name."""
+        run_id = int(run_id)
+        name = " ".join(str(name or "").split())
+        if len(name) > _NAME_LENGTH:
+            raise _Refused(f"Use a name of {_NAME_LENGTH} characters or fewer.")
+        if db.get_run(run_id) is None:
+            raise _Refused("That run no longer exists.")
+        db.update_run(run_id, name=name or None)
+        return {"name": name or None}
 
     # ── Results ───────────────────────────────────────────────────────────────
 
@@ -436,7 +449,20 @@ class Api:
             entries = load_do_not_email() or set()
         except ValueError as exc:
             raise _Refused(f"The list can't be used, and no run can export until it is fixed. {exc}") from None
-        return {"count": len(entries)}
+        ordered = sorted(entries, key=lambda e: (not e.startswith("@"), e))  # domains first
+        return {"count": len(ordered), "entries": ordered}
+
+    @_safe
+    def remove_do_not_email(self, chosen: list) -> dict:
+        try:
+            gone = suppress.remove_do_not_email({str(e) for e in chosen or []})
+            total = len(load_do_not_email() or set())
+        except ValueError as exc:
+            raise _Refused(f"Nothing was removed. {exc}") from None
+        except Exception as exc:  # not through _safe's log: the text could hold an address
+            logger.error("Removing from the do-not-email list failed: %s", type(exc).__name__)
+            raise _Refused(GENERIC) from None
+        return {"removed": len(gone), "count": total}
 
     def _add_to_list(self, read) -> dict:
         try:

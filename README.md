@@ -88,11 +88,11 @@ A Mac app around the same pipeline, for use without a terminal.
 2. Under **Settings**, paste your Anthropic API key. It is kept in the Mac's keychain, and only its last 4 characters are shown. You can replace or remove it there.
 3. Under **Run**, choose a list (`.csv` or `.xlsx`, same format as above) and press **Start**. The screen shows what it is doing, how far it is, and what Claude has cost. The computer is kept awake while it runs.
 4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. A stopped run still writes its files, but its addresses aren't remembered as exported; resume it and let it finish, and they are. Quitting during a run asks first.
-5. Under **Results**, pick a run, filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
+5. Under **Results**, pick a run (**Rename** gives it a name that is easier to find), filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
 
 The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Saving applies the do-not-email list as it is at that moment.
 
-**Do-not-email list in the app:** under **Settings**, **Import list** takes every address and `@domain.com` entry from a `.csv`, `.txt` or `.xlsx` file, and the text box takes ones you type (separated by spaces, commas or new lines; if any is invalid, none is added). Both only add, to `data/inputs/do_not_email.txt` in the app's folder. To take an entry off, edit that file by hand.
+**Do-not-email list in the app:** under **Settings**, **Import list** takes every address and `@domain.com` entry from a `.csv`, `.txt` or `.xlsx` file, and the text box takes ones you type (separated by spaces, commas or new lines; if any is invalid, none is added). Both add to `data/inputs/do_not_email.txt` in the app's folder. To take entries off, select them in the list on the same screen (Shift-click selects a range, ⌘-click one more) and press **Remove selected**. The old list is first copied to `data/backups/` in the app's folder.
 
 **Building it**, on a Mac and in a clean virtual environment:
 

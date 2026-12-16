@@ -292,12 +292,12 @@ class TestRuns(Base):
         self.gate.clear()
         api.start(str(self.list))
         with self.assertNoLogs("author_crawler", "DEBUG"):
-            self.assertEqual(api.get_do_not_email(), {"count": 0})
+            self.assertEqual(api.get_do_not_email(), {"count": 0, "entries": []})
             self.assertEqual(api.add_do_not_email("a@a.test @c.test"), {"added": 2, "domains": 1, "count": 2})
             self.assertEqual(api.import_do_not_email(), {"cancelled": True})
             self.assertEqual(api.import_do_not_email(), {"added": 1, "domains": 0, "count": 3})
             self.assertIn("nonsense", api.add_do_not_email("d@d.test nonsense")["error"])
-            self.assertEqual(api.get_do_not_email(), {"count": 3})
+            self.assertEqual(api.get_do_not_email(), {"count": 3, "entries": ["@c.test", "a@a.test", "b@b.test"]})
         suppress.DO_NOT_EMAIL.write_text("garbage\n")
         self.assertTrue(api.add_do_not_email("e@e.test")["error"].startswith("Nothing was added. "))
         with patch.object(suppress, "typed_entries", side_effect=RuntimeError("secret@x.test")), \
@@ -362,6 +362,87 @@ class TestRuns(Base):
         with patch.object(db, "list_runs", side_effect=OSError("/secret/path")), \
                 self.assertLogs("author_crawler", "ERROR"):
             self.assertEqual(api.list_runs(), {"error": window_api.GENERIC})
+
+
+class TestRemoveFromList(Base):
+    def setUp(self):
+        super().setUp()
+        # One level down, so the backups folder beside it is inside this test's folder.
+        inputs = self.tmp / "inputs"
+        inputs.mkdir()
+        p = patch.object(suppress, "DO_NOT_EMAIL", inputs / "do_not_email.csv")
+        p.start()
+        self.addCleanup(p.stop)
+        self.csv = inputs / "do_not_email.csv"
+        self.txt = inputs / "do_not_email.txt"
+
+    def backups(self):
+        return sorted((self.tmp / "backups").glob("do_not_email-*/*"))
+
+    def test_removes_only_the_chosen_entries_from_both_files_and_keeps_copies(self):
+        self.csv.write_text("name,email\nJo,jo@a.test\nAl,al@b.test\n")
+        self.txt.write_text("@c.test\nJO@a.test\nkeep@d.test\n")
+        api = self.api()
+        reply = api.remove_do_not_email(["jo@a.test", "@c.test", "never@listed.test"])
+        self.assertEqual(reply, {"removed": 2, "count": 2})
+        self.assertEqual(self.txt.read_text(), "al@b.test\nkeep@d.test\n")
+        self.assertFalse(self.csv.exists())
+        self.assertEqual(suppress.load_do_not_email(), {"al@b.test", "keep@d.test"})
+        self.assertEqual([p.name for p in self.backups()], ["do_not_email.csv", "do_not_email.txt"])
+        self.assertIn("Jo,jo@a.test", self.backups()[0].read_text())
+
+    def test_removing_a_domain_keeps_addresses_listed_on_their_own(self):
+        self.txt.write_text("@c.test\njo@c.test\n")
+        self.api().remove_do_not_email(["@c.test"])
+        self.assertEqual(suppress.load_do_not_email(), {"jo@c.test"})
+
+    def test_removing_everything_leaves_a_list_that_still_loads(self):
+        self.txt.write_text("jo@a.test\n")
+        api = self.api()
+        self.assertEqual(api.remove_do_not_email(["jo@a.test"]), {"removed": 1, "count": 0})
+        self.assertEqual(api.get_do_not_email(), {"count": 0, "entries": []})
+
+    def test_nothing_changes_if_no_copy_can_be_kept_or_the_list_cannot_be_read(self):
+        self.csv.write_text("jo@a.test\n")
+        (self.tmp / "backups").write_text("a file where the folder should be")
+        api = self.api()
+        self.assertTrue(api.remove_do_not_email(["jo@a.test"])["error"].startswith("Nothing was removed."))
+        self.assertEqual(self.csv.read_text(), "jo@a.test\n")
+        self.assertFalse(self.txt.exists())
+        self.csv.write_bytes(b"\xff\x00")
+        self.assertTrue(api.remove_do_not_email(["jo@a.test"])["error"].startswith("Nothing was removed."))
+        self.assertEqual(self.csv.read_bytes(), b"\xff\x00")
+
+    def test_a_failure_does_not_put_an_address_in_the_log(self):
+        self.txt.write_text("jo@a.test\n")
+        api = self.api()
+        with patch.object(suppress, "remove_do_not_email", side_effect=RuntimeError("jo@a.test")), \
+                self.assertLogs("author_crawler.window_api", "ERROR") as logs:
+            self.assertEqual(api.remove_do_not_email(["jo@a.test"]), {"error": window_api.GENERIC})
+        self.assertNotIn("jo@a.test", "\n".join(logs.output))
+
+
+class TestRename(Base):
+    def test_a_run_can_be_named_and_unnamed(self):
+        api = self.api()
+        run_id = db.create_run("list.csv")
+        self.assertEqual(api.rename_run(run_id, "  Spring   awards \n"), {"name": "Spring awards"})
+        self.assertEqual(api.list_runs()["runs"][0]["name"], "Spring awards")
+        self.assertEqual(api.list_runs()["runs"][0]["file_name"], "list.csv")
+        self.assertEqual(api.rename_run(run_id, "   "), {"name": None})
+        self.assertIsNone(api.list_runs()["runs"][0]["name"])
+        self.assertIn("error", api.rename_run(run_id, "x" * 81))
+        self.assertIn("error", api.rename_run(run_id + 1, "x"))
+
+    def test_a_database_from_before_names_gains_the_column(self):
+        db.DB_PATH.parent.mkdir(parents=True)
+        db.init_db()
+        with db.get_conn() as conn:
+            conn.execute("ALTER TABLE runs DROP COLUMN name")
+        run_id = db.create_run("list.csv")
+        db.init_db()
+        db.update_run(run_id, name="Old run")
+        self.assertEqual(db.get_run(run_id)["name"], "Old run")
 
 
 class TestPlainError(unittest.TestCase):
