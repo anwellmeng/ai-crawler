@@ -81,7 +81,11 @@ function show(screen) {
     $("screen-" + tab.dataset.screen).hidden = !on;
   }
   if (screen === "results") openResults($("pick-run").value);
-  if (screen === "settings") refreshKey();
+  if (screen === "settings") {
+    refreshKey();
+    $("list-message").textContent = "";
+    refreshList();
+  }
 }
 
 // ── Run ──
@@ -274,6 +278,22 @@ function renderStatusPicker(counts, total) {
   }));
 }
 
+// One address a line; those on the do-not-email list are coloured and say so.
+function addressCell(value, listed) {
+  const cell = el("td");
+  for (const address of value.split("; ")) {
+    const line = el("div");
+    if (listed.includes(address)) {
+      line.className = "dne";
+      line.append(el("span", address), " ", el("strong", "Do not email"));
+    } else {
+      line.textContent = address;
+    }
+    cell.append(line);
+  }
+  return cell;
+}
+
 function renderTable() {
   const wanted = $("pick-status").value;
   const body = document.createDocumentFragment();
@@ -282,7 +302,9 @@ function renderTable() {
     const tr = el("tr");
     for (const column of COLUMNS) {
       const value = row[column] || "";
-      tr.append(el("td", column === "status" ? STATUSES[value] || value : value));
+      const listed = row.do_not_email && row.do_not_email[column];
+      if (listed) tr.append(addressCell(value, listed));
+      else tr.append(el("td", column === "status" ? STATUSES[value] || value : value));
     }
     body.append(tr);
   }
@@ -298,6 +320,7 @@ async function openResults(runId) {
   $("save").disabled = true;
   renderStatusPicker({}, 0);
   $("results-message").className = "muted";
+  $("results-list-error").textContent = "";
   if (!runId) {
     $("results-message").textContent = "There are no results yet. Finish a run first.";
     return;
@@ -311,6 +334,7 @@ async function openResults(runId) {
     return;
   }
   rows = reply.rows;
+  $("results-list-error").textContent = reply.list_error || "";
   renderStatusPicker(reply.counts, reply.total);
   renderTable();
   $("table").hidden = false;
@@ -369,6 +393,36 @@ async function changeKey(name, done, ...args) {
   renderRun();
 }
 
+// ── Do-not-email list ──
+
+const entries = (n) => `${n} ${n === 1 ? "entry" : "entries"}`;
+
+async function refreshList() {
+  const reply = await call("get_do_not_email");
+  $("list-count").className = reply.error ? "error" : "";
+  $("list-count").textContent = reply.error || `The list has ${entries(reply.count)}.`;
+}
+
+async function addToList(name, ...args) {
+  $("list-import").disabled = $("list-add").disabled = true;
+  $("list-message").textContent = "";
+  const reply = await call(name, ...args);
+  $("list-import").disabled = $("list-add").disabled = false;
+  if (reply.cancelled) return;
+  $("list-message").className = reply.error ? "error" : "muted";
+  if (reply.error) {
+    $("list-message").textContent = reply.error;
+  } else {
+    const domains = reply.domains === 1 ? " (1 is a whole domain)"
+      : reply.domains ? ` (${reply.domains} are whole domains)` : "";
+    $("list-message").textContent = reply.added
+      ? `Added ${reply.added} new ${reply.added === 1 ? "entry" : "entries"}${domains}.`
+      : "Nothing new: all of it is already on the list.";
+    if (name === "add_do_not_email") $("list-input").value = "";
+  }
+  await refreshList();
+}
+
 // ── Start ──
 
 let started = false;
@@ -404,6 +458,11 @@ $("key-form").addEventListener("submit", (event) => {
 $("key-remove").addEventListener("click", () => { $("key-confirm").hidden = false; renderKey(); });
 $("key-no").addEventListener("click", () => { $("key-confirm").hidden = true; renderKey(); });
 $("key-yes").addEventListener("click", () => changeKey("delete_key", "Key removed."));
+$("list-import").addEventListener("click", () => addToList("import_do_not_email"));
+$("list-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  addToList("add_do_not_email", $("list-input").value);
+});
 // A file dropped on the window must not replace the page with it.
 for (const type of ["dragover", "drop"]) {
   window.addEventListener(type, (event) => event.preventDefault());

@@ -68,7 +68,7 @@ python3 -m author_crawler status
 
 The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. A `rep` address from a link that isn't a homepage (often a book page on a publisher's site) has `publisher_possible` = `yes`; it stays in the list, so filter on that column to leave them out. An address that an earlier list already exported is marked with the date in `exported_before`.
 
-**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses are left out of both output files. If the file can't be read, nothing is exported.
+**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses appear nowhere in either output file, the `note` column included, which only says how many were removed. If the file can't be read, nothing is exported.
 
 To include every site from all past runs, add `--all`:
 
@@ -88,9 +88,11 @@ A Mac app around the same pipeline, for use without a terminal.
 2. Under **Settings**, paste your Anthropic API key. It is kept in the Mac's keychain, and only its last 4 characters are shown. You can replace or remove it there.
 3. Under **Run**, choose a list (`.csv` or `.xlsx`, same format as above) and press **Start**. The screen shows what it is doing, how far it is, and what Claude has cost. The computer is kept awake while it runs.
 4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. Quitting during a run asks first.
-5. Under **Results**, pick a run, filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list.
+5. Under **Results**, pick a run, filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
 
-The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Its do-not-email list is `data/inputs/do_not_email.csv` in that folder; there is no screen for it yet. Saving applies the list as it is at that moment.
+The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Saving applies the do-not-email list as it is at that moment.
+
+**Do-not-email list in the app:** under **Settings**, **Import list** takes every address and `@domain.com` entry from a `.csv`, `.txt` or `.xlsx` file, and the text box takes ones you type (separated by spaces, commas or new lines; if any is invalid, none is added). Both only add, to `data/inputs/do_not_email.txt` in the app's folder. To take an entry off, edit that file by hand.
 
 **Building it**, on a Mac and in a clean virtual environment:
 

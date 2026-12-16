@@ -202,7 +202,11 @@ def _create_window():
     def pick_save(name):
         return window.create_file_dialog(webview.FileDialog.SAVE, save_filename=name)
 
-    api = Api(pick_file, pick_save)
+    def pick_list():
+        return window.create_file_dialog(
+            webview.FileDialog.OPEN, file_types=("Lists (*.csv;*.txt;*.xlsx)",))
+
+    api = Api(pick_file, pick_save, pick_list=pick_list)
     window = webview.create_window(
         APP_NAME, url=str(UI), js_api=api, width=1000, height=700, min_size=(720, 520), text_select=True,
         # The only question pywebview asks for us is the one in _closing.

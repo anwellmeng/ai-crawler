@@ -86,9 +86,8 @@ export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` desc
 262 tests pass.
 **Left in step 2:** the PR (into main) is waiting to be merged.
 
-**Open question, decide before step 3:** an app run that is stopped still writes a mailing list, and
-those addresses are recorded in `exported` even if nothing is sent. A later batch then marks them
-`exported before` (a note only; nobody is removed). Should a stopped run count? Behaviour unchanged.
+**Settled:** a stopped app run does not count as exported. The fix is PR #14, which may still be
+open; it is not on the step 3 branch until it is merged into `main` and `main` is merged in.
 
 ## Step 3: in progress, branch `feature/app-window` (off main)
 Steps 1 and 2 are merged. PR #14 (stopped runs are not recorded as exported) may still be open:
@@ -103,7 +102,7 @@ merge `main` into this branch once it lands. Design, decided:
 - **At start:** `init_db()`, `stop_orphaned_runs()`, and the browser check/download.
 
 **Part A and part B are written (2026-12-16).** The page is in `src/author_crawler/ui/`, wired in
-`app.py`. 679 tests pass. Choices made in part B: the CSP allows `'unsafe-eval'` (pywebview's bridge
+`app.py`. Choices made in part B: the CSP allows `'unsafe-eval'` (pywebview's bridge
 needs it); quitting mid-run asks from a background thread (asking inside the close handler would
 deadlock); saving results applies today's do-not-email list.
 
@@ -113,6 +112,12 @@ Checked in the real window on a Mac, with a fake keychain, a fake pipeline and m
 - The real open and save dialogs appear and cancel; saving leaves out a do-not-email address.
 - Close button and Quit during a run: asks, "Keep running" keeps it, "Stop and quit" leaves the run
   `stopped` with its CSV. Dialog buttons were pressed from code, not with a mouse.
+
+**Do-not-email list (settled: it has a screen).** Settings imports a file or takes typed entries,
+add-only; the results table marks listed addresses; no exported file holds one, not even in the
+note. 692 tests pass. Checked in the real window, light and dark, with made-up data: the card, the
+marked table, the unreadable-list warnings, adding during a fake run, the saved files. The real
+import dialog opened and was cancelled; a chosen file was fed in from code.
 
 Checked in a packaged build (239 MB): launches; a probe build of the same spec showed the page calling
 Python and keyring's macOS backend reading the real keychain; `--self-check` with no key passes the

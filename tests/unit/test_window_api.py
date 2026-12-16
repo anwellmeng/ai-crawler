@@ -219,6 +219,94 @@ class TestRuns(Base):
         self.assertNotIn("@a.example.com", saved)
         self.assertIn("https://a.example.com,do not email", saved)
 
+    def old_run(self, api):
+        """A finished run whose files were written before these people said no,
+        one of them with the old note that named addresses."""
+        run_id = self.finished(api)
+        source = Path(db.get_run(run_id)["csv_path"])
+        source.write_text(
+            "url,status,author_emails,rep_emails,check_emails,contact_links,note\n"
+            "https://a.example.com,ok,j@a.example.com; k@a.example.com,,,mailto:j@a.example.com,"
+            "\"on your do-not-email list: old@b.example.com, older@b.example.com; "
+            "from https://a.example.com/?e=j%40a.example.com; exported before: j@a.example.com\"\n"
+            "https://b.example.com,do not email,,,,,1 address removed: on your do-not-email list\n")
+        source.with_name(f"{source.stem}-hypermail.csv").write_text(
+            "email,type,website\nj@a.example.com,author,https://a.example.com\n"
+            "k@a.example.com,author,https://a.example.com/j@a.example.com\n")
+        return run_id
+
+    def test_saved_files_never_hold_a_listed_address(self):
+        api = self.api()
+        run_id = self.old_run(api)
+        suppress.DO_NOT_EMAIL.write_text("j@a.example.com\n@b.example.com\n")
+        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
+        for path in (reply["csv_path"], reply["mail_list_path"]):
+            text = Path(path).read_text().lower()
+            for hidden in ("j@a.example.com", "j%40a.example.com", "@b.example.com"):
+                self.assertNotIn(hidden, text, path)
+        saved = Path(reply["csv_path"]).read_text()
+        self.assertIn("3 addresses removed: on your do-not-email list", saved)
+        self.assertIn("1 address removed: on your do-not-email list", saved)
+        self.assertNotIn("exported before", saved)
+
+    def test_old_notes_that_name_addresses_are_cleaned_even_with_no_list(self):
+        api = self.api()
+        run_id = self.old_run(api)
+        saved = Path(api.save_results(run_id, str(self.tmp / "out.csv"))["csv_path"]).read_text()
+        self.assertNotIn("old@b.example.com", saved)
+        self.assertIn("2 addresses removed", saved)
+
+    def test_results_mark_listed_addresses_and_put_back_those_left_out_of_the_run(self):
+        api = self.api()
+        run_id = self.finished(api)
+        with db.get_conn() as conn:  # the run's CSV: j@ (author), old@ (check)
+            conn.execute(
+                "INSERT INTO authors (url, author_emails, rep_emails, check_emails) VALUES (?, ?, ?, ?)",
+                ("https://a.example.com", "j@a.example.com; gone@a.example.com",
+                 "Agent@no.test; dead@a.example.com", "old@a.example.com"))
+        suppress.DO_NOT_EMAIL.write_text("j@a.example.com\ngone@a.example.com\n@no.test\n")
+        reply = api.results(run_id)
+        row = reply["rows"][0]
+        self.assertIsNone(reply["list_error"])
+        self.assertEqual(row["author_emails"], "j@a.example.com; gone@a.example.com")
+        self.assertEqual(row["rep_emails"], "Agent@no.test")  # not dead@, which isn't listed
+        self.assertEqual(row["check_emails"], "old@a.example.com")
+        self.assertEqual(row["do_not_email"], {"author_emails": ["j@a.example.com", "gone@a.example.com"],
+                                               "rep_emails": ["Agent@no.test"]})
+        self.assertEqual(reply["rows"][1]["do_not_email"], {})
+
+    def test_results_say_when_the_list_cannot_be_read(self):
+        api = self.api()
+        run_id = self.finished(api)
+        suppress.DO_NOT_EMAIL.write_text("no addresses in here\n")
+        reply = api.results(run_id)
+        self.assertIn("not marked", reply["list_error"])
+        self.assertEqual(len(reply["rows"]), 2)
+        self.assertIn("error", api.get_do_not_email())
+
+    def test_the_list_can_be_added_to_during_a_run_without_logging_addresses(self):
+        source = self.tmp / "old.txt"
+        source.write_text("b@b.test a@a.test\n")
+        chosen = [None, str(source)]
+        api = self.api(pick_list=lambda: chosen.pop(0))
+        self.gate.clear()
+        api.start(str(self.list))
+        with self.assertNoLogs("author_crawler", "DEBUG"):
+            self.assertEqual(api.get_do_not_email(), {"count": 0})
+            self.assertEqual(api.add_do_not_email("a@a.test @c.test"), {"added": 2, "domains": 1, "count": 2})
+            self.assertEqual(api.import_do_not_email(), {"cancelled": True})
+            self.assertEqual(api.import_do_not_email(), {"added": 1, "domains": 0, "count": 3})
+            self.assertIn("nonsense", api.add_do_not_email("d@d.test nonsense")["error"])
+            self.assertEqual(api.get_do_not_email(), {"count": 3})
+        suppress.DO_NOT_EMAIL.write_text("garbage\n")
+        self.assertTrue(api.add_do_not_email("e@e.test")["error"].startswith("Nothing was added. "))
+        with patch.object(suppress, "typed_entries", side_effect=RuntimeError("secret@x.test")), \
+                self.assertLogs("author_crawler", "ERROR") as logs:
+            self.assertEqual(api.add_do_not_email("e@e.test"), {"error": window_api.GENERIC})
+        self.assertNotIn("secret", "".join(logs.output))
+        self.gate.set()
+        api._run.join(10)
+
     def test_a_do_not_email_list_that_cannot_be_read_saves_nothing(self):
         api = self.api()
         run_id = self.finished(api)

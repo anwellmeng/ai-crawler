@@ -67,6 +67,7 @@
       <button type="button" id="save" class="primary" disabled>Save CSV…</button>
     </div>
     <p id="results-message" role="status"></p>
+    <p id="results-list-error" class="error" role="alert"></p>
     <div class="table-wrap">
       <table id="table" hidden>
         <thead><tr>
@@ -100,6 +101,25 @@
         </span>
       </div>
       <p id="key-message" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Do-not-email list</h2>
+      <p>Addresses on this list are left out of every file the app saves. Enter @domain.com to leave
+         out a whole domain. Adding here never removes anything.</p>
+      <p id="list-count"></p>
+      <div class="row">
+        <button type="button" id="list-import">Import list…</button>
+        <span class="muted">A .csv, .txt or .xlsx file</span>
+      </div>
+      <form id="list-form">
+        <div class="row">
+          <textarea id="list-input" rows="2" autocomplete="off" spellcheck="false"
+                    placeholder="name@domain.com, @domain.com" aria-label="Addresses to add"></textarea>
+          <button type="submit" id="list-add" class="primary">Add</button>
+        </div>
+      </form>
+      <p id="list-message" role="status"></p>
     </div>
   </section>
 </main>

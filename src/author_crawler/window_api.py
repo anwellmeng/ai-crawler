@@ -21,11 +21,11 @@ import threading
 from collections import Counter
 from pathlib import Path
 
-from . import db, keychain
+from . import db, keychain, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .runner import Run
-from .suppress import is_listed, load_do_not_email
+from .suppress import listed_in, load_do_not_email, scrub
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,9 @@ GENERIC = "Something went wrong. The details are in the log file."
 BUSY = "A run is in progress. Stop it or wait for it to finish first."
 
 # Sentences from runner.py and export.py that are already fit to show.
+_EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
+_REMOVED_NOTE = re.compile(r"(\d+) address(?:es)? removed: on your do-not-email list")
+_OLD_NOTE = "on your do-not-email list: "  # runs from before the note stopped naming them
 _PLAIN_STARTS = ("Claude refused the request", "The file has no usable", "Some steps had work",
                  "The run stopped early")
 _EXPORT_REFUSED = "Nothing was exported."
@@ -109,7 +112,7 @@ def _mail_list(path: Path) -> Path:
     return path.with_name(f"{path.stem}-hypermail.csv")
 
 
-def _copy_allowed(source: Path, dest: Path, columns: tuple, entries: set[str]) -> None:
+def _copy_allowed(source: Path, dest: Path, entries: set[str]) -> None:
     """Copy one of a run's CSVs without the addresses on the do-not-email list.
     A run's files keep the list as it was when the run ended."""
     from .export import _remove_listed, _replace_file
@@ -120,31 +123,68 @@ def _copy_allowed(source: Path, dest: Path, columns: tuple, entries: set[str]) -
         rows = list(reader)
     lines = []
     for row in rows:
-        if "email" in columns:  # the mailing list: one address a row
-            if is_listed(row["email"], entries):
+        if "email" in header:  # the mailing list: one address a row
+            if listed_in(row["email"], entries):
                 continue
         else:
             row, listed = _remove_listed(row, entries)
-            if listed:
-                _unmention(row, listed)
-        lines.append([row[name] for name in header])
+            _unmention(row, listed, entries)
+        lines.append([scrub(row[name] or "", entries) for name in header])
     _replace_file(dest, header, lines)
 
 
-def _unmention(row: dict, listed: list[str]) -> None:
-    """Keep the status and note of a row that lost addresses truthful."""
-    gone = {a.lower() for a in listed}
+def _unmention(row: dict, listed: list[str], entries: set[str]) -> None:
+    """Keep the note and status of a row truthful: a count of what was removed,
+    never the addresses, also for the note an older run wrote."""
+    from .export import removed_note
+
+    removed = len(listed)
     notes = []
-    for note in row["note"].split("; "):
+    for note in (row.get("note") or "").split("; "):
+        counted = _REMOVED_NOTE.fullmatch(note)
+        if counted:
+            removed += int(counted[1])
+            continue
+        if note.startswith(_OLD_NOTE):
+            removed += len(note.removeprefix(_OLD_NOTE).split(", "))
+            continue
         if note.startswith("exported before: "):  # one note, addresses joined with ", "
             addresses = note.removeprefix("exported before: ").split(", ")
-            kept = [a for a in addresses if a.lower() not in gone]
+            kept = [a for a in addresses if not listed_in(a, entries)]
             note = f"exported before: {', '.join(kept)}" if kept else ""
         if note:
             notes.append(note)
-    row["note"] = "; ".join([*notes, "removed: now on your do-not-email list"])
-    if row["status"] == "ok" and not (row["author_emails"] or row["rep_emails"]):
-        row["status"] = "check by hand" if row["check_emails"] else "do not email"
+    if removed:
+        notes.append(removed_note(removed))
+    row["note"] = "; ".join(notes)
+    if listed and row["status"] in ("ok", "form only") \
+            and not (row.get("author_emails") or row.get("rep_emails")):
+        row["status"] = "check by hand" if row.get("check_emails") else "do not email"
+
+
+def _mark_listed(rows: list[dict], entries: set[str]) -> None:
+    """For the screen only: give each row "do_not_email" (column -> the listed
+    addresses in it). Ones export left out of the CSV are put back in the column
+    the database has them in; anything else it left out stays out."""
+    with db.get_conn() as conn:
+        stored = conn.execute(f"SELECT url, {', '.join(_EMAIL_COLUMNS)} FROM authors").fetchall()
+    by_url = {scrub(r["url"], entries): r for r in stored}  # as export wrote the url
+    for row in rows:
+        values = {c: [a for a in (row.get(c) or "").split("; ") if a] for c in _EMAIL_COLUMNS}
+        shown = {a.lower() for column in values.values() for a in column}
+        record = by_url.get(scrub(row["url"], entries))
+        marked = {}
+        for column, addresses in values.items():
+            for address in ((record[column] or "").split(";") if record else []):
+                address = address.strip()
+                if address and address.lower() not in shown and listed_in(address, entries):
+                    addresses.append(address)
+                    shown.add(address.lower())
+            listed = [a for a in addresses if listed_in(a, entries)]
+            if listed:
+                row[column] = "; ".join(addresses)
+                marked[column] = listed
+        row["do_not_email"] = marked
 
 
 def _load_env_file() -> None:
@@ -155,11 +195,13 @@ def _load_env_file() -> None:
 
 class Api:
     def __init__(self, pick_file=lambda: None, pick_save=lambda name: None, *,
-                 install=install_browser, awake=keep_awake):
-        """pick_file() and pick_save(suggested_name) show the file dialogs and
-        return a path, or None if cancelled."""
+                 pick_list=lambda: None, install=install_browser, awake=keep_awake):
+        """pick_file(), pick_save(suggested_name) and pick_list() (a do-not-email
+        list to import) show the file dialogs and return a path, or None if
+        cancelled."""
         self._pick_file = pick_file
         self._pick_save = pick_save
+        self._pick_list = pick_list
         self._install = install
         self._awake = awake
         self._run = Run()
@@ -347,7 +389,14 @@ class Api:
         total = len(rows)
         if status:
             rows = [r for r in rows if r["status"] == status]
-        return {"run_id": run_id, "rows": rows, "counts": counts, "total": total}
+        list_error = None
+        try:
+            entries = load_do_not_email()
+        except ValueError as exc:
+            entries, list_error = None, f"Listed addresses are not marked. {exc}"
+        if entries:
+            _mark_listed(rows, entries)
+        return {"run_id": run_id, "rows": rows, "counts": counts, "total": total, "list_error": list_error}
 
     @_safe
     def save_results(self, run_id: int, dest_path: str | None = None) -> dict:
@@ -370,13 +419,49 @@ class Api:
         try:
             # First, so a failed save can't leave an older list to be sent.
             mail.unlink(missing_ok=True)
-            _copy_allowed(source, dest, ("author_emails", "rep_emails", "check_emails"), entries)
-            _copy_allowed(_mail_list(source), mail, ("email",), entries)
+            _copy_allowed(source, dest, entries)
+            _copy_allowed(_mail_list(source), mail, entries)
         except OSError:
             logger.exception("Could not save results to %s", dest)
             raise _Refused("The files could not be saved there. Close them if they are open, "
                            "or choose another folder.") from None
         return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail)}
+
+    # ── Do-not-email list ─────────────────────────────────────────────────────
+    # Allowed during a run: the file is replaced whole, and export reads it at the end.
+
+    @_safe
+    def get_do_not_email(self) -> dict:
+        try:
+            entries = load_do_not_email() or set()
+        except ValueError as exc:
+            raise _Refused(f"The list can't be used, and no run can export until it is fixed. {exc}") from None
+        return {"count": len(entries)}
+
+    def _add_to_list(self, read) -> dict:
+        try:
+            new = suppress.add_do_not_email(read())
+            total = len(load_do_not_email() or set())
+        except ValueError as exc:
+            message = str(exc)
+            if not message.startswith(("Nothing was added.", "Type ")):
+                message = f"Nothing was added. {message}"
+            raise _Refused(message) from None
+        except Exception as exc:  # not through _safe's log: the text could hold an address
+            logger.error("Adding to the do-not-email list failed: %s", type(exc).__name__)
+            raise _Refused(GENERIC) from None
+        return {"added": len(new), "domains": sum(e.startswith("@") for e in new), "count": total}
+
+    @_safe
+    def add_do_not_email(self, text: str) -> dict:
+        return self._add_to_list(lambda: suppress.typed_entries(str(text or "")))
+
+    @_safe
+    def import_do_not_email(self) -> dict:
+        path = _first(self._pick_list())
+        if not path:
+            return {"cancelled": True}
+        return self._add_to_list(lambda: suppress.imported_entries(Path(path)))
 
     # ── Settings ──────────────────────────────────────────────────────────────
 
