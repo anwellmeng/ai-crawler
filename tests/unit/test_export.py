@@ -202,9 +202,9 @@ class TestMailList(unittest.TestCase):
         self._insert("https://b.test/", author_emails="jane@jane.test", source_url="https://award.test/w")
         self._export()
         self.assertEqual(self._mail(), [
-            ["email", "type", "website", "award", "award_page", "exported_before"],
-            ["jane@jane.test", "author", "https://b.test/", "", "https://award.test/w", ""],
-            ["agent@rep.test", "rep", "https://a.test/", "award.test", "", ""],
+            ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"],
+            ["jane@jane.test", "author", "", "https://b.test/", "", "https://award.test/w", ""],
+            ["agent@rep.test", "rep", "", "https://a.test/", "award.test", "", ""],
         ])
 
     def test_dead_domain_is_left_out(self):

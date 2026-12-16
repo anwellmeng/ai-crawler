@@ -16,7 +16,7 @@ Don't work on the desktop app's branches. Non-major design choices are delegated
 | 1 | `.xlsx` input, links in any column | `feature/looser-input` | PR #6 open |
 | 2 | `hypermail.csv`, one address per row | `feature/hypermail-file` | PR #7 open |
 | 3 | do-not-email list, "exported before" | `feature/do-not-email` | PR #8 open |
-| 4 | publisher/shop pages not marked safe | `feature/publisher-pages` (off do-not-email) | in progress: flag only |
+| 4 | publisher/shop pages not marked safe | `feature/publisher-pages` (off do-not-email) | PR open (flag only) |
 
 ## Decisions
 - Ambiguous input columns ingest nothing rather than guess.
