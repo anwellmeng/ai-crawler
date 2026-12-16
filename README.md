@@ -66,7 +66,7 @@ python3 -m author_crawler run
 python3 -m author_crawler status
 ```
 
-The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. To include every site from all past runs, add `--all`:
+The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. To include every site from all past runs, add `--all`:
 
 ```bash
 python3 -m author_crawler run --all
