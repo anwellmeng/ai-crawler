@@ -60,3 +60,11 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   Orchestrator checked the Claude API reference: Sonnet 5.5 runs adaptive thinking when `thinking` is omitted,
   takes effort "high" and `fallbacks="default"` with the same beta, so the request is unchanged. 566 tests pass.
   Still open: how to do live checks (question 3); the bookfest sample and a discover run wait for the user's Mac.
+
+## 2026-12-16 — first live run (local machine)
+
+- `scrape bookfest --sample 15`: 11 author URLs, 4 pages without one, 0 failed.
+- `discover https://store.momschoiceawards.com/category/6 --report-only`: first run crawled the site menu instead
+  of the products. Fixed: menu-like groups deferred, duplicate outside links keep the author-worded one, recipe
+  name skips `store.`/`news.`. Second run: products and pagination found, label "website", no Claude call.
+- Open: MCA's "Website" field is often a publisher's product page (also true of the hand-written recipe).

@@ -59,6 +59,8 @@ MIN_GROUP = 3            # distinct URLs for an item group
 MIN_AUTHOR_SITES = 3     # distinct sites for "author links are on this page"
 MIN_SAMPLE_AUTHOR_SITES = 5   # the same, when judging sampled pages (a detail page may list 3 outside links)
 MAX_LAYERS = 3
+MAX_GROUP_TRIES = 3      # item groups tried per level, menu-like ones not counted
+MAX_GROUPS_SEEN = 6      # item groups looked at per level
 MAX_YEAR_PROBES = 10
 MIN_YEAR = 2000
 DETAIL_SHARE = 0.6       # share of sampled pages that must have an author link
@@ -68,6 +70,7 @@ RULE_STRAY = 0.1
 FEATURES_PER_TYPE = 6
 DISCOVER_CONCURRENCY = 3
 DISCOVER_DELAY = 0.25
+GENERIC_SUBDOMAINS = frozenset({"store", "shop", "news", "blog", "awards"})   # no use as a recipe name
 CONTEXT_CHARS = 150      # text around an outside link, for Claude's evidence
 ASK_MAX_PAGES = 5        # sample pages sent to Claude in one question
 ASK_MAX_LINKS = 20       # candidate links per page sent to Claude
@@ -901,6 +904,10 @@ def sample_chrome(infos: list[PageInfo]) -> set[str]:
     return {k for k, c in pages.items() if (c >= 2 and only_chrome[k]) or (n >= 3 and c == n)}
 
 
+def _author_worded(link: Link) -> bool:
+    return link.label in AUTHOR_LINK_WORDS or normalise_text(link.text) in AUTHOR_LINK_WORDS
+
+
 def _link_dict(link: Link) -> dict:
     return {"url": link.url, "text": link.text, "label": link.label, "signature": link.signature, "context": link.context}
 
@@ -1097,20 +1104,43 @@ class _Discoverer:
             ext = await self._page_outside(info)
         attempts: list[str] = ["groups"]
         if ext:
-            best = next((g for g in groups if not g.chrome), None)
+            best = None
+            for g in [g for g in groups if not g.chrome][:MAX_GROUPS_SEEN]:
+                if not await self._menu_like(g):
+                    best = g
+                    break
             attempts = ["groups", "many"] if best and best.size > len(ext[0].sites) else ["many", "groups"]
+        menus: list[Group] = []       # deferred: tried only when nothing else yields a plan
         for attempt in attempts:
             if attempt == "many":
                 plan = await self._many_plan(info, peers, ext[0], ext[1], depth)
             else:
-                plan = None
-                for g in groups[:3]:
+                plan, tried = None, 0
+                for g in groups[:MAX_GROUPS_SEEN]:
+                    if await self._menu_like(g):
+                        menus.append(g)
+                        continue
                     plan = await self._try_group(g, info, peers, depth, exclude, tpl_excl)
-                    if plan is not None:
+                    tried += 1
+                    if plan is not None or tried == MAX_GROUP_TRIES:
                         break
             if plan is not None:
                 return plan
+        for g in menus:
+            plan = await self._try_group(g, info, peers, depth, exclude, tpl_excl)
+            if plan is not None:
+                return plan
         return None
+
+    async def _menu_like(self, g: Group) -> bool:
+        """Whether the group's own members mostly link to the whole group again (a site menu or category sidebar)."""
+        # the same sample as _classify, so nothing is fetched twice
+        infos = await self._infos(spread([l.url for l in g.links], self.max_samples))
+        if len(infos) < 3:
+            return False
+        keys = {l.key for l in g.links}
+        hits = sum(len(keys & {l.key for l in i.links if l.internal}) >= RULE_COVER * len(keys) for i in infos)
+        return hits >= LISTING_SHARE * len(infos)
 
     async def _page_outside(self, info: PageInfo):
         """(author-link group, chrome urls) when the listing page holds author links itself, else None.
@@ -1171,7 +1201,12 @@ class _Discoverer:
         chrome_urls = sorted({l.url for i in infos for l in i.links if l.key in chrome and not l.internal})
         cands = []
         for i in infos:
-            unique = {l.key: l for l in i.links if eligible_outside(l, i) and l.key not in chrome}
+            unique: dict[str, Link] = {}
+            for l in i.links:
+                # one entry per URL: the first occurrence, unless a later one is the one that says "author's website"
+                if eligible_outside(l, i) and l.key not in chrome and (
+                        l.key not in unique or (_author_worded(l) and not _author_worded(unique[l.key]))):
+                    unique[l.key] = l
             cands.append(list(unique.values()))
         sites = [{site(l.url) for l in c} for c in cands]
         n_single = sum(len(s) == 1 for s in sites)
@@ -1475,8 +1510,9 @@ def _describe_pagination(p: dict) -> str:
 
 
 def derive_name(url: str) -> str:
-    """Host without www., first label, anything but letters and digits as '_'."""
-    label = site(url).split(".")[0]
+    """Host without www., first label (after a generic subdomain such as "store."), anything but letters and digits as '_'."""
+    labels = site(url).split(".")
+    label = labels[1] if len(labels) >= 3 and labels[0] in GENERIC_SUBDOMAINS else labels[0]
     return re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "site"
 
 

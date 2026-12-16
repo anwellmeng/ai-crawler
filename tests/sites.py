@@ -251,6 +251,53 @@ def repeated_author_site(books: int = 5, authors_of=(0, 1, 0, 3, 0), publishers_
     return Site(pages, f"{HOST}/books/", {author_site(a) for a in authors_of[:books]})
 
 
+# ── a shop: a plain-list category menu on every page ─────────────────────────
+
+def _mega_menu(count: int) -> str:
+    """A menu built from a bare `ul`, with no nav/header/aside to give it away."""
+    return '<ul class="mega">' + "".join(f'<li><a href="/category/c{chr(97 + c // 26)}{chr(97 + c % 26)}/">Category {c}</a></li>'
+                                         for c in range(count)) + "</ul>"
+
+
+def _shop_category(c: int) -> str:
+    return f"{HOST}/category/c{chr(97 + c // 26)}{chr(97 + c % 26)}/"
+
+
+def menu_shop_site(categories: int = 30, products: int = 8) -> Site:
+    """/winners-shelf/ lists the winning products; a bigger category menu is on every page, and the
+    categories sell other things whose makers must not be collected."""
+    pages = static_pages()
+    menu = _mega_menu(categories)
+    pages[f"{HOST}/winners-shelf/"] = page("Winners", menu + "<h1>Winners</h1>" + cards([NAMES[i] for i in range(products)]))
+    for i in range(products):
+        pages[f"{HOST}/book/{NAMES[i]}/"] = page(title_of(i), menu + (
+            f'<div class="entry"><h1>{title_of(i)}</h1><a href="{author_site(i)}">Author\'s Website</a></div>'))
+    for c in range(categories):
+        pages[_shop_category(c)] = page(f"Category {c}", menu + f'<h1>Category {c}</h1><ul class="stock">' + "".join(
+            f'<li><a href="/item/{c}-{k}/">Item {k}</a></li>' for k in range(4)) + "</ul>")
+        for k in range(4):
+            pages[f"{HOST}/item/{c}-{k}/"] = page("Item", menu + (
+                f'<h1>Item</h1><a href="https://maker-{c}-{k}.test/">Author\'s Website</a>'))
+    return Site(pages, f"{HOST}/winners-shelf/", {author_site(i) for i in range(products)})
+
+
+def menu_only_site(categories: int = 6, winners: int = 3) -> Site:
+    """The category menu on every page is the only way to the books."""
+    pages = static_pages()
+    menu = _mega_menu(categories)
+    pages[f"{HOST}/shelf/"] = page("Shelf", menu + "<h1>Pick a category</h1>")
+    authors = set()
+    for c in range(categories):
+        slugs = [f"{NAMES[(c * winners + w) % len(NAMES)]}-{c}-{w}" for w in range(winners)]
+        pages[_shop_category(c)] = page(f"Category {c}", menu + f"<h1>Category {c}</h1>" + cards(slugs))
+        for slug in slugs:
+            url = f"https://{slug}-books.test/"
+            authors.add(url)
+            pages[f"{HOST}/book/{slug}/"] = page(slug, menu + (
+                f'<div class="entry"><h1>{slug}</h1><a href="{url}">Author\'s Website</a></div>'))
+    return Site(pages, f"{HOST}/shelf/", authors)
+
+
 # ── (g) a home page without any list ─────────────────────────────────────────
 
 def plain_home_site() -> Site:

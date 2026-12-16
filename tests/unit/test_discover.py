@@ -381,7 +381,11 @@ class TestFakeSites(SiteCase):
 
     def test_name_is_derived_from_the_host(self):
         self.assertEqual(dsc.derive_name("https://www.the-book.fest/x"), "the_book")
-        self.assertEqual(dsc.derive_name("https://store.momschoiceawards.com/"), "store")
+        self.assertEqual(dsc.derive_name("https://store.momschoiceawards.com/"), "momschoiceawards")
+        self.assertEqual(dsc.derive_name("https://news.naiwe.org/x"), "naiwe")
+        self.assertEqual(dsc.derive_name("https://www.shop.book-fest.test/"), "book_fest")
+        self.assertEqual(dsc.derive_name("https://shop.test/"), "shop")          # only one label follows
+        self.assertEqual(dsc.derive_name("https://books.award.test/"), "books")  # not a generic subdomain
         self.assertEqual(discover(sites.paged_site()).recipe["name"], "award")
 
     def test_samples_option_limits_the_sample_run(self):
@@ -412,6 +416,39 @@ class TestFakeSites(SiteCase):
         site.pages[site.start] = site.pages[site.start].replace("<main>", "<main>" + strip)
         result = discover(site)
         self.assertExact(site, result)
+
+
+class TestSiteMenus(SiteCase):
+    def test_a_menu_on_every_page_does_not_outrank_the_list_on_the_start_page(self):
+        site = sites.menu_shop_site()
+        fetcher = FakeFetcher(site.pages)
+        result = discover(site, {"requests": fetcher})
+        self.assertExact(site, result)
+        self.assertEqual(result.recipe["layers"][0]["follow"]["type"], "url")
+        self.assertEqual(len(result.recipe["layers"]), 1)
+        # only the samples that show it is a menu, never the whole store
+        self.assertLessEqual(sum("/category/" in u for u in fetcher.fetched), 5)
+        self.assertFalse([u for u in fetcher.fetched if "/item/" in u])
+        run = FakeFetcher(site.pages)
+        asyncio.run(run_recipe(load_recipe(result.recipe), run, progress=lambda _l: None))
+        self.assertFalse([u for u in run.fetched if "/category/" in u or "/item/" in u])
+
+    def test_a_menu_that_is_the_only_path_is_still_used(self):
+        site = sites.menu_only_site()
+        result = discover(site)
+        self.assertExact(site, result)
+        self.assertEqual(len(result.recipe["layers"]), 2)
+
+
+class TestDuplicateOutsideLinks(SiteCase):
+    def test_the_occurrence_that_names_the_author_is_the_one_kept(self):
+        for first, second in (("Website", "Publisher/Creator"), ("Publisher/Creator", "Website")):
+            site = sites.single_link_site(lambda i: "".join(
+                f'<p>{label}: <a href="{sites.author_site(i)}">{sites.NAMES[i]}-books.test</a></p>'
+                for label in (first, second)), authors=True)
+            result = discover(site)
+            self.assertExact(site, result)
+            self.assertEqual(result.recipe["extract"]["rule"], {"type": "label", "label": "website"})
 
 
 class TestDeriveExtract(unittest.TestCase):

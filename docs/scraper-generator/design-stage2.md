@@ -219,3 +219,9 @@ reading was taken. Differences:
   region on every one, or on ALL samples (>= 3 samples). An author with several sampled books, or a publisher on two
   of five pages in the main content, stays a candidate; a sponsor block in the main content of every page is still chrome.
   (The page-level chrome probe for author-link listings is unchanged.)
+
+### As built, round 3 (live run on a shop-like site)
+
+- **Site menus without `nav`/`header`/`aside`**: a group is menu-like when `LISTING_SHARE` of its sampled members (>= 3 fetched) link to `RULE_COVER` of the group again. Menu-like groups are tried only after the other groups and the "many" case fail; at most 3 other groups are tried out of the first 6.
+- **The same outside URL twice on a page**: the occurrence whose label or text is in `AUTHOR_LINK_WORDS` is kept, else the first.
+- **`derive_name`** skips a leading `store`, `shop`, `news`, `blog` or `awards` label when at least two labels follow.
