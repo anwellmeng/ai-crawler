@@ -78,6 +78,13 @@ Work is pushed there after each milestone, unreviewed until this note says other
   Stopping cancels the work safely; finished sites are already saved. The `run` command uses the
   same code.
 
+**Done on this branch (2026-12-16):** folders, one-send-per-address export, progress/batch/token
+callbacks, `runs` table, and `runner.py` (`Runner.start/stop/resume/progress`, CSV per run in
+`data/outputs/runs/`, `tests/unit/test_runner.py`). 257 tests pass.
+**Left in step 2:** the terminal `run` command still has its own loop in `pipeline.cmd_run`; the
+design says it should share `runner`'s code, but that changes its printed output, so it is not done.
+Needs a decision before the PR; `CLAUDE.md` does not describe `runner.py`/`runs` yet.
+
 ## Next
 1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.
 2. Finish, review and test step 2, then open its PR. Then step 3.
