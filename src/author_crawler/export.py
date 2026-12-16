@@ -9,8 +9,8 @@ Two responsibilities:
                   Also writes hypermail.csv next to it: the mailing list, one
                   row per sendable address. An export to another file (the
                   app's runs) gets <name>-hypermail.csv beside that file.
-                  Addresses on the do-not-email list are left out of both, and
-                  ones an earlier batch exported are marked (see suppress.py).
+                  Addresses on the do-not-email list appear nowhere in either,
+                  and ones an earlier batch exported are marked (see suppress.py).
 2. dump_markdown() — write markdown from the DB back to disk for inspection.
 
 The CSV is always written fresh (not appended) so re-running export
@@ -39,7 +39,7 @@ from urllib.parse import urlsplit
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
 from .db import get_conn
 from .mail import check_domains
-from .suppress import exported_before, is_listed, load_do_not_email, record_exported
+from .suppress import exported_before, listed_in, load_do_not_email, record_exported, scrub
 from .utils import is_blocked_url, site
 
 logger = logging.getLogger(__name__)
@@ -115,21 +115,26 @@ def _move_dead(row, problems: dict[str, str]) -> tuple[dict, dict[str, str]]:
 
 
 def _remove_listed(row, entries: set[str]) -> tuple[dict, list[str]]:
-    """The row without the addresses on the do-not-email list, and those
-    addresses. Nothing is changed in the database."""
+    """The row without the emails and contact links that hold an address on the
+    do-not-email list, and those addresses. Nothing is changed in the database."""
     row = dict(row)
     listed: list[str] = []
-    for column in ("author_emails", "rep_emails", "check_emails"):
-        if not row[column]:
+    for column in ("author_emails", "rep_emails", "check_emails", "contact_links"):
+        if not row.get(column):
             continue  # keep NULL apart from ""
         kept = []
-        for address in _split(row[column]):
-            if is_listed(address, entries):
-                listed.append(address)
-            else:
-                kept.append(address)
+        for item in _split(row[column]):
+            found = listed_in(item, entries)
+            listed += found
+            if not found:
+                kept.append(item)
         row[column] = "; ".join(kept)
     return row, list(dict.fromkeys(listed))
+
+
+def removed_note(count: int) -> str:
+    """Says that addresses were taken out, never which."""
+    return f"{count} address{'' if count == 1 else 'es'} removed: on your do-not-email list"
 
 
 def _drop_repeats(row: dict, seen: dict[str, str]) -> tuple[dict, list[str]]:
@@ -191,7 +196,7 @@ def _note(row, dead: dict[str, str], listed: list[str], before: list[str],
         notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
     notes += [f"{domain}: {reason}" for domain, reason in dead.items()]
     if listed:
-        notes.append(f"on your do-not-email list: {', '.join(listed)}")
+        notes.append(removed_note(len(listed)))
     notes += [f"email already listed for {url}" for url in repeats]
     if before:
         notes.append(f"exported before: {', '.join(before)}")
@@ -346,9 +351,14 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
             row["source_url"] or "",
         ])
 
-    _replace_file(out_path, _COLUMNS, lines)
+    # Last, over every cell: a listed address can also sit in a web address or an
+    # error message (the note, url, source_url).
+    def clean(cells: list[str]) -> list[str]:
+        return [scrub(cell, do_not_email or set()) for cell in cells]
+
+    _replace_file(out_path, _COLUMNS, [clean(line) for line in lines])
     _replace_file(mail_list, _MAIL_COLUMNS,
-                  [[*entry, earlier.get(key, "")] for key, entry in recipients.items()])
+                  [clean([*entry, earlier.get(key, "")]) for key, entry in recipients.items()])
     # Only now: an address counts as exported once both files hold it.
     (record or record_exported)(list(recipients), exported_batch)
 

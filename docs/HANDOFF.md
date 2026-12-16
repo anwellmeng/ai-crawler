@@ -3,7 +3,7 @@
 Progress notes for whoever continues this work (for example a cloud session). Delete this file
 when the app ships. How the code works today is in `CLAUDE.md`; later ideas are in `docs/ROADMAP.md`.
 
-**Last updated:** 2026-12-16, branch `feature/app-packaging-proof`.
+**Last updated:** 2026-12-16, branch `feature/app-window` (step 3).
 
 ## Goal
 Two non-technical people download an app, choose a CSV of author sites, press Start and get the
@@ -18,9 +18,9 @@ only scrapes and extracts.
 3. **Build the window.** Run (choose a list, progress, Stop), Results (filter by status, save the
    CSV), Settings (API key, kept in the system keychain). Plain-language errors for a bad key, no
    internet or no credit. Warn before quitting mid-run; keep the computer awake during one.
-4. **Mac download.** A public `.dmg` on GitHub Releases, Apple silicon first. Intel needs its own
-   build; the owner will find out whether one is needed. No paid Apple signing for now.
-5. **Windows download.** Built on GitHub's Windows machines, unsigned, tried on a real Windows PC.
+
+The current plan ends at step 3. The Mac and Windows downloads (formerly steps 4 and 5) are under
+future plans in `docs/ROADMAP.md`.
 
 Design: `pywebview` window, same Python code underneath, the terminal commands keep working. Data
 goes in the per-user app folder. Each person enters their own API key; no key ships with the app.
@@ -91,9 +91,51 @@ and mailing list, but records none of those addresses in `exported`, so later li
 `exported before`. A run that is resumed and finishes records them; finished and failed runs and the
 terminal `run` and `export` commands record as before.
 
+## Step 3: in progress, branch `feature/app-window` (off main)
+Steps 1 and 2 and PR #14 are merged, and `main` is merged into this branch. Design, decided:
+
+- **Two parts, each pushed when reviewed:** (A) the Python behind the window, testable without a
+  window; (B) the page itself, the window wiring and the packaging changes.
+- **API key:** `keyring` (system keychain), never a file; put into the environment before a run.
+- **Page:** local HTML/CSS/JS shipped in the package. Scraped text is shown as text, never as HTML.
+- **Keep awake:** `caffeinate` on Mac while a run is going. **Quit mid-run:** ask, then stop the run
+  so its CSV is written.
+- **At start:** `init_db()`, `stop_orphaned_runs()`, and the browser check/download.
+
+**Part A and part B are written (2026-12-16).** The page is in `src/author_crawler/ui/`, wired in
+`app.py`. Choices made in part B: the CSP allows `'unsafe-eval'` (pywebview's bridge
+needs it); quitting mid-run asks from a background thread (asking inside the close handler would
+deadlock); saving results applies today's do-not-email list.
+
+Checked in the real window on a Mac, with a fake keychain, a fake pipeline and made-up results:
+- All three screens in light and dark; browser progress with Start off; saving and removing a key.
+- Start, progress, Stop, Resume, finished counts, results table and filter, HTML in a note shown as text.
+- The real open and save dialogs appear and cancel; saving leaves out a do-not-email address.
+- Close button and Quit during a run: asks, "Keep running" keeps it, "Stop and quit" leaves the run
+  `stopped` with its CSV. Dialog buttons were pressed from code, not with a mouse.
+
+**Do-not-email list (settled: it has a screen).** Settings imports a file or takes typed entries,
+removes selected entries (click, Shift-click, ⌘-click; old list
+copied to `data/backups/` first); the results table marks listed addresses; no exported file holds one, not even in the
+note. Checked in the real window, light and dark, with made-up data: the card, the
+marked table, the unreadable-list warnings, adding during a fake run, the saved files. The real
+import dialog opened and was cancelled; a chosen file was fed in from code.
+
+Checked in a packaged build (239 MB): launches; a probe build of the same spec showed the page calling
+Python and keyring's macOS backend reading the real keychain; `--self-check` with no key passes the
+browser and crawl steps.
+
+Not checked: a real run with Claude from the window; writing to the real keychain (and whether macOS
+prompts for the unsigned app); how the window looks in the packaged build (screen capture was not
+permitted); a second computer; Windows.
+
+**Renaming runs** (Results, **Rename**) and removing list entries were added after the hand test.
+Checked in the real window with made-up data, including an older database gaining the `name`
+column; not yet tried by hand or in a packaged build.
+
 ## Next
-1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.
-2. Finish, review and test step 2, then open its PR. Then step 3.
+1. Try the built app by hand with a real key and a short list.
+2. The owner merges the step 3 PR (#15).
 
 A cloud session has no `data/`, no `.env` and no Mac. It can write step 2 and its tests (they use
 fakes, no network or key), but can't build the Mac app or run real lists.

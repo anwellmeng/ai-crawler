@@ -332,7 +332,7 @@ class TestMailListWithRepeats(unittest.TestCase):
         a, b, c = self._export()
         self.assertEqual((a["status"], a["author_emails"]), ("ok", "yes@pub.test"))
         for row in (b, c):
-            self.assertIn("on your do-not-email list: no@pub.test", row["note"])
+            self.assertIn("1 address removed: on your do-not-email list", row["note"])
         self.assertEqual(b["status"], "do not email")
         self.assertNotIn("already listed", b["note"])
         # Something was listed and something repeated: the list is the reason given.

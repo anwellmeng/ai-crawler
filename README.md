@@ -68,7 +68,7 @@ python3 -m author_crawler status
 
 The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. A `rep` address from a link that isn't a homepage (often a book page on a publisher's site) has `publisher_possible` = `yes`; it stays in the list, so filter on that column to leave them out. An address that an earlier list already exported is marked with the date in `exported_before`.
 
-**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses are left out of both output files. If the file can't be read, nothing is exported.
+**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses appear nowhere in either output file, the `note` column included, which only says how many were removed. If the file can't be read, nothing is exported.
 
 To include every site from all past runs, add `--all`:
 
@@ -78,18 +78,30 @@ python3 -m author_crawler run --all
 
 ---
 
-## Desktop app (in progress)
+## Desktop app
 
-A Mac app around the same pipeline is being built; for now it only opens a test window. The code that will run the pipeline for it is in place (`runner.py`): each app run writes its own CSV, `data/outputs/runs/run-<id>.csv`, with its mailing list `run-<id>-hypermail.csv` beside it (in the app, `data/` is in the per-user app folder). A stopped run still writes both files for what has finished, but its addresses aren't remembered as exported, so later lists don't mark them `exported_before`; resume it and let it finish, and they are.
+A Mac app around the same pipeline, for use without a terminal.
 
-To build the app, on a Mac and in a clean virtual environment:
+**Using it**
+
+1. Open the app. The first time, it downloads the browser it needs (about 300 MB on disk); Start stays off until that is done.
+2. Under **Settings**, paste your Anthropic API key. It is kept in the Mac's keychain, and only its last 4 characters are shown. You can replace or remove it there.
+3. Under **Run**, choose a list (`.csv` or `.xlsx`, same format as above) and press **Start**. The screen shows what it is doing, how far it is, and what Claude has cost. The computer is kept awake while it runs.
+4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. A stopped run still writes its files, but its addresses aren't remembered as exported; resume it and let it finish, and they are. Quitting during a run asks first.
+5. Under **Results**, pick a run (**Rename** gives it a name that is easier to find), filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
+
+The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Saving applies the do-not-email list as it is at that moment.
+
+**Do-not-email list in the app:** under **Settings**, **Import list** takes every address and `@domain.com` entry from a `.csv`, `.txt` or `.xlsx` file, and the text box takes ones you type (separated by spaces, commas or new lines; if any is invalid, none is added). Both add to `data/inputs/do_not_email.txt` in the app's folder. To take entries off, select them in the list on the same screen (Shift-click selects a range, ⌘-click one more) and press **Remove selected**. The old list is first copied to `data/backups/` in the app's folder.
+
+**Building it**, on a Mac and in a clean virtual environment:
 
 ```bash
 pip install -e ".[app,build]" -c packaging/constraints.txt
 pyinstaller packaging/author_crawler.spec --noconfirm
 ```
 
-The app lands in `dist/`. On first launch it downloads its browser (about 300 MB on disk).
+The app lands in `dist/`. It is not signed or notarized, so a second Mac will warn before opening it.
 
 ---
 

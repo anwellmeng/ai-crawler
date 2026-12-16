@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- 'unsafe-eval' is for pywebview, which builds the calls to Python with new Function and eval.
+     Without it the page cannot talk to Python. Inline and outside scripts stay blocked. -->
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Author Crawler</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<nav>
+  <button type="button" class="tab" data-screen="run" aria-current="page">Run</button>
+  <button type="button" class="tab" data-screen="results">Results</button>
+  <button type="button" class="tab" data-screen="settings">Settings</button>
+</nav>
+
+<div id="setup" class="banner" hidden>
+  <p id="setup-text"></p>
+  <progress id="setup-bar" max="100"></progress>
+  <button type="button" id="setup-retry" hidden>Try again</button>
+</div>
+
+<main>
+  <section id="screen-run">
+    <div class="card">
+      <h2>New run</h2>
+      <p>Choose a list of author websites (a .csv or .xlsx file), then press Start.</p>
+      <div class="row">
+        <button type="button" id="choose">Choose list…</button>
+        <span id="file-name" class="muted">No list chosen</span>
+      </div>
+      <div class="row">
+        <button type="button" id="start" class="primary" disabled>Start</button>
+        <span id="start-why" class="muted"></span>
+      </div>
+      <p id="run-error" class="error" role="alert"></p>
+    </div>
+
+    <div class="card" id="current" hidden>
+      <h2 id="current-title"></h2>
+      <p id="current-stage"></p>
+      <progress id="current-bar" max="1"></progress>
+      <p id="current-count" class="muted"></p>
+      <ul id="current-counts" class="counts"></ul>
+      <p id="current-cost" class="muted"></p>
+      <p id="current-error" class="error"></p>
+      <div class="row">
+        <button type="button" id="stop">Stop</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Previous runs</h2>
+      <p id="no-runs" class="muted">No runs yet.</p>
+      <ul id="runs" class="runs"></ul>
+    </div>
+  </section>
+
+  <section id="screen-results" hidden>
+    <div class="row">
+      <label>Run <select id="pick-run"></select></label>
+      <label>Show <select id="pick-status"></select></label>
+      <button type="button" id="rename" disabled>Rename…</button>
+      <button type="button" id="save" class="primary" disabled>Save CSV…</button>
+    </div>
+    <form id="rename-form" hidden>
+      <div class="row">
+        <input type="text" id="rename-input" maxlength="80" autocomplete="off" spellcheck="false"
+               aria-label="Name for this run">
+        <button type="submit" id="rename-save" class="primary">Save name</button>
+        <button type="button" id="rename-cancel">Cancel</button>
+        <span class="muted">Leave empty to use the file name.</span>
+      </div>
+    </form>
+    <p id="rename-error" class="error" role="alert"></p>
+    <p id="results-message" role="status"></p>
+    <p id="results-list-error" class="error" role="alert"></p>
+    <div class="table-wrap">
+      <table id="table" hidden>
+        <thead><tr>
+          <th>Website</th><th>Status</th><th>Author email</th><th>Agent or publicist email</th>
+          <th>Check before using</th><th>Contact pages</th><th>Note</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="screen-settings" hidden>
+    <div class="card">
+      <h2>Anthropic API key</h2>
+      <p>The app uses Claude to read each website. It needs your own API key, which is kept in this
+         computer's keychain.</p>
+      <p id="key-status"></p>
+      <form id="key-form">
+        <div class="row">
+          <input type="password" id="key-input" autocomplete="off" spellcheck="false"
+                 placeholder="Paste your API key" aria-label="API key">
+          <button type="submit" id="key-save" class="primary">Save key</button>
+        </div>
+      </form>
+      <div class="row">
+        <button type="button" id="key-remove" hidden>Remove key</button>
+        <span id="key-confirm" hidden>
+          Remove the saved key?
+          <button type="button" id="key-yes">Yes, remove it</button>
+          <button type="button" id="key-no">Keep it</button>
+        </span>
+      </div>
+      <p id="key-message" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Do-not-email list</h2>
+      <p>Addresses on this list are left out of every file the app saves. Enter @domain.com to leave
+         out a whole domain.</p>
+      <p id="list-count"></p>
+      <div class="row">
+        <button type="button" id="list-import">Import list…</button>
+        <span class="muted">A .csv, .txt or .xlsx file</span>
+      </div>
+      <form id="list-form">
+        <div class="row">
+          <textarea id="list-input" rows="2" autocomplete="off" spellcheck="false"
+                    placeholder="name@domain.com, @domain.com" aria-label="Addresses to add"></textarea>
+          <button type="submit" id="list-add" class="primary">Add</button>
+        </div>
+      </form>
+      <p id="list-message" role="status"></p>
+      <div id="list-edit" hidden>
+        <div class="row">
+          <input type="search" id="list-filter" autocomplete="off" spellcheck="false"
+                 placeholder="Search the list" aria-label="Search the list">
+          <button type="button" id="list-all">Select all</button>
+          <button type="button" id="list-none">Clear selection</button>
+        </div>
+        <p class="muted">Click to select one, Shift-click to select a range, ⌘-click (Ctrl-click) to
+           add or take away one.</p>
+        <ul id="list-entries" class="entries" role="listbox" aria-multiselectable="true"
+            aria-label="Entries on the list"></ul>
+        <div class="row">
+          <button type="button" id="list-remove" disabled>Remove selected…</button>
+          <span id="list-selected" class="muted"></span>
+        </div>
+        <div id="list-confirm" hidden>
+          <p id="list-question"></p>
+          <p class="muted">Results of runs that already finished still leave these addresses out. New
+             runs can include them. A copy of the old list is kept in the app's backups folder.</p>
+          <div class="row">
+            <button type="button" id="list-yes">Yes, remove</button>
+            <button type="button" id="list-no">Keep them</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

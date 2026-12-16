@@ -1,0 +1,522 @@
+"""What the app's window can call.
+
+Imports config (through db and runner), so app.py must call setup_environment()
+before importing this module.
+
+pywebview exposes every public attribute of the js_api object to the page and
+runs each call on its own thread. So all state has an underscore name, and every
+public method returns a dict and never raises: a failure is {"error": sentence}.
+The technical detail goes to the log only.
+"""
+
+from __future__ import annotations
+
+import csv
+import functools
+import json
+import logging
+import os
+import re
+import threading
+from collections import Counter
+from pathlib import Path
+
+from . import db, keychain, suppress
+from .app import install_browser
+from .awake import keep_awake
+from .runner import Run
+from .suppress import listed_in, load_do_not_email, scrub
+
+logger = logging.getLogger(__name__)
+
+_INPUT_TYPES = (".csv", ".xlsx")
+_NAME_LENGTH = 80  # of a run's name
+
+MISSING_KEY = "No API key is set. Add your Anthropic API key in Settings."
+BAD_KEY = "Claude did not accept the API key. Check it in Settings."
+KEY_NOT_ALLOWED = "This API key is not allowed to do that. Check the key in your Anthropic account."
+NO_CREDIT = ("The Anthropic account has no credit left or has reached its spending limit. "
+             "Check billing in your Anthropic account.")
+NO_INTERNET = "Could not reach Claude. Check your internet connection and try again."
+CLAUDE_UNAVAILABLE = "Claude could not be used just now. Try again in a few minutes."
+BROWSER_FAILED = "The browser the app uses could not start. Quit the app, open it again and retry."
+GENERIC = "Something went wrong. The details are in the log file."
+BUSY = "A run is in progress. Stop it or wait for it to finish first."
+
+# Sentences from runner.py and export.py that are already fit to show.
+_EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
+_REMOVED_NOTE = re.compile(r"(\d+) address(?:es)? removed: on your do-not-email list")
+_OLD_NOTE = "on your do-not-email list: "  # runs from before the note stopped naming them
+_PLAIN_STARTS = ("Claude refused the request", "The file has no usable", "Some steps had work",
+                 "The run stopped early")
+_EXPORT_REFUSED = "Nothing was exported."
+
+
+def plain_error(raw: str | None) -> str | None:
+    """A run's stored error as a sentence for someone who is not technical."""
+    if not raw:
+        return None
+    head, refused, tail = raw.partition(_EXPORT_REFUSED)
+    if refused:  # runner appends the do-not-email reason to any earlier error
+        return " ".join(filter(None, [plain_error(head.strip()), refused + tail]))
+    if raw.startswith(_PLAIN_STARTS):
+        return raw
+    text = raw.lower()
+
+    def has(*words):
+        return any(w in text for w in words)
+
+    if has("anthropic_api_key is not set"):
+        return MISSING_KEY
+    if has("headless browser", "browser failed", "browsertype.", "playwright", "browser has been closed"):
+        return BROWSER_FAILED
+    if has("credit balance", "billing", "error code: 402", "spend limit", "spending limit", "usage limit"):
+        return NO_CREDIT
+    if has("error code: 401", "authentication_error", "invalid x-api-key"):
+        return BAD_KEY
+    if has("error code: 403", "permission_error"):
+        return KEY_NOT_ALLOWED
+    if has("connection error", "request timed out"):
+        return NO_INTERNET
+    if has("test call to"):
+        return CLAUDE_UNAVAILABLE
+    return GENERIC
+
+
+class _Refused(Exception):
+    """A request that can't be done; its text is for the user."""
+
+
+def _safe(method):
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except (_Refused, keychain.KeychainError) as exc:
+            return {"error": str(exc)}
+        except Exception:
+            logger.exception("%s failed", method.__name__)
+            return {"error": GENERIC}
+
+    return call
+
+
+def _first(chosen) -> str | None:
+    """pywebview's dialogs return a tuple, a string or None."""
+    if isinstance(chosen, (list, tuple)):
+        chosen = chosen[0] if chosen else None
+    return str(chosen) if chosen else None
+
+
+def _mail_list(path: Path) -> Path:
+    """The mailing list export writes beside a CSV."""
+    return path.with_name(f"{path.stem}-hypermail.csv")
+
+
+def _copy_allowed(source: Path, dest: Path, entries: set[str]) -> None:
+    """Copy one of a run's CSVs without the addresses on the do-not-email list.
+    A run's files keep the list as it was when the run ended."""
+    from .export import _remove_listed, _replace_file
+
+    with source.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        header = list(reader.fieldnames or [])
+        rows = list(reader)
+    lines = []
+    for row in rows:
+        if "email" in header:  # the mailing list: one address a row
+            if listed_in(row["email"], entries):
+                continue
+        else:
+            row, listed = _remove_listed(row, entries)
+            _unmention(row, listed, entries)
+        lines.append([scrub(row[name] or "", entries) for name in header])
+    _replace_file(dest, header, lines)
+
+
+def _unmention(row: dict, listed: list[str], entries: set[str]) -> None:
+    """Keep the note and status of a row truthful: a count of what was removed,
+    never the addresses, also for the note an older run wrote."""
+    from .export import removed_note
+
+    removed = len(listed)
+    notes = []
+    for note in (row.get("note") or "").split("; "):
+        counted = _REMOVED_NOTE.fullmatch(note)
+        if counted:
+            removed += int(counted[1])
+            continue
+        if note.startswith(_OLD_NOTE):
+            removed += len(note.removeprefix(_OLD_NOTE).split(", "))
+            continue
+        if note.startswith("exported before: "):  # one note, addresses joined with ", "
+            addresses = note.removeprefix("exported before: ").split(", ")
+            kept = [a for a in addresses if not listed_in(a, entries)]
+            note = f"exported before: {', '.join(kept)}" if kept else ""
+        if note:
+            notes.append(note)
+    if removed:
+        notes.append(removed_note(removed))
+    row["note"] = "; ".join(notes)
+    if listed and row["status"] in ("ok", "form only") \
+            and not (row.get("author_emails") or row.get("rep_emails")):
+        row["status"] = "check by hand" if row.get("check_emails") else "do not email"
+
+
+def _mark_listed(rows: list[dict], entries: set[str]) -> None:
+    """For the screen only: give each row "do_not_email" (column -> the listed
+    addresses in it). Ones export left out of the CSV are put back in the column
+    the database has them in; anything else it left out stays out."""
+    with db.get_conn() as conn:
+        stored = conn.execute(f"SELECT url, {', '.join(_EMAIL_COLUMNS)} FROM authors").fetchall()
+    by_url = {scrub(r["url"], entries): r for r in stored}  # as export wrote the url
+    for row in rows:
+        values = {c: [a for a in (row.get(c) or "").split("; ") if a] for c in _EMAIL_COLUMNS}
+        shown = {a.lower() for column in values.values() for a in column}
+        record = by_url.get(scrub(row["url"], entries))
+        marked = {}
+        for column, addresses in values.items():
+            for address in ((record[column] or "").split(";") if record else []):
+                address = address.strip()
+                if address and address.lower() not in shown and listed_in(address, entries):
+                    addresses.append(address)
+                    shown.add(address.lower())
+            listed = [a for a in addresses if listed_in(a, entries)]
+            if listed:
+                row[column] = "; ".join(addresses)
+                marked[column] = listed
+        row["do_not_email"] = marked
+
+
+def _load_env_file() -> None:
+    """analyze.py loads .env on import. Do that before changing the key, so a
+    later first import can't bring a deleted key back."""
+    from . import analyze  # noqa: F401
+
+
+class Api:
+    def __init__(self, pick_file=lambda: None, pick_save=lambda name: None, *,
+                 pick_list=lambda: None, install=install_browser, awake=keep_awake):
+        """pick_file(), pick_save(suggested_name) and pick_list() (a do-not-email
+        list to import) show the file dialogs and return a path, or None if
+        cancelled."""
+        self._pick_file = pick_file
+        self._pick_save = pick_save
+        self._pick_list = pick_list
+        self._install = install
+        self._awake = awake
+        self._run = Run()
+        self._lock = threading.Lock()  # start, resume and key changes, one at a time
+        self._setup_lock = threading.Lock()
+        self._setup = {"browser": "installing", "percent": None, "error": None}
+        self._setup_thread: threading.Thread | None = None
+        self._logged: set[tuple] = set()
+
+    # ── For app.py, not the page ──────────────────────────────────────────────
+
+    def _startup(self) -> None:
+        """Call once, after setup_environment(). The browser installs in the background."""
+        from .pipeline import _configure_logging
+
+        _configure_logging()
+        with self._setup_lock:
+            if self._setup_thread and self._setup_thread.is_alive():
+                return
+            self._setup = {"browser": "installing", "percent": None, "error": None}
+        try:
+            db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)  # nothing else creates it
+            db.init_db()
+            db.stop_orphaned_runs()
+        except Exception:
+            logger.exception("Could not open the database")
+            self._set_setup(browser="failed",
+                            error="The app's saved data could not be opened. The details are in the log file.")
+            return
+        with self._setup_lock:
+            self._setup_thread = threading.Thread(target=self._install_browser, name="setup", daemon=True)
+            self._setup_thread.start()
+
+    def _set_setup(self, **fields) -> None:
+        with self._setup_lock:
+            self._setup.update(fields)
+
+    def _install_browser(self) -> None:
+        def progress(line: str) -> None:
+            found = re.search(r"(\d{1,3})%", line)
+            if found:
+                self._set_setup(percent=int(found.group(1)))
+
+        try:
+            self._install(progress)
+        except Exception as exc:
+            logger.exception("Browser install failed")
+            offline = any(w in str(exc) for w in ("ENOTFOUND", "EAI_AGAIN", "ECONN", "ETIMEDOUT", "ENETUNREACH"))
+            why = " Check your internet connection." if offline else " The details are in the log file."
+            self._set_setup(browser="failed", error="The browser could not be downloaded." + why)
+        else:
+            self._set_setup(browser="ready", percent=None)
+
+    def _is_busy(self) -> bool:
+        return self._run.busy
+
+    def _shutdown(self, timeout: float = 60.0) -> bool:
+        """Before quitting: stop any run and wait for its CSV. False if it is
+        still going after `timeout` seconds (the next start marks it stopped)."""
+        self._run.stop()
+        self._run.join(timeout)
+        return not self._run.busy
+
+    # ── Startup state ─────────────────────────────────────────────────────────
+
+    @_safe
+    def get_state(self) -> dict:
+        with self._setup_lock:
+            setup = dict(self._setup)
+        return dict(setup, ready=setup["browser"] == "ready", key=self.get_key())
+
+    @_safe
+    def retry_setup(self) -> dict:
+        """After a failed browser install."""
+        with self._setup_lock:
+            failed = self._setup["browser"] == "failed"
+        if failed:
+            self._startup()
+        return self.get_state()
+
+    # ── Runs ──────────────────────────────────────────────────────────────────
+
+    def _translate(self, run_id, raw: str | None) -> str | None:
+        if raw and (run_id, raw) not in self._logged:  # the page polls; log once
+            self._logged.add((run_id, raw))
+            logger.error("Run %s: %s", run_id, raw)
+        return plain_error(raw)
+
+    @_safe
+    def get_status(self) -> dict:
+        state = self._run.snapshot()
+        state["error"] = self._translate(state["run_id"], state["error"])
+        state["busy"] = self._run.busy
+        return state
+
+    def _ready_to_run(self) -> None:
+        with self._setup_lock:
+            if self._setup["browser"] != "ready":
+                raise _Refused(self._setup["error"] or "The app is still getting ready. Try again shortly.")
+        if self._run.busy:
+            raise _Refused(BUSY)
+        _load_env_file()
+        if not keychain.apply_key():
+            raise _Refused(MISSING_KEY)
+
+    def _watch(self) -> None:
+        """Keep the computer awake until the run that just started ends."""
+        def wait():
+            with self._awake():
+                self._run.join()
+
+        threading.Thread(target=wait, name="keep-awake", daemon=True).start()
+
+    @_safe
+    def choose_file(self) -> dict:
+        path = _first(self._pick_file())
+        return {"path": path, "name": Path(path).name if path else None}
+
+    @_safe
+    def start(self, path: str) -> dict:
+        file = Path(str(path or ""))
+        if file.suffix.lower() not in _INPUT_TYPES:
+            raise _Refused("Choose a .csv or .xlsx file.")
+        if not file.is_file():
+            raise _Refused("That file could not be found. Choose it again.")
+        with self._lock:
+            self._ready_to_run()
+            run_id = self._run.start(file)
+            self._watch()
+        return {"run_id": run_id}
+
+    @_safe
+    def stop(self) -> dict:
+        self._run.stop()
+        return {"state": self._run.snapshot()["state"]}
+
+    @_safe
+    def resume(self, run_id: int) -> dict:
+        run_id = int(run_id)
+        with self._lock:
+            row = db.get_run(run_id)
+            if row is None:
+                raise _Refused("That run no longer exists.")
+            if row["state"] not in ("stopped", "failed"):
+                raise _Refused("Only a stopped or failed run can be resumed.")
+            if row["batch_id"] is None:
+                raise _Refused("This run stopped before its list was read. Start it again with the file.")
+            self._ready_to_run()
+            self._run.resume(run_id)
+            self._watch()
+        return {"run_id": run_id}
+
+    @_safe
+    def list_runs(self) -> dict:
+        runs = []
+        for row in db.list_runs():
+            run = {k: row[k] for k in ("id", "name", "file_name", "state", "started_at", "ended_at", "sites",
+                                       "input_tokens", "output_tokens", "cost")}
+            run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
+            run["error"] = self._translate(row["id"], row["error"])
+            run["can_resume"] = row["state"] in ("stopped", "failed") and row["batch_id"] is not None
+            run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
+            runs.append(run)
+        return {"runs": runs}
+
+    @_safe
+    def rename_run(self, run_id: int, name: str) -> dict:
+        """An empty name goes back to the list's file name."""
+        run_id = int(run_id)
+        name = " ".join(str(name or "").split())
+        if len(name) > _NAME_LENGTH:
+            raise _Refused(f"Use a name of {_NAME_LENGTH} characters or fewer.")
+        if db.get_run(run_id) is None:
+            raise _Refused("That run no longer exists.")
+        db.update_run(run_id, name=name or None)
+        return {"name": name or None}
+
+    # ── Results ───────────────────────────────────────────────────────────────
+
+    def _csv_of(self, run_id: int) -> Path:
+        state = self._run.snapshot()
+        if state["run_id"] == run_id and state["state"] in ("running", "stopping"):
+            raise _Refused("This run is still going. Its results are ready when it ends.")
+        row = db.get_run(run_id)
+        if row is None:
+            raise _Refused("That run no longer exists.")
+        if not row["csv_path"] or not Path(row["csv_path"]).is_file():
+            raise _Refused("This run has no results file.")
+        return Path(row["csv_path"])
+
+    @_safe
+    def results(self, run_id: int, status: str | None = None) -> dict:
+        run_id = int(run_id)
+        with self._csv_of(run_id).open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        counts = dict(Counter(r["status"] for r in rows))
+        total = len(rows)
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        list_error = None
+        try:
+            entries = load_do_not_email()
+        except ValueError as exc:
+            entries, list_error = None, f"Listed addresses are not marked. {exc}"
+        if entries:
+            _mark_listed(rows, entries)
+        return {"run_id": run_id, "rows": rows, "counts": counts, "total": total, "list_error": list_error}
+
+    @_safe
+    def save_results(self, run_id: int, dest_path: str | None = None) -> dict:
+        source = self._csv_of(int(run_id))
+        if not _mail_list(source).is_file():
+            raise _Refused("This run has no mailing list to save.")
+        chosen = dest_path or _first(self._pick_save(f"contacts-{int(run_id)}.csv"))
+        if not chosen:
+            return {"saved": False}
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".csv":
+            dest = dest.with_name(dest.name + ".csv")
+        mail = _mail_list(dest)
+        if dest.parent.resolve() == source.parent.resolve():
+            raise _Refused("Choose a folder outside the app's own data.")
+        try:
+            entries = load_do_not_email() or set()  # as it is now, not as at the run
+        except ValueError as exc:
+            raise _Refused(f"Nothing was saved. {exc}") from None
+        try:
+            # First, so a failed save can't leave an older list to be sent.
+            mail.unlink(missing_ok=True)
+            _copy_allowed(source, dest, entries)
+            _copy_allowed(_mail_list(source), mail, entries)
+        except OSError:
+            logger.exception("Could not save results to %s", dest)
+            raise _Refused("The files could not be saved there. Close them if they are open, "
+                           "or choose another folder.") from None
+        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail)}
+
+    # ── Do-not-email list ─────────────────────────────────────────────────────
+    # Allowed during a run: the file is replaced whole, and export reads it at the end.
+
+    @_safe
+    def get_do_not_email(self) -> dict:
+        try:
+            entries = load_do_not_email() or set()
+        except ValueError as exc:
+            raise _Refused(f"The list can't be used, and no run can export until it is fixed. {exc}") from None
+        ordered = sorted(entries, key=lambda e: (not e.startswith("@"), e))  # domains first
+        return {"count": len(ordered), "entries": ordered}
+
+    @_safe
+    def remove_do_not_email(self, chosen: list) -> dict:
+        try:
+            gone = suppress.remove_do_not_email({str(e) for e in chosen or []})
+            total = len(load_do_not_email() or set())
+        except ValueError as exc:
+            raise _Refused(f"Nothing was removed. {exc}") from None
+        except Exception as exc:  # not through _safe's log: the text could hold an address
+            logger.error("Removing from the do-not-email list failed: %s", type(exc).__name__)
+            raise _Refused(GENERIC) from None
+        return {"removed": len(gone), "count": total}
+
+    def _add_to_list(self, read) -> dict:
+        try:
+            new = suppress.add_do_not_email(read())
+            total = len(load_do_not_email() or set())
+        except ValueError as exc:
+            message = str(exc)
+            if not message.startswith(("Nothing was added.", "Type ")):
+                message = f"Nothing was added. {message}"
+            raise _Refused(message) from None
+        except Exception as exc:  # not through _safe's log: the text could hold an address
+            logger.error("Adding to the do-not-email list failed: %s", type(exc).__name__)
+            raise _Refused(GENERIC) from None
+        return {"added": len(new), "domains": sum(e.startswith("@") for e in new), "count": total}
+
+    @_safe
+    def add_do_not_email(self, text: str) -> dict:
+        return self._add_to_list(lambda: suppress.typed_entries(str(text or "")))
+
+    @_safe
+    def import_do_not_email(self) -> dict:
+        path = _first(self._pick_list())
+        if not path:
+            return {"cancelled": True}
+        return self._add_to_list(lambda: suppress.imported_entries(Path(path)))
+
+    # ── Settings ──────────────────────────────────────────────────────────────
+
+    @_safe
+    def get_key(self) -> dict:
+        _load_env_file()
+        stored = keychain.get_key()
+        key = stored or os.environ.get(keychain.ENV_VAR)
+        return {"set": bool(key), "last4": key[-4:] if key else None,
+                "source": "keychain" if stored else "environment" if key else None}
+
+    @_safe
+    def save_key(self, key: str) -> dict:
+        key = str(key or "").strip()
+        if len(key) < 20 or any(c.isspace() for c in key):  # short: last 4 would give too much away
+            raise _Refused("That does not look like an API key. Paste the whole key.")
+        with self._lock:
+            if self._run.busy:  # each stage reads the key anew
+                raise _Refused(BUSY)
+            _load_env_file()
+            keychain.save_key(key)
+            keychain.apply_key()
+        return self.get_key()
+
+    @_safe
+    def delete_key(self) -> dict:
+        with self._lock:
+            if self._run.busy:
+                raise _Refused(BUSY)
+            _load_env_file()
+            keychain.delete_key()
+        return self.get_key()

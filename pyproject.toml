@@ -23,8 +23,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest==9.0.3"]
-app = ["pywebview==6.2.1"]
+app = ["pywebview==6.2.1", "keyring==25.7.0"]
 build = ["pyinstaller==6.22.3"]
+
+[tool.setuptools.package-data]
+author_crawler = ["ui/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
