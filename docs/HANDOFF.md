@@ -79,11 +79,12 @@ Work is pushed there after each milestone, unreviewed until this note says other
   same code.
 
 **Done on this branch (2026-12-16):** folders, one-send-per-address export, progress/batch/token
-callbacks, `runs` table, and `runner.py` (`Runner.start/stop/resume/progress`, CSV per run in
-`data/outputs/runs/`, `tests/unit/test_runner.py`). 257 tests pass.
-**Left in step 2:** the terminal `run` command still has its own loop in `pipeline.cmd_run`; the
-design says it should share `runner`'s code, but that changes its printed output, so it is not done.
-Needs a decision before the PR; `CLAUDE.md` does not describe `runner.py`/`runs` yet.
+callbacks, `runs` table, and `runner.py`. The terminal `run` command now shares
+`runner.run_pipeline`; its printed output and exit codes are unchanged. `runner.Run` has
+`start/stop/resume/snapshot/join` and writes a CSV per run in `data/outputs/runs/`. Ingest and
+export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` describes it.
+262 tests pass.
+**Left in step 2:** review, then the PR.
 
 ## Next
 1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.

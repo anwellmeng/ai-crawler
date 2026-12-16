@@ -1,11 +1,12 @@
 import asyncio
 import csv
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from author_crawler import analyze, crawl, db, ingest, runner
+from author_crawler import analyze, crawl, db, export, ingest, runner
 
 
 async def _none():
@@ -16,7 +17,7 @@ class RunnerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         for p in (patch.object(db, "DB_PATH", self.tmp / "x.db"),
-                  patch.object(runner, "RUNS_DIR", self.tmp / "runs"),
+                  patch.object(runner, "OUTPUTS_DIR", self.tmp),
                   patch.object(analyze, "check_llm", lambda: _none()),
                   patch.object(crawl, "check_browser", lambda: _none())):
             p.start()
@@ -51,7 +52,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_full_run_writes_csv_cost_and_state(self):
         self.fake_stages()
-        r = runner.Runner()
+        r = runner.Run()
         run_id = r.start(self.list)
         r.join(10)
         run = db.get_run(run_id)
@@ -71,7 +72,7 @@ class RunnerTest(unittest.TestCase):
                 await asyncio.sleep(60)
 
         self.fake_stages(hang)
-        r = runner.Runner()
+        r = runner.Run()
         run_id = r.start(self.list)
         for _ in range(200):  # wait until ingest stamped the batch
             if db.get_run(run_id)["batch_id"] is not None:
@@ -91,14 +92,14 @@ class RunnerTest(unittest.TestCase):
         async def bad():
             return "No internet."
         with patch.object(analyze, "check_llm", bad):
-            r = runner.Runner()
+            r = runner.Run()
             run_id = r.start(self.list)
             r.join(10)
         run = db.get_run(run_id)
         self.assertEqual((run["state"], run["error"]), ("failed", "No internet."))
 
     def test_unreadable_list_fails_and_cannot_be_resumed(self):
-        r = runner.Runner()
+        r = runner.Run()
         run_id = r.start(self.tmp / "missing.csv")
         r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "failed")
@@ -109,9 +110,132 @@ class RunnerTest(unittest.TestCase):
         async def hang():
             await asyncio.sleep(60)
         self.fake_stages(hang)
-        r = runner.Runner()
+        r = runner.Run()
         r.start(self.list)
-        with self.assertRaises(runner.RunnerBusy):
+        with self.assertRaises(RuntimeError):
             r.start(self.list)
         r.stop()
         r.join(10)
+
+    def hold(self, module, name):
+        """Wrap a blocking stage: its first call waits for `release`. Records
+        the thread of every call and how many calls ran at once."""
+        real = getattr(module, name)
+        seen = {"threads": [], "active": 0, "most": 0}
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def held(*args, **kwargs):
+            seen["threads"].append(threading.current_thread().name)
+            seen["active"] += 1
+            seen["most"] = max(seen["most"], seen["active"])
+            try:
+                if not entered.is_set():
+                    entered.set()
+                    release.wait(10)
+                return real(*args, **kwargs)
+            finally:
+                seen["active"] -= 1
+
+        p = patch.object(module, name, held)
+        p.start()
+        self.addCleanup(p.stop)
+        return entered, release, seen
+
+    def test_stop_during_ingest_leaves_a_resumable_run(self):
+        self.fake_stages()
+        entered, release, seen = self.hold(ingest, "ingest")
+        r = runner.Run()
+        run_id = r.start(self.list)
+        self.assertTrue(entered.wait(10))
+        r.stop()
+        r.stop()
+        r.join(0.2)
+        self.assertTrue(r.busy)  # the thread cannot be cancelled, so it is waited for
+        release.set()
+        r.join(10)
+        run = db.get_run(run_id)
+        self.assertEqual(run["state"], "stopped")
+        self.assertIsNotNone(run["batch_id"])
+        self.assertEqual(run["sites"], 2)
+
+        r.resume(run_id)
+        r.join(10)
+        self.assertEqual(db.get_run(run_id)["state"], "finished")
+        self.assertEqual(len(seen["threads"]), 1)
+
+    def test_stop_during_export_never_overlaps_a_second_export(self):
+        self.fake_stages()
+        entered, release, seen = self.hold(export, "export")
+        r = runner.Run()
+        run_id = r.start(self.list)
+        self.assertTrue(entered.wait(10))
+        r.stop()
+        r.stop()
+        r.join(0.2)
+        self.assertTrue(r.busy)
+        self.assertEqual(len(seen["threads"]), 1)
+        release.set()
+        r.join(10)
+        self.assertEqual(seen["most"], 1)
+        self.assertEqual(db.get_run(run_id)["state"], "stopped")
+        self.assertEqual(db.get_run(run_id)["sites"], 2)
+
+    def test_repeated_cancels_still_wait_for_the_thread(self):
+        release, done = threading.Event(), threading.Event()
+
+        def work():
+            release.wait(10)
+            done.set()
+
+        async def main():
+            task = asyncio.create_task(runner._in_thread(work))
+            for _ in range(3):
+                await asyncio.sleep(0.01)
+                task.cancel()
+            await asyncio.sleep(0.01)
+            self.assertFalse(task.done())
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(done.is_set())
+
+        asyncio.run(main())
+
+    def test_ingest_and_export_run_off_the_event_loop_thread(self):
+        self.fake_stages()
+        seen = []
+        for module, name in ((ingest, "ingest"), (export, "export")):
+            entered, release, calls = self.hold(module, name)
+            release.set()
+            seen.append(calls)
+        r = runner.Run()
+        run_id = r.start(self.list)
+        r.join(10)
+        for calls in seen:
+            self.assertEqual(len(calls["threads"]), 1)
+            self.assertNotEqual(calls["threads"][0], f"run-{run_id}")
+
+    def test_stop_writes_a_csv_of_the_finished_sites(self):
+        self.fake_stages()
+        reached = threading.Event()
+
+        async def half_crawl(concurrency=None, on_progress=None, batch_id=None):
+            with db.get_conn() as c:
+                c.execute("UPDATE authors SET crawl_status='crawled', markdown='x', analyze_status='done', "
+                          "author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
+            reached.set()
+            await asyncio.sleep(60)
+
+        with patch.object(crawl, "crawl", half_crawl):
+            r = runner.Run()
+            run_id = r.start(self.list)
+            self.assertTrue(reached.wait(10))
+            path = Path(db.get_run(run_id)["csv_path"])
+            self.assertFalse(path.exists())
+            r.stop()
+            r.join(10)
+        with path.open(newline="") as f:
+            statuses = {row["url"]: row["status"] for row in csv.DictReader(f)}
+        self.assertEqual(sorted(statuses.values()), ["check by hand", "ok"])
+        self.assertEqual(r.snapshot()["csv_path"], str(path))
