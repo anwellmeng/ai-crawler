@@ -15,6 +15,11 @@ Usage  (python3 -m author_crawler <command>)
   reset --hard [--yes]   Back up, then delete the database
   debug-analyze <url>    Replay LLM call and print raw response
   dump-md [url]          Dump one or all authors' markdown to disk
+  scrape RECIPE [--output CSV] [--input FILE] [--sample N]
+                         Run a scraper recipe (recipes/NAME.json) to build an input CSV
+  discover URL [--name NAME] [--output PATH] [--report-only] [--force] [--samples N] [--browser|--no-browser] [--no-llm]
+                         Work out an award site's structure and write a recipe for it
+                         (Claude is asked only where the page alone cannot decide; --no-llm never)
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import db
-from .config import LOGS_DIR
+from .config import INPUTS_DIR, LOGS_DIR, RECIPES_DIR
 from .db import get_conn, init_db
 
 
@@ -335,6 +340,154 @@ def cmd_dump_md(args: argparse.Namespace) -> int:
     return dump_markdown(args.url)
 
 
+def _resolve_recipe(name: str) -> Path:
+    """`name` as a path if such a file exists, else a bare name in RECIPES_DIR."""
+    path = Path(name)
+    if path.is_file() or path.suffix == ".json" or "/" in name or "\\" in name:
+        return path
+    return RECIPES_DIR / f"{name}.json"
+
+
+def cmd_scrape(args: argparse.Namespace) -> int:
+    """Run a recipe and write (or, with --sample, print) its author URLs."""
+    from .scrapers import engine
+    from .scrapers.fetch import FetchError
+    from .scrapers.recipe import RecipeError, load_recipe
+
+    if (args.start_year is None) != (args.end_year is None):
+        print("scrape: --start-year and --end-year go together")
+        return 1
+    try:
+        recipe = load_recipe(_resolve_recipe(args.recipe))
+        if args.input and not recipe.seeds.input:
+            raise engine.EngineError(f"recipe '{recipe.name}' does not read a file: drop --input")
+        input_urls = engine.read_input_urls(args.input) if args.input else None
+        year_range = (args.start_year, args.end_year) if args.start_year is not None else None
+        result = asyncio.run(engine.scrape(
+            recipe, input_urls=input_urls, sample=args.sample, year_range=year_range, progress=print,
+        ))
+    except (RecipeError, engine.EngineError, FetchError, OSError) as exc:
+        print(f"scrape: {exc}")
+        logging.getLogger(__name__).error("scrape %s: %s", args.recipe, exc)
+        return 1
+    for line in engine.summary_lines(result):
+        print(line)
+    if not result.rows:
+        print("No author URLs found; nothing written.")
+        return 1
+    if args.sample and not args.output:
+        for author, source in result.rows:
+            print(f"{author}\t{source}")
+        return 0
+    output = Path(args.output) if args.output else INPUTS_DIR / f"{recipe.name}_authors.csv"
+    engine.write_rows(result.rows, output)
+    print(f"Wrote {len(result.rows)} rows to {output}")
+    return 0
+
+
+def _print_discovery(result, limit: int = 10) -> None:
+    """The findings, the open questions and the sample rows of a discovery."""
+    print("Findings:")
+    for f in result.findings:
+        print(f"  [{f.confidence}] {f.step}: {f.choice}")
+        print(f"      {f.evidence}")
+    for u in result.unsettled:
+        print(f"Unsettled ({u.step}): {u.question}")
+        for cand in u.candidates[:6]:
+            if cand.get("kind") == "page_links":
+                shown = "; ".join(f"{l['text'] or '(no text)'} -> {l['url']}" for l in cand["links"][:4])
+                print(f"      {cand['page']}: {shown}")
+            elif cand.get("kind") == "group":
+                print(f"      {cand['size']} links like {cand['template']} at {cand['signature']}: {cand['reason']}")
+            else:
+                print(f"      {cand}")
+    if any(f.confidence == "low" for f in result.findings):
+        print("Low-confidence step(s): check the sample rows above before running the full scrape.")
+    _print_llm(result)
+    sample = result.sample
+    if sample is not None:
+        print(f"Sample: {len(sample.rows)} author URLs from {sample.pages_fetched} pages "
+              f"({len(sample.failed)} failed, {len(sample.no_match)} without a match, {len(sample.ambiguous)} ambiguous)")
+        for author, source in sample.rows[:limit]:
+            print(f"  {author}\t{source}")
+        if len(sample.rows) > limit:
+            print(f"  ... and {len(sample.rows) - limit} more")
+
+
+def _print_llm(result) -> None:
+    """How many questions went to Claude, which model, and what came of each."""
+    if not result.llm:
+        return
+    n = len(result.llm)
+    print(f"Claude ({result.llm[0]['model']}) was asked {n} question{'s' if n != 1 else ''}:")
+    for q in result.llm:
+        print(f"  {q['kind']}: {q['outcome']}")
+        if q.get("reason"):
+            print(f"      Claude: {q['reason']}")
+    if result.llm_error:
+        print(f"Claude could not be asked: {result.llm_error}")
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    """Work out a recipe for an award site; write it unless --report-only."""
+    import re
+
+    from .scrapers import discover as dsc
+
+    if not re.match(r"https?://[^/\s]+", args.url, re.IGNORECASE):
+        print(f"discover: not an http(s) URL: {args.url}")
+        return 1
+    name = args.name or dsc.derive_name(args.url)
+    target = Path(args.output) if args.output else RECIPES_DIR / f"{name}.json"
+    if not args.report_only and target.exists() and not args.force:
+        print(f"discover: {target} already exists; use --force to overwrite it, --output to write elsewhere, or --report-only")
+        return 1
+    mode = True if args.browser else False if args.no_browser else None
+
+    asked_for_key = False
+
+    async def go():
+        nonlocal asked_for_key
+        asker = None
+        if not args.no_llm:
+            from .scrapers import discover_llm
+            asker = discover_llm.make_asker()
+            asked_for_key = asker is None
+        fetchers = dsc.make_fetchers(mode)
+        try:
+            return await dsc.discover(args.url, fetchers, name=name, max_samples=args.samples, ask=asker)
+        finally:
+            for fetcher in fetchers.values():
+                await fetcher.close()
+            if asker is not None:
+                await asker.close()
+
+    try:
+        result = asyncio.run(go())
+    except (ValueError, OSError) as exc:
+        print(f"discover: {exc}")
+        logging.getLogger(__name__).error("discover %s: %s", args.url, exc)
+        return 1
+    _print_discovery(result)
+    if asked_for_key and any(u.step in ("extract", "structure") for u in result.unsettled):
+        print("Claude was not asked: set ANTHROPIC_API_KEY (see .env.example) to let Claude settle this, or write the recipe by hand (see recipes/ for examples). (--no-llm hides this note.)")
+    if result.recipe is None:
+        print("No recipe: the structure is not settled by the page alone; nothing written.")
+        return 1
+    if result.sample is None or not result.sample.rows:
+        print("The proposed recipe found no author URLs on the sample; nothing written.")
+        return 1
+    if args.report_only:
+        print(f"Report only: would write {target}")
+        return 0
+    from .scrapers.recipe import load_recipe, save_recipe
+    save_recipe(load_recipe(result.recipe), target)
+    print(f"Wrote recipe to {target}")
+    shown = name if not args.output else str(target)
+    print(f"Run it with: python3 -m author_crawler scrape {shown}")
+    return 0
+
+
 # ── CLI wiring ────────────────────────────────────────────────────────────────
 
 _COMMANDS = {
@@ -348,7 +501,12 @@ _COMMANDS = {
     "reset":          cmd_reset,
     "debug-analyze":  cmd_debug_analyze,
     "dump-md":        cmd_dump_md,
+    "scrape":         cmd_scrape,
+    "discover":       cmd_discover,
 }
+
+# Commands that never touch the database (and so must not create it).
+_NO_DB_COMMANDS = {"scrape", "discover"}
 
 
 def _positive_int(value: str) -> int:
@@ -415,6 +573,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Author URL to dump (omit to dump all)",
     )
 
+    scrape = sub.add_parser("scrape", help="Run a scraper recipe to build an input CSV of author URLs")
+    scrape.add_argument("recipe", help="Recipe file, or the name of one in recipes/ (e.g. bookfest)")
+    scrape.add_argument("--output", "-o", metavar="CSV", default=None,
+                        help="Output CSV (default: data/inputs/NAME_authors.csv)")
+    scrape.add_argument("--input", "-i", metavar="FILE", default=None,
+                        help="CSV of start URLs, for recipes whose seeds are 'input'")
+    scrape.add_argument("--sample", type=_positive_int, metavar="N", default=None,
+                        help="Dry run: a small slice of the site; prints rows instead of writing")
+    scrape.add_argument("--start-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
+    scrape.add_argument("--end-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
+
+    disc = sub.add_parser("discover", help="Work out an award site's structure and write a scraper recipe (Claude settles what the page cannot)")
+    disc.add_argument("url", help="An award site page that lists the authors or their books")
+    disc.add_argument("--name", default=None, help="Recipe name (default: derived from the host)")
+    disc.add_argument("--output", "-o", metavar="PATH", default=None, help="Recipe file (default: recipes/NAME.json)")
+    disc.add_argument("--report-only", action="store_true", help="Print the report; write nothing")
+    disc.add_argument("--force", action="store_true", help="Overwrite an existing recipe file")
+    disc.add_argument("--samples", type=_positive_int, metavar="N", default=5, help="Pages sampled per decision (default 5)")
+    disc.add_argument("--no-llm", action="store_true", help="Never ask Claude, even where the page alone cannot decide")
+    browser = disc.add_mutually_exclusive_group()
+    browser.add_argument("--browser", action="store_true", help="Use the browser for every page")
+    browser.add_argument("--no-browser", action="store_true", help="Never start a browser")
+
     return parser
 
 
@@ -423,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     _configure_logging()
     # reset --hard must not create the database it is about to delete.
-    if not (args.command == "reset" and args.hard):
+    if not (args.command == "reset" and args.hard) and args.command not in _NO_DB_COMMANDS:
         init_db()
     try:
         return _COMMANDS[args.command](args)

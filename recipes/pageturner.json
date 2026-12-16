@@ -1,0 +1,54 @@
+{
+  "name": "pageturner",
+  "site": "https://pageturnerawards.com",
+  "fetcher": "requests",
+  "concurrency": 10,
+  "delay": 0.0,
+  "seeds": {
+    "urls": [
+      "https://pageturnerawards.com/2022-award-winners",
+      "https://pageturnerawards.com/2023-award-winners",
+      "https://pageturnerawards.com/2024-award-winners",
+      "https://pageturnerawards.com/2025-award-winners",
+      "https://pageturnerawards.com/2025-award-results"
+    ]
+  },
+  "layers": [
+    {
+      "pagination": {
+        "type": "none"
+      },
+      "follow": {
+        "type": "url",
+        "url_regex": "^https?://(?:www\\.)?pageturnerawards\\.com(?=[^?#]*/20(?:22|23|24|25)-)(?=[^?#]*(?i:award))",
+        "exclude_regex": "^https?://(?:www\\.)?pageturnerawards\\.com/20\\d\\d-award-(?:winners|results)/?(?:[?#].*)?$"
+      },
+      "max_pages": 200
+    },
+    {
+      "pagination": {
+        "type": "none"
+      },
+      "follow": [
+        {
+          "type": "link_text",
+          "text": "see more"
+        },
+        {
+          "type": "url",
+          "url_regex": "^https?://(?:www\\.)?pageturnerawards\\.com(?:/[a-z-]+-award-20\\d\\d/|/users/[^/?]+(?:\\?.*)?$)"
+        }
+      ],
+      "max_pages": 200
+    }
+  ],
+  "extract": {
+    "per_page": "one",
+    "rule": {
+      "type": "first_external"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from pageturner_crawl.py (retired; see git be5a71d)"
+  }
+}

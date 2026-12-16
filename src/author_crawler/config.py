@@ -13,6 +13,7 @@ DATA_DIR = _BASE / "data"
 INPUTS_DIR = DATA_DIR / "inputs"
 OUTPUTS_DIR = DATA_DIR / "outputs"
 LOGS_DIR = _BASE / "logs"
+RECIPES_DIR = PROJECT_ROOT / "recipes"  # scraper recipes (committed), run by `scrape`
 
 AUTHORS_CSV = INPUTS_DIR / "authors.csv"
 DO_NOT_EMAIL = INPUTS_DIR / "do_not_email.csv"  # export also reads a .txt of this name
@@ -87,3 +88,7 @@ LLM_CONCURRENCY = 10       # simultaneous API calls
 LLM_PRICE_INPUT  = 0.10    # US dollars per million input tokens (Haiku 5.5, prompts up to 100K tokens)
 LLM_PRICE_OUTPUT = 0.50    # US dollars per million output tokens; thinking counts as output
 LLM_TOKEN_LIMIT = 60_000   # tiktoken tokens. Truncation cuts the bottom, where contact pages are appended, so keep it high; Claude counts ~30% more than tiktoken, and the price step is at 100K Claude tokens.
+
+# Scraper discovery (stage 3): Claude labels links where the DOM cannot decide; at most 2 calls per `discover` run
+DISCOVER_LLM_MODEL  = "claude-sonnet-5-5" # a few calls per award site; the user's choice (Dec 2026), cheaper than Opus 5.5
+DISCOVER_LLM_EFFORT = "high"              # always adaptive thinking on this model; effort is the only dial

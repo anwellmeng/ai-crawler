@@ -1,0 +1,30 @@
+{
+  "name": "indie_excellence",
+  "site": "https://www.indieexcellence.com",
+  "fetcher": "browser",
+  "concurrency": 5,
+  "delay": 0.0,
+  "seeds": {
+    "template": "https://www.indieexcellence.com/{annual}-annual-finalists",
+    "vars": {
+      "annual": {
+        "range": [
+          19,
+          13
+        ],
+        "format": "ordinal"
+      }
+    }
+  },
+  "layers": [],
+  "extract": {
+    "per_page": "many",
+    "rule": {
+      "type": "wraps_img",
+      "exclude_regex": "^https?://(?:[^/]*\\.)?(?:static\\.wixstatic\\.com|google\\.com)(?:[/:?#]|$)"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from awards_crawl.py (retired; see git be5a71d)"
+  }
+}

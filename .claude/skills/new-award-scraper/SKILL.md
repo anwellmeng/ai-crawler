@@ -1,42 +1,68 @@
 ---
 name: new-award-scraper
-description: This skill should be used when the user wants to "add a new award site", "scrape a new award", "implement a scraper for [award name]", "add [award site] to the pipeline", or "collect author URLs from [award site]". Use whenever the user brings a new award website they want to extract author website URLs from, even if they don't use those exact words. This skill produces a complete, standalone Python scraper script (like the existing award crawlers) that outputs a CSV ready for pipeline ingestion.
+description: This skill should be used when the user wants to "add a new award site", "scrape a new award", "implement a scraper for [award name]", "add [award site] to the pipeline", or "collect author URLs from [award site]". Use whenever the user brings a new award website they want to extract author website URLs from, even if they don't use those exact words. This skill produces a recipe (via `discover`/`scrape`) or, if the site needs it, a standalone Python scraper script, that outputs a CSV ready for pipeline ingestion.
 ---
 
 # New Award Scraper
 
-Implement a standalone multi-layer Python scraper for a new book award site. The output is a single `author_website_url`-column CSV that feeds into `python3 -m author_crawler ingest`.
+Get author website URLs out of a book award site into a CSV for `python3 -m author_crawler ingest`. Try the recipe tools first (`discover` / `scrape`: JSON recipe, one shared engine). Write a standalone script only if the recipe format cannot express the site.
 
 ## Inputs to collect from the user
 
-Before writing any code, make sure you have:
+1. **Award site URL** — a page that lists the winners/finalists or their books (e.g. `https://independentpressaward.com`)
+2. **Year range** — which years to cover, if the site has one page per year
+3. **Site structure description** — optional (e.g. "each year has a `/winners/YYYY` page, each winner page has the author website in the sidebar")
 
-1. **Award site URL** — the base URL (e.g. `https://independentpressaward.com`)
-2. **Year range** — which years of winners to cover (start year, end year)
-3. **Site structure description** — a brief description of how the site is laid out, if the user knows it (e.g. "each year has a `/winners/YYYY` page, clicking a winner goes to `/book/ID` which has the author website in the sidebar")
+The URL alone is enough to start.
 
-If the user only provides the URL and year range, that's enough to proceed — discover the structure yourself in the next step.
+## Step 1: discover the recipe
 
-## Discover the site structure
+```bash
+python3 -m author_crawler discover URL --report-only
+```
 
-Fetch the award site to understand its URL patterns before writing any code.
+Nothing is written. Read the report: each finding (fetcher, pagination, layers, the extract rule) with its evidence and confidence, the `Unsettled` questions, and the sample rows. Summarize it for the user in 3–5 bullets, and check that the sample rows are real author sites (not publishers, shops or the award's own pages). A wrong URL is worse than a missed one.
 
-1. Fetch the base URL and a sample year listing page (e.g. `{base}/winners/2024` or whatever pattern the user described)
-2. Identify: how are winner entries listed? What URL does each entry link to?
-3. Fetch one winner detail page and identify: where is the author's personal website? (look for link text like "Author's Website", "Visit author", "Personal website", or the domain structure of linked URLs)
-4. Check pagination: does the listing page paginate? How (page number in URL, offset parameter, "next" button)?
-5. Note: does the site render content client-side (JS-heavy SPA)? If so, crawl4ai is needed instead of requests+BeautifulSoup
+- **Recipe proposed, rows look right**: write it with `python3 -m author_crawler discover URL --name NAME` (add `--force` to overwrite). It lands in `recipes/NAME.json`.
+- **Unsettled** (the page cannot tell which link is the author's, or where the winners list is): with `ANTHROPIC_API_KEY` set, discovery asks Claude to label a few sample links and checks the derived rule itself. Without a key, or if still unsettled, no recipe is written. Set the key, or write/edit the recipe by hand (see below). Never pick a link by position to get a recipe out.
+- Low-confidence findings, a multi-variable seed template (e.g. year and season), or a wrong year range: edit the JSON.
 
-Summarize your findings to the user in 3–5 bullet points before writing code, so they can correct any misunderstandings.
+## Step 2: check and adjust
 
-## Ask the user about structure decisions
+Edit `recipes/NAME.json` where the report or sample is wrong (the format is in `docs/scraper-generator/design.md`; `recipes/*.json` are working examples). The recipe is validated on load, so a typo is reported by name. Then:
 
-After confirming the site structure, ask how they want the script built. Keep this short — one or two questions:
+```bash
+python3 -m author_crawler scrape NAME --sample 5     # dry run, prints rows
+```
 
-- Should Phase 2 (extracting the author website from each winner page) be in the same script as Phase 1 (collecting winner links)? Almost always yes — only split if the user explicitly wants a two-step workflow.
-- Any years to skip, or URL quirks the user knows about that aren't visible from the fetched pages?
+Show the user the first rows and the report's counts (pages with no match are normal; *ambiguous* pages are skipped on purpose). Once it looks right:
 
-## Implement the scraper
+```bash
+python3 -m author_crawler scrape NAME                # writes data/inputs/NAME_authors.csv
+```
+
+`--start-year/--end-year` override the year range; `--input FILE` supplies start URLs for recipes with `"seeds": {"input": true}`. Pagination stops on its own at a failed fetch, a page with no new links (sites that repeat the last page) or `max_pages`; do not hand-roll loops.
+
+## Step 3 (only if the recipe format cannot express the site): standalone script
+
+Examples: the author site is only in a form POST or an API response, or the listing needs clicks and scrolling. Say so to the user, then follow the rest of this skill. The six award scripts that once lived in `scrapers/` were retired in favour of recipes, so there is no in-repo example to copy; use `references/code-patterns.md`.
+
+### Ask the user about structure decisions
+
+Keep this short:
+
+- Should Phase 2 (extracting the author website from each winner page) be in the same script as Phase 1 (collecting winner links)? Almost always yes.
+- Any years to skip, or URL quirks not visible from the fetched pages?
+
+### Discover the structure by hand
+
+1. Fetch the base URL and a sample year listing page
+2. Identify how winner entries are listed and what each links to
+3. Fetch one winner page: where is the author's own site? (link text like "Author's Website", "Visit author")
+4. Check pagination (page number, offset, "next" button)
+5. Is the content client-side rendered? If so crawl4ai is needed instead of requests+BeautifulSoup
+
+## Implement the scraper (standalone script)
 
 Write the script to `src/author_crawler/scrapers/{site_name}_crawl.py` following these conventions exactly:
 
@@ -87,7 +113,7 @@ If it crashes or returns 0 rows, diagnose and fix before reporting done. Common 
 
 ## Update CLAUDE.md
 
-After the script works, add a brief entry to the `## Commands` section in `CLAUDE.md` documenting how to run it, following the style of the existing entries. Include: what the script does, the key CLI flags, and the default output path.
+For a recipe, nothing to add. For a standalone script, after it works, add a brief entry to the `## Commands` section in `CLAUDE.md` documenting how to run it, following the style of the existing entries. Include: what the script does, the key CLI flags, and the default output path.
 
 ## Additional Resources
 

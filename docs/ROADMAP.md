@@ -9,19 +9,15 @@ One item at a time: finish it, do a real run, then pick the next. Counts below c
 
 ## Next
 
-### 1. Scraper fixes
-- Page Turner has no dedup (491 rows, 369 unique) and an unguarded `future.result()`.
-- NAIWE uses `lstrip("www.")`, which strips characters, not the prefix; its link regex lets junk through.
-- Use `is_blocked_url` everywhere instead of four blocklists. Logs to `logs/`, CSVs to `data/inputs/`, regardless of working directory.
-- Name the second CSV column `source_url`.
-- Skill reference: the `arun(wait_for=3.0)` example is wrong, and its offset pagination loops on sites that repeat the last page.
+### 1. Check the six recipes against the live sites
+Run each recipe in `recipes/` with `scrape NAME --sample 5`, then in full. They were written by hand; only `bookfest` and `mca_store` have been sampled on the real sites. To compare with the retired scripts' output, restore one from git (`git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`).
 
 ## Future features (not now)
 
 - **OpenRouter as a second fallback provider**, for when the Claude API is down or out of credit. Provider code in `analyze.py` is confined to `make_client()`, `build_request()`, `_create_with_retry()` and `_reply_text()`.
 - `robots.txt` and a per-host delay.
 - Upgrade `playwright` (and its Chromium 140) after comparing block rates on real sites.
-- Progress bars and a richer `status`, schema versioning with timestamps and token/cost capture, a shared scraper framework, key/model profiles, CI, and `reset --batch` / `retry --batch --reason --dry-run`.
+- Progress bars and a richer `status`, schema versioning with timestamps and token/cost capture, key/model profiles, CI, and `reset --batch` / `retry --batch --reason --dry-run`.
 
 ## Rules
 
