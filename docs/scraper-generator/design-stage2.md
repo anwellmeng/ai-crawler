@@ -83,9 +83,14 @@ async def discover(url: str, fetchers: dict[str, Fetcher], *, name: str | None =
      minus blocked, minus award site, minus links whose page_key appears on ≥ 2 samples (site chrome: sponsors,
      the award's own socials), cover exactly ONE distinct `utils.site()`. That link is the sample's "author link".
      Samples with zero candidates are allowed (books without a website) as long as ≥ 60% of all samples have one.
-     Any sample with ≥ 2 distinct candidate sites → not settled by DOM: try rule derivation (step 6) anyway;
-     if a rule picks exactly one on every sample → accept with confidence medium; else Unsettled("extract", ...)
-     listing the candidates per sample.
+     Any sample with ≥ 2 distinct candidate sites → the DOM cannot know WHICH link is the author's (a css rule
+     that picks exactly one link per page may pick the publisher every time). Accept only a `link_text` or `label`
+     rule whose normalised text/label is in AUTHOR_LINK_WORDS (a module constant: "author's website",
+     "author website", "author's site", "author site", "visit the author", "visit author's website",
+     "official website", "website", "web site", "author", "author's homepage", "homepage") and that picks exactly
+     one link on every sample that has candidates — confidence medium. Otherwise Unsettled("extract", ...) listing,
+     per sample page, every candidate link (url, anchor text, label_field, signature). Never pick by position or
+     by css alone in this case.
    - **Listing pages** if the samples each have their own item group (step 3) with the same url_template across
      samples → another layer; recurse (follow rule for this level, then classify the deeper group).
      Max 3 layers below the seeds.

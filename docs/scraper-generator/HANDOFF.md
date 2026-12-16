@@ -24,7 +24,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 
 - `design.md` — recipe format, rules, engine, fetchers, `scrape` CLI (stage 1)
 - `design-stage2.md` — DOM-first discovery + `discover` CLI (stage 2)
-- Stage 3 (to write): Claude fallback at the `Unsettled` points. Plan: `client.beta.messages.create`
+- Stage 3: `design-stage3.md` (written). Summary: Claude fallback at the `Unsettled` points. Plan: `client.beta.messages.create`
   with `model=DISCOVER_LLM_MODEL`, `betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`,
   `output_config={"effort": "high", "format": {"type": "json_schema", ...}}`, no sampling params, no
   `thinking` param (Opus 5.5 is always adaptive). Claude only picks among discovered candidates or fills a
