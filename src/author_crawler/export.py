@@ -6,6 +6,8 @@ Two responsibilities:
                   happened to it, so nothing silently disappears.
                   Defaults to the most recent ingestion (latest batch_id);
                   pass all_batches=True to export every site.
+                  Also writes hypermail.csv next to it: the mailing list, one
+                  row per sendable address.
 2. dump_markdown() — write markdown from the DB back to disk for inspection.
 
 The CSV is always written fresh (not appended) so re-running export
@@ -38,6 +40,7 @@ logger = logging.getLogger(__name__)
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
 _STATUSES = ["ok", "form only", "check by hand", "nothing found"]
+_MAIL_COLUMNS = ["email", "type", "website", "award", "award_page"]
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
@@ -144,6 +147,24 @@ def _note(row, dead: dict[str, str] | None = None) -> str:
     return "; ".join(notes)
 
 
+def _write_mail_list(path: Path, entries: list[list[str]]) -> None:
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(_MAIL_COLUMNS)
+        writer.writerows(entries)
+
+
+def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
+    """One entry per address whatever its case. The first row wins, except that
+    an author address beats an earlier rep one."""
+    for kind, column in (("author", "author_emails"), ("rep", "rep_emails")):
+        for address in _split(row[column]):
+            key = address.lower()
+            if key not in recipients or (kind == "author" and recipients[key][1] == "rep"):
+                recipients[key] = [address, kind, row["url"], row["source_award"] or "",
+                                   row["source_url"] or ""]
+
+
 def export(all_batches: bool = False) -> int:
     query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
                       author_emails, rep_emails, check_emails, contact_links, page_status,
@@ -155,9 +176,16 @@ def export(all_batches: bool = False) -> int:
     with get_conn() as conn:
         rows = conn.execute(query + " ORDER BY rowid").fetchall()
 
+    # Emptied first, so that an export that finds nothing or fails part way
+    # can't leave an old list to be sent.
+    mail_list = AUTHORS_CONTACTS_CSV.with_name("hypermail.csv")
+    mail_list.parent.mkdir(parents=True, exist_ok=True)
+    _write_mail_list(mail_list, [])
+
     scope = "all batches" if all_batches else "latest ingestion"
     if not rows:
         print(f"No authors to export ({scope}).")
+        print(f"Mailing list: {mail_list} (0 addresses)")
         return 0
 
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
@@ -165,8 +193,7 @@ def export(all_batches: bool = False) -> int:
     domains = {_domain(a) for r in rows for c in ("author_emails", "rep_emails") for a in _split(r[c])}
     problems = check_domains(domains - {""})
 
-    AUTHORS_CONTACTS_CSV.parent.mkdir(parents=True, exist_ok=True)
-
+    recipients: dict[str, list[str]] = {}
     counts = dict.fromkeys(_STATUSES, 0)
     moved = 0
     unchecked = False
@@ -181,6 +208,7 @@ def export(all_batches: bool = False) -> int:
             links = _filter_links(row["contact_links"], row["url"])
             status = _status(row, links)
             counts[status] += 1
+            _add_recipients(recipients, row)
             writer.writerow([
                 row["url"],
                 status,
@@ -193,9 +221,12 @@ def export(all_batches: bool = False) -> int:
                 row["source_url"] or "",
             ])
 
+    _write_mail_list(mail_list, list(recipients.values()))
+
     print(f"Exported {len(rows)} row(s) to {AUTHORS_CONTACTS_CSV} ({scope})")
     for status in _STATUSES:
         print(f"  {status:<14} {counts[status]}")
+    print(f"Mailing list: {mail_list} ({len(recipients)} address{'' if len(recipients) == 1 else 'es'})")
     if moved:
         print(f"{moved} address(es) moved to check_emails: their domain can't take mail.")
     if unchecked:
