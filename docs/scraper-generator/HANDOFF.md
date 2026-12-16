@@ -14,7 +14,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 | Approach A: JSON **recipe** + one shared **engine** (not generated `.py` files) | user | |
 | Discovery is **DOM-first**: structure from rendered HTML (link groups by URL shape, pagination, comparing sample detail pages); Claude only when DOM signals don't settle it | user | |
 | Workflow: a Sonnet 5.5 subagent (medium effort) writes code; the Opus session reviews and tests | user | |
-| Existing six `*_crawl.py` scrapers are left untouched; six recipes re-express them | orchestrator | roadmap item 1 ("Scraper fixes") is partly superseded — not yet updated in ROADMAP.md |
+| Existing six `*_crawl.py` scrapers were left untouched while building; six recipes re-express them | orchestrator | superseded: the user chose to retire them (see open question 2); ROADMAP "Scraper fixes" item removed |
 | Recipes live in `recipes/` at repo root (committed), `config.RECIPES_DIR` | orchestrator | |
 | Discovery fallback model: `claude-opus-5-5` (Claude API skill default), one config constant | orchestrator | user may prefer Sonnet 5.5 — easy switch |
 | Precision over recall: ambiguous detail pages skipped; discovery writes no recipe when unsettled | orchestrator | per CLAUDE.md |
@@ -42,7 +42,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 - [x] Stage 2 — discovery — done, reviewed (2 rounds), 512 tests pass
 - [x] Stage 3 — Claude fallback — done, reviewed, 566 tests pass
 - [x] Stage 4 — docs (CLAUDE.md, README, ROADMAP, new-award-scraper skill) — done, reviewed
-- [ ] Retire the six old scrapers (user decision) — **in progress** (subagent; then review, commit, push)
+- [x] Retire the six old scrapers (user decision) — scripts removed; CLAUDE.md, README, ROADMAP (live check is now item 1), skill, design.md and the recipe notes updated; 566 tests pass
 - [x] Final review, push (566 tests; no data/, .env or old-scraper changes). No PR unless the user asks.
 
 Baseline before this work: 218 tests passing (`python3 -m pytest tests/ -q`).

@@ -8,7 +8,7 @@ A four-stage CLI pipeline: a CSV of author-website URLs → headless-browser cra
 
 **Outreach goes out in bulk, so a wrong email is worse than a missed one.** When a change trades recall against precision, choose precision.
 
-Award sites are scraped to *produce* the input CSV, outside the pipeline's DB stages. Two ways: **recipes** (`recipes/*.json`), a JSON description of a site that one engine runs (`scrape`) and that `discover` can write for a new site; and six older standalone scripts (`src/author_crawler/scrapers/*_crawl.py`), one per award site, which remain and work as before. A recipe exists for each of the six; those six recipes are hand-written and have not been run against the live sites.
+Award sites are scraped to *produce* the input CSV, outside the pipeline's DB stages. Done with **recipes** (`recipes/*.json`): a JSON description of a site that one engine runs (`scrape`) and that `discover` can write for a new site. There is a recipe for each of six award sites; they are hand-written and have not been run against the live sites. The six standalone scripts they replaced were retired.
 
 ## Commands
 
@@ -43,9 +43,6 @@ python3 -m author_crawler discover URL --report-only         # read the site, pr
 python3 -m author_crawler discover URL [--name NAME] [--force] [--no-llm]   # write recipes/NAME.json
 python3 -m author_crawler scrape NAME --sample 5             # dry run: a slice of the site, prints rows
 python3 -m author_crawler scrape NAME [--output CSV]         # default: data/inputs/NAME_authors.csv
-
-# The older standalone scrapers — each runs on its own; run with --help for its flags
-python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pageturner_authors.csv
 ```
 
 ## Architecture
@@ -95,12 +92,12 @@ python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pagetur
 - **`scrape` and `discover` never touch the DB** (`pipeline._NO_DB_COMMANDS` skips `init_db()`); `scrape` needs no API key, `discover` needs one only for the Claude step.
 - **Recipes are config, not code, but treat them as untrusted-ish**: `load_recipe` validates everything. Claude's output is never used directly as a rule, selector or URL; it only picks among links discovery offered, and the DOM derives and verifies the rule.
 - **`first_external` is for hand-written recipes only.** Discovery never emits it (the first outside link is usually the publisher's); `follow` may not use it.
-- **The six recipes in `recipes/` have not been run against the live sites** and may not match the old scripts' output. See `docs/ROADMAP.md`.
+- **The six recipes in `recipes/` have not been run against the live sites** and may not match what the retired scripts produced. If one is wrong, restore the script from git (`git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`; names: awards, bookfest, ibpa, mca_store, naiwe, pageturner) to compare. See `docs/ROADMAP.md`.
 - The `new-award-scraper` skill (`.claude/skills/`) starts with `discover --report-only` and falls back to a standalone script only when the recipe format can't express the site.
 
 ## Testing
 
-`unittest`-style classes run by pytest. Every DB-touching test does `patch.object(db, "DB_PATH", tmp_path / "x.db")` then `db.init_db()` — patch `db.DB_PATH`, not `config.DB_PATH`. crawl4ai and anthropic are replaced with fakes at the module attribute (`patch.object(crawl, "AsyncWebCrawler", Fake)`, `patch.object(analyze, "AsyncAnthropic", fake_cls)`); the Anthropic fakes are in `tests/fakes.py`. `tests/conftest.py` overrides the API key and base URL so no test can spend money, and replaces `export.check_domains` so no test does DNS lookups; tests that call `cmd_run` must fake or patch the preflight. Integration fixtures (`AUTHOR_URLS`, `make_authors_csv`) are in `tests/integration/__init__.py`. Scraper tests (`test_recipe`, `test_rules`, `test_engine`, `test_fetch`, `test_discover*`, `test_scrape_cli`) are offline: fake award sites (URL → HTML, with nav, footer and sponsor chrome) are built in `tests/sites.py`, and `FakeFetcher` in `tests/fakes.py` serves them. The discover CLI tests patch `discover.make_fetcher`, the factory behind `make_fetchers` (returning a `FakeFetcher`), and `analyze.AsyncAnthropic` (conftest sets a key, so an unpatched run would reach the Claude step). Nothing tests the six old `*_crawl.py` scripts. The repo is public: use made-up addresses in tests, never real ones.
+`unittest`-style classes run by pytest. Every DB-touching test does `patch.object(db, "DB_PATH", tmp_path / "x.db")` then `db.init_db()` — patch `db.DB_PATH`, not `config.DB_PATH`. crawl4ai and anthropic are replaced with fakes at the module attribute (`patch.object(crawl, "AsyncWebCrawler", Fake)`, `patch.object(analyze, "AsyncAnthropic", fake_cls)`); the Anthropic fakes are in `tests/fakes.py`. `tests/conftest.py` overrides the API key and base URL so no test can spend money, and replaces `export.check_domains` so no test does DNS lookups; tests that call `cmd_run` must fake or patch the preflight. Integration fixtures (`AUTHOR_URLS`, `make_authors_csv`) are in `tests/integration/__init__.py`. Scraper tests (`test_recipe`, `test_rules`, `test_engine`, `test_fetch`, `test_discover*`, `test_scrape_cli`) are offline: fake award sites (URL → HTML, with nav, footer and sponsor chrome) are built in `tests/sites.py`, and `FakeFetcher` in `tests/fakes.py` serves them. The discover CLI tests patch `discover.make_fetcher`, the factory behind `make_fetchers` (returning a `FakeFetcher`), and `analyze.AsyncAnthropic` (conftest sets a key, so an unpatched run would reach the Claude step). The repo is public: use made-up addresses in tests, never real ones.
 
 ## Data on disk
 

@@ -37,6 +37,6 @@
     }
   },
   "discovery": {
-    "note": "hand-written from mca_store_crawl.py"
+    "note": "hand-written from mca_store_crawl.py (retired; see git be5a71d)"
   }
 }

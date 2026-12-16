@@ -5,22 +5,14 @@ One item at a time: finish it, do a real run, then pick the next. Counts below c
 
 ## Next
 
-### 1. Scraper fixes
-Recipes and the engine (`scrape`, `discover`) already dedup, stop on a repeated last page, use `is_blocked_url` and write the `source_url` column. The skill reference no longer has the wrong `arun` example or the looping offset pattern. What is left is for the six old `*_crawl.py` scripts only:
-- Page Turner has no dedup (491 rows, 369 unique) and an unguarded `future.result()`.
-- NAIWE uses `lstrip("www.")`, which strips characters, not the prefix; its link regex lets junk through.
-- Use `is_blocked_url` everywhere instead of four blocklists. Logs to `logs/`, CSVs to `data/inputs/`, regardless of working directory.
-- Name the second CSV column `source_url`.
-- Or retire the scripts once their recipes are checked against the live sites (open question).
-
-### 2. Check the six recipes against the live sites
-Run each recipe in `recipes/` and compare with the old script's output. They were written by hand and have never run on the real sites.
+### 1. Check the six recipes against the live sites
+Run each recipe in `recipes/` with `scrape NAME --sample 5`, then in full. They were written by hand and have never run on the real sites. To compare with the retired scripts' output, restore one from git (`git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`).
 
 ## Future features (not now)
 
 - **OpenRouter as a second fallback provider**, for when the Claude API is down or out of credit. Provider code in `analyze.py` is confined to `make_client()`, `build_request()`, `_create_with_retry()` and `_reply_text()`.
 - **GUI groundwork:** a library API with progress and cancellation, run history, and `robots.txt` and per-host delay. Nothing in the pipeline depends on it.
-- Progress bars and a richer `status`, schema versioning with timestamps and token/cost capture, a shared scraper framework, key/model profiles, CI, and `reset --batch` / `retry --batch --reason --dry-run`.
+- Progress bars and a richer `status`, schema versioning with timestamps and token/cost capture, key/model profiles, CI, and `reset --batch` / `retry --batch --reason --dry-run`.
 
 ## Rules
 

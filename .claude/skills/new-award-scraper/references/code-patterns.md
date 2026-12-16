@@ -211,7 +211,7 @@ Then parse `result.html` with BeautifulSoup as normal. Run with `asyncio.run(mai
 
 ## File input pattern (when Phase 1 is pre-done)
 
-Some scrapers skip Phase 1 entirely and take a file of links as input (like `naiwe_crawl.py`). Use this argparse pattern:
+Some scrapers skip Phase 1 entirely and take a file of links as input (e.g. a CSV of links collected elsewhere). Use this argparse pattern:
 
 ```python
 parser.add_argument("--input", type=Path, required=True,

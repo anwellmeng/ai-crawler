@@ -49,6 +49,6 @@
     }
   },
   "discovery": {
-    "note": "hand-written from pageturner_crawl.py"
+    "note": "hand-written from pageturner_crawl.py (retired; see git be5a71d)"
   }
 }

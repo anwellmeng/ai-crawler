@@ -45,7 +45,7 @@ python3 -m author_crawler scrape NAME                # writes data/inputs/NAME_a
 
 ## Step 3 (only if the recipe format cannot express the site): standalone script
 
-Examples: the author site is only in a form POST or an API response, or the listing needs clicks and scrolling. Say so to the user, then follow the rest of this skill.
+Examples: the author site is only in a form POST or an API response, or the listing needs clicks and scrolling. Say so to the user, then follow the rest of this skill. The six award scripts that once lived in `scrapers/` were retired in favour of recipes, so there is no in-repo example to copy; use `references/code-patterns.md`.
 
 ### Ask the user about structure decisions
 

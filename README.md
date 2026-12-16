@@ -105,11 +105,7 @@ python3 -m author_crawler ingest --input data/inputs/NAME_authors.csv
 
 **When discovery says "unsettled".** Some pages cannot tell which outside link is the author's: a book page may link to the author and the publisher with nothing to tell them apart. Discovery then asks Claude, but only at that point and only to *label* a few sample links; it still works out the rule itself and checks it on every sampled page. This needs `ANTHROPIC_API_KEY` in `.env` (`--no-llm` turns it off). If it is still unsettled, or there is no key, no recipe is written. Set the key and try again, or write the recipe by hand: copy one of the files in `recipes/` that looks like your site and edit it, then check it with `scrape NAME --sample 5`. A wrong URL is worse than a missed one, so discovery would rather write nothing than guess.
 
-The six standalone scripts in `scrapers/` (`*_crawl.py`) still work; run one with `--help` for its flags. `recipes/` holds a recipe for each of them. These were written by hand from the scripts and have not yet been run against the live sites, so check their output against the script's before relying on them.
-
-```bash
-python3 -m author_crawler.scrapers.pageturner_crawl --help
-```
+`recipes/` holds a recipe for each of the six award sites we scrape. They were written by hand and still need a first live check (`scrape NAME --sample 5`) before you rely on them.
 
 ---
 
@@ -269,7 +265,6 @@ src/author_crawler/
         engine.py            #   runs a recipe (`scrape`)
         discover.py          #   works out a recipe from a site (`discover`)
         discover_llm.py      #   asks Claude where the page can't decide
-        *_crawl.py           #   the six older standalone scripts
 recipes/                     # Scraper recipes, one JSON file per award site
 tests/
     unit/                    # Per-module unit tests

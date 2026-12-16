@@ -50,3 +50,8 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
 - 19:48 UTC: user answered open question 2 — retire the six old scrapers. Subagent removing them and fixing
   references; last commit containing them is be5a71d. The live `scrape bookfest --sample 5` check is left for the
   user's Mac (cloud can't reach award sites).
+- Retire done. The six script deletions landed in 22e2e95 (staged when that handoff commit was made, so its
+  message undersells it); the reference fixes are in the next commit. Orchestrator reviewed the diff, checked the
+  `git show be5a71d:...` restore hint for all six names, loaded all six recipes, removed a stray blank line in
+  CLAUDE.md's command block. Left the skill's `{site_name}_crawl.py` naming for future standalone scripts as is.
+  566 tests pass.

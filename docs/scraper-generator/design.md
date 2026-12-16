@@ -20,7 +20,7 @@ Project rule that drives every trade-off: **a wrong URL is worse than a missed o
 - CLI subcommands in `pipeline.py`: `scrape` (stage 1), `discover` (stage 2)
 - Tests in `tests/unit/test_recipe.py`, `test_rules.py`, `test_engine.py`, `test_discover.py`
 
-The six existing `*_crawl.py` scrapers are NOT modified or deleted.
+The six old `*_crawl.py` scrapers were retired after this was built; restore from git with `git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`.
 
 ## Recipe format (JSON)
 
@@ -61,7 +61,7 @@ Ordered list, may be empty. Layer i's pages are fetched; `follow` selects the UR
   first_bare true. `param` is required; defaults: start 1, step 1, extra {}, first_bare false.
 - `{"type": "next", "rule": RULE}` — follow the single link selected by RULE (e.g. link_text "next", or css "a[rel=next]").
 Stop conditions (all types): fetch fails / HTTP >= 400; the page yields **no new** follow/extract links
-(protects against sites that repeat the last page — a known bug in the old scrapers); `max_pages` (layer key, default 200).
+(protects against sites that repeat the last page — a known bug in the retired scripts); `max_pages` (layer key, default 200).
 
 ### RULE — selects anchors on a page. Common keys on every rule:
 - `"type"` (required) — one of below

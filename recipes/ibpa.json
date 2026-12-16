@@ -16,6 +16,6 @@
     }
   },
   "discovery": {
-    "note": "hand-written from ibpa_crawl.py"
+    "note": "hand-written from ibpa_crawl.py (retired; see git be5a71d)"
   }
 }
