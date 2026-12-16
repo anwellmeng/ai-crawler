@@ -22,3 +22,12 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   9 label layouts (incl. dt/dd and th/td with a second "Publisher" row, a label far above unrelated text): all correct.
   Known nit, left: with query pagination a failed first extract page can be counted in both `failed` and `no_match`.
 - Stage 1 committed.
+- Stage 2 delivered: discover.py (1264 lines), tests/sites.py, 92 new tests; 501 pass.
+- Stage 2 review (orchestrator ran adversarial fake sites, scratch script):
+  - PRECISION: pages whose only outside link is the publisher's produced a recipe exporting publishers
+    (link_text "publisher's website" at high confidence; css on p.imprint). Fix sent: accept without Claude only
+    on telling signals (AUTHOR_LINK_WORDS text/label, author-ish class hints); NON_AUTHOR_WORDS never used;
+    otherwise Unsettled("extract") for stage 3. first_external removed from discovery; labelled last resort is
+    `url` + exclude_urls so the engine's ambiguity check protects unseen pages.
+  - RECALL: an author with several books among the samples had their link treated as chrome. New chrome rule:
+    ≥2 samples and in a chrome region wherever seen, or on all samples.

@@ -7,9 +7,14 @@ Claude never writes rules, regexes, selectors or code, and never decides alone w
 
 ## When Claude is asked
 
+Stage 2 returns Unsettled("extract") whenever no *telling* signal (author-ish link text/label/class) identifies the
+author link — including pages with a single outside link, which may well be the publisher's. That is the main case
+Claude settles.
+
+
 | Unsettled step | Question to Claude | What discovery does with the answer |
 |---|---|---|
-| `extract` | For each sampled detail page: which candidate link (by index) is the author's own website, or none? | Treat the labelled links as the author links and run extract rule derivation (step 6 of design-stage2.md) normally: link_text → label → css → (first_external NOT allowed here). Accept only a rule that selects exactly the labelled link on every labelled page and nothing on pages labelled "none". If none fits → still Unsettled, no recipe. |
+| `extract` | For each sampled detail page: which candidate link (by index) is the author's own website, or none? | Treat the labelled links as the author links and call discover's public `derive_extract(..., labelled=True)`: link_text → label → css → `url` with `exclude_urls` (never first_external); NON_AUTHOR_WORDS features are still never used. Accept only a rule that selects exactly the labelled link on every labelled page and nothing on pages labelled "none". If none fits → still Unsettled, no recipe. |
 | `structure` | Which of these links on the page leads to a list of winners/finalists/books (or none)? | Restart discovery once from the chosen URL (it must be one of the candidates and on the award site). No second restart. |
 | `budget` and anything else | not asked | unchanged |
 
