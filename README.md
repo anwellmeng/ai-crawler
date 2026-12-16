@@ -80,7 +80,9 @@ python3 -m author_crawler run --all
 
 ## Desktop app (in progress)
 
-A Mac app around the same pipeline is being built; for now it only opens a test window. To build it, on a Mac and in a clean virtual environment:
+A Mac app around the same pipeline is being built; for now it only opens a test window. The code that will run the pipeline for it is in place (`runner.py`): each app run writes its own CSV, `data/outputs/runs/run-<id>.csv`, with its mailing list `run-<id>-hypermail.csv` beside it (in the app, `data/` is in the per-user app folder). A stopped run still writes both files for what has finished, but its addresses aren't remembered as exported, so later lists don't mark them `exported_before`; resume it and let it finish, and they are.
+
+To build the app, on a Mac and in a clean virtual environment:
 
 ```bash
 pip install -e ".[app,build]" -c packaging/constraints.txt
@@ -167,7 +169,7 @@ python3 -m author_crawler export --all  # every ingestion
 | Column | Description |
 |---|---|
 | `url` | The author URL from your input CSV |
-| `status` | `ok` (has an email to send to), `form only`, `nothing found`, or `check by hand` |
+| `status` | `ok` (has an email to send to), `form only`, `check by hand`, `nothing found`, `repeat` (its only email is already listed on an earlier row, which `note` names) or `do not email` (nothing left to send, and an email found here is on your do-not-email list) |
 | `author_emails` | Reach the author directly. Safe to bulk-send |
 | `rep_emails` | Agent, publicist or booking contacts. Safe to bulk-send, but not with a "Dear author" template |
 | `check_emails` | **Don't bulk-send.** Not found word for word on the page, someone else's (a shop, publisher or web designer), or on a domain that can't take mail (see `note`) |
@@ -175,6 +177,8 @@ python3 -m author_crawler export --all  # every ingestion
 | `note` | Which page the email was on, and what went wrong if something did |
 | `source_award` | Website of the award the author came from, or your input file's name if the file had no second column |
 | `source_url` | The page in your input file's second column |
+
+An email found on several sites stays only on the first row that lists it, so nobody is mailed twice.
 
 Multiple values in a cell are separated by `; `. "Safe" means the address is really on the site and
 belongs to the right kind of person. It doesn't mean the mailbox still works.
@@ -270,6 +274,8 @@ src/author_crawler/
     crawl.py                 # Stage 2: crawl sites, store Markdown
     analyze.py               # Stage 3: LLM extraction
     export.py                # Stage 4: DB -> CSV
+    suppress.py              # Do-not-email list and export history
+    runner.py                # Runs the stages in order; the app's start, stop and resume
     config.py                # Paths and tunable parameters
     db.py                    # SQLite connection and schema
     emails.py                # Checks emails and links against the page text
