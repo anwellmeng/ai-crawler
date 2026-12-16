@@ -84,7 +84,11 @@ callbacks, `runs` table, and `runner.py`. The terminal `run` command now shares
 `start/stop/resume/snapshot/join` and writes a CSV per run in `data/outputs/runs/`. Ingest and
 export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` describes it.
 262 tests pass.
-**Left in step 2:** review, then the PR.
+**Left in step 2:** the PR (into main) is waiting to be merged.
+
+**Open question, decide before step 3:** an app run that is stopped still writes a mailing list, and
+those addresses are recorded in `exported` even if nothing is sent. A later batch then marks them
+`exported before` (a note only; nobody is removed). Should a stopped run count? Behaviour unchanged.
 
 ## Next
 1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.
