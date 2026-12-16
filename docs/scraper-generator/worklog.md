@@ -46,3 +46,4 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   examples fixed), doc claims re-verified (make_fetcher patch target, --sample wording, browser fallback wording).
   Orchestrator checked README diff, the skill, and claims (budget 80, six hand-written notes). 566 tests pass.
   Committed.
+- Final branch check: 34 files vs main, no data/.env/old-scraper changes, help runs without creating files, all six recipes load, 566 tests pass. Work complete pending the user's open questions.
