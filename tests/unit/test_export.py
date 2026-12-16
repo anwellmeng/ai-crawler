@@ -187,6 +187,93 @@ class TestExport(unittest.TestCase):
         self.assertEqual(self._one(url="http://[x", contact_links="https://b.test/contact")["url"], "http://[x")
 
 
+    # ── one address, one send ─────────────────────────────────────────────────
+
+    def _rows(self, *specs):
+        with db.get_conn() as conn:
+            conn.execute("DELETE FROM authors")
+        for url, columns in specs:
+            self._insert(url, **columns)
+        return {r["url"]: r for r in self._export()}
+
+    def test_an_address_is_sendable_only_on_the_first_row_that_lists_it(self):
+        rows = self._rows(
+            ("https://a.test/", dict(author_emails="Jane@Pub.test")),
+            ("https://b.test/", dict(rep_emails="jane@pub.test; sam@b.test")),
+            ("https://c.test/", dict(author_emails="JANE@PUB.TEST")),
+        )
+        self.assertEqual((rows["https://a.test/"]["status"], rows["https://a.test/"]["author_emails"]),
+                         ("ok", "Jane@Pub.test"))
+        b = rows["https://b.test/"]
+        self.assertEqual((b["status"], b["rep_emails"]), ("ok", "sam@b.test"))
+        self.assertIn("email already listed for https://a.test/", b["note"])
+        c = rows["https://c.test/"]
+        self.assertEqual((c["status"], c["author_emails"]), ("repeat", ""))
+        self.assertIn("email already listed for https://a.test/", c["note"])
+
+    def test_a_repeat_with_something_else_keeps_that_status(self):
+        rows = self._rows(
+            ("https://a.test/", dict(author_emails="x@pub.test")),
+            ("https://b.test/", dict(author_emails="x@pub.test", contact_links="https://b.test/contact")),
+            ("https://c.test/", dict(author_emails="x@pub.test", check_emails="maybe@c.test")),
+        )
+        self.assertEqual(rows["https://b.test/"]["status"], "form only")
+        self.assertEqual(rows["https://c.test/"]["status"], "check by hand")
+
+    def test_the_summary_line_only_appears_when_something_was_dropped(self):
+        for emails, expected in ((("x@pub.test", "y@pub.test"), False), (("x@pub.test", "x@pub.test"), True)):
+            with db.get_conn() as conn:
+                conn.execute("DELETE FROM authors")
+            self._insert("https://a.test/", author_emails=emails[0])
+            self._insert("https://b.test/", author_emails=emails[1])
+            out = StringIO()
+            with redirect_stdout(out):
+                export.export()
+            self.assertEqual("already listed on an earlier row" in out.getvalue(), expected)
+
+    def test_a_dead_domain_is_reported_on_every_row_and_claims_nothing(self):
+        problems = {"gone.test": "domain does not exist"}
+        with patch.object(export, "check_domains", return_value=problems):
+            rows = self._rows(
+                ("https://a.test/", dict(author_emails="x@gone.test")),
+                ("https://b.test/", dict(author_emails="x@gone.test")),
+            )
+        for row in rows.values():
+            self.assertEqual((row["status"], row["author_emails"], row["check_emails"]),
+                             ("check by hand", "", "x@gone.test"))
+            self.assertIn("gone.test: domain does not exist", row["note"])
+            self.assertNotIn("already listed", row["note"])
+
+    def test_the_database_is_not_changed_by_dropping(self):
+        self._rows(("https://a.test/", dict(author_emails="x@pub.test")),
+                   ("https://b.test/", dict(author_emails="x@pub.test")))
+        with db.get_conn() as conn:
+            stored = conn.execute("SELECT author_emails FROM authors ORDER BY rowid").fetchall()
+        self.assertEqual([r[0] for r in stored], ["x@pub.test", "x@pub.test"])
+
+    # ── scope, destination, atomic write ──────────────────────────────────────
+
+    def test_batch_id_and_out_path(self):
+        self._insert("https://a.test/", batch_id=1)
+        self._insert("https://b.test/", batch_id=2)
+        target = Path(self._tmp.name) / "runs" / "one.csv"
+        with redirect_stdout(StringIO()):
+            export.export(batch_id=1, out_path=target)
+        with target.open() as f:
+            self.assertEqual([r["url"] for r in csv.DictReader(f)], ["https://a.test/"])
+        self.assertFalse(self.csv_path.exists())
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["one.csv"])
+
+    def test_an_interrupted_export_leaves_the_old_file_whole(self):
+        self._insert("https://a.test/")
+        self.csv_path.write_text("old,file\n")
+        with patch.object(export, "_status", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError), redirect_stdout(StringIO()):
+                export.export()
+        self.assertEqual(self.csv_path.read_text(), "old,file\n")
+        self.assertEqual([p.name for p in self.csv_path.parent.iterdir() if p.suffix == ".tmp"], [])
+
+
 class TestDumpMarkdown(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

@@ -17,6 +17,7 @@ Each row gets a status that says what to do with it:
   form only      no email, but a contact form link was found
   check by hand  a person should look: unverified emails, failed or odd pages
   nothing found  the page was read and has no contact info
+  repeat         its only address is already listed on an earlier row (see _drop_repeats)
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -37,7 +39,7 @@ logger = logging.getLogger(__name__)
 
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
-_STATUSES = ["ok", "form only", "check by hand", "nothing found"]
+_STATUSES = ["ok", "form only", "check by hand", "nothing found", "repeat"]
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
@@ -104,6 +106,29 @@ def _move_dead(row, problems: dict[str, str]) -> tuple[dict, dict[str, str]]:
     return row, dead
 
 
+def _drop_repeats(row: dict, seen: dict[str, str]) -> tuple[dict, list[str]]:
+    """One address, one send: the address stays sendable only on the first row
+    that lists it. `seen` maps each address (lowercase) to that row's URL and is
+    added to here. Returns the row without the repeats, and the URLs they were
+    first listed on. Run after _move_dead, so a dead address never claims one."""
+    row = dict(row)
+    first_urls: list[str] = []
+    for column in ("author_emails", "rep_emails"):
+        if not row[column]:
+            continue
+        kept = []
+        for address in _split(row[column]):
+            first = seen.setdefault(address.lower(), row["url"])
+            if first == row["url"]:
+                kept.append(address)
+            else:
+                if first not in first_urls:
+                    first_urls.append(first)
+                row["dropped"] = row.get("dropped", 0) + 1
+        row[column] = "; ".join(kept)
+    return row, first_urls
+
+
 def _status(row, links: str) -> str:
     """First matching rule wins. See the module docstring for the meanings."""
     if row["author_emails"] or row["rep_emails"]:
@@ -121,12 +146,13 @@ def _status(row, links: str) -> str:
     return "nothing found"
 
 
-def _note(row, dead: dict[str, str] | None = None) -> str:
+def _note(row, dead: dict[str, str] | None = None, repeats: list[str] = ()) -> str:
     """Short reasons a person might want to know, joined with "; "."""
     notes = []
     if row["author_emails"] or row["rep_emails"] or row["check_emails"]:
         notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
     notes += [f"{domain}: {reason}" for domain, reason in (dead or {}).items()]
+    notes += [f"email already listed for {url}" for url in repeats]
     if row["crawl_error"]:
         notes.append(row["crawl_error"])
     if row["analyze_error"]:
@@ -144,18 +170,30 @@ def _note(row, dead: dict[str, str] | None = None) -> str:
     return "; ".join(notes)
 
 
-def export(all_batches: bool = False) -> int:
+def export(all_batches: bool = False, batch_id: int | None = None, out_path: Path | None = None) -> int:
+    """Write the CSV. Scope: `batch_id` if given, else every batch with
+    all_batches, else the latest ingestion. out_path defaults to export.csv.
+    The file is written beside the target and then moved over it, so an
+    interrupted export leaves the old file whole."""
+    out_path = Path(out_path) if out_path else AUTHORS_CONTACTS_CSV
     query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
                       author_emails, rep_emails, check_emails, contact_links, page_status,
                       email_pages, source_award, source_url
                FROM authors"""
-    if not all_batches:
+    params: tuple = ()
+    if batch_id is not None:
+        query += " WHERE batch_id = ?"
+        params = (batch_id,)
+        scope = f"batch {batch_id}"
+    elif all_batches:
+        scope = "all batches"
+    else:
         # Scope to the most recent ingestion only.
         query += " WHERE batch_id = (SELECT MAX(batch_id) FROM authors)"
+        scope = "latest ingestion"
     with get_conn() as conn:
-        rows = conn.execute(query + " ORDER BY rowid").fetchall()
+        rows = conn.execute(query + " ORDER BY rowid", params).fetchall()
 
-    scope = "all batches" if all_batches else "latest ingestion"
     if not rows:
         print(f"No authors to export ({scope}).")
         return 0
@@ -165,43 +203,57 @@ def export(all_batches: bool = False) -> int:
     domains = {_domain(a) for r in rows for c in ("author_emails", "rep_emails") for a in _split(r[c])}
     problems = check_domains(domains - {""})
 
-    AUTHORS_CONTACTS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = out_path.with_name(out_path.name + ".tmp")
 
     counts = dict.fromkeys(_STATUSES, 0)
-    moved = 0
+    moved = repeated = 0
     unchecked = False
-    with AUTHORS_CONTACTS_CSV.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(_COLUMNS)
-        for original in rows:
-            row, dead = _move_dead(original, problems)
-            moved += len(_split(original["author_emails"]) + _split(original["rep_emails"])) - len(
-                _split(row["author_emails"]) + _split(row["rep_emails"]))
-            unchecked |= "could not be checked" in dead.values()
-            links = _filter_links(row["contact_links"], row["url"])
-            status = _status(row, links)
-            counts[status] += 1
-            writer.writerow([
-                row["url"],
-                status,
-                _join(row["author_emails"]),
-                _join(row["rep_emails"]),
-                _join(row["check_emails"]),
-                links,
-                _note(row, dead),
-                row["source_award"] or "",
-                row["source_url"] or "",
-            ])
+    seen: dict[str, str] = {}  # address (lowercase) -> the first row's URL that lists it
+    try:
+        with temp.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(_COLUMNS)
+            for original in rows:
+                row, dead = _move_dead(original, problems)
+                moved += len(_split(original["author_emails"]) + _split(original["rep_emails"])) - len(
+                    _split(row["author_emails"]) + _split(row["rep_emails"]))
+                unchecked |= "could not be checked" in dead.values()
+                row, first_urls = _drop_repeats(row, seen)
+                repeated += row.get("dropped", 0)
+                links = _filter_links(row["contact_links"], row["url"])
+                status = _status(row, links)
+                # Only a row that has nothing else to go on is a "repeat".
+                if row.get("dropped") and status == "nothing found":
+                    status = "repeat"
+                counts[status] += 1
+                writer.writerow([
+                    row["url"],
+                    status,
+                    _join(row["author_emails"]),
+                    _join(row["rep_emails"]),
+                    _join(row["check_emails"]),
+                    links,
+                    _note(row, dead, first_urls),
+                    row["source_award"] or "",
+                    row["source_url"] or "",
+                ])
+        os.replace(temp, out_path)
+    finally:
+        temp.unlink(missing_ok=True)
 
-    print(f"Exported {len(rows)} row(s) to {AUTHORS_CONTACTS_CSV} ({scope})")
+    print(f"Exported {len(rows)} row(s) to {out_path} ({scope})")
     for status in _STATUSES:
         print(f"  {status:<14} {counts[status]}")
     if moved:
         print(f"{moved} address(es) moved to check_emails: their domain can't take mail.")
+    if repeated:
+        print(f"{repeated} address(es) were already listed on an earlier row and were dropped here, "
+              "so nobody is mailed twice.")
     if unchecked:
         print("Some domains could not be checked (no answer from DNS), so their addresses "
               "were put in check_emails. Run export again to check them again.")
-    logger.info("Exported %d rows to %s (%s): %s", len(rows), AUTHORS_CONTACTS_CSV, scope, counts)
+    logger.info("Exported %d rows to %s (%s): %s", len(rows), out_path, scope, counts)
     return 0
 
 
