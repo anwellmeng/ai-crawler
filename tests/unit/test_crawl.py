@@ -37,6 +37,7 @@ class FakeSite:
         self.pages = pages or {}
         self.called_urls: list[str] = []
         self.delays: list[float] = []
+        self.browsers: list = []
 
     async def arun(self, url, config=None):
         self.called_urls.append(url)
@@ -50,10 +51,10 @@ class FakeSite:
 
 
 def _make_crawler_ctx(crawler_instance):
-    """Wrap a crawler in a fake async context manager."""
+    """Wrap a crawler in a fake async context manager. Notes each browser's config."""
     class FakeCtx:
         def __init__(self, config=None):
-            pass
+            crawler_instance.browsers.append(config)
 
         async def __aenter__(self):
             return crawler_instance
@@ -192,6 +193,9 @@ class _CrawlCase(unittest.TestCase):
         patcher = patch.object(db, "DB_PATH", Path(self._tmp.name) / "test.db")
         patcher.start()
         self.addCleanup(patcher.stop)
+        pause = patch.object(crawl, "CRAWL_SECOND_PASS_PAUSE", 0)
+        pause.start()
+        self.addCleanup(pause.stop)
         db.init_db()
 
     def _insert(self, url=TEST_URL, **columns):
@@ -249,10 +253,10 @@ class TestCrawl(_CrawlCase):
 
     def test_gives_up_at_a_captcha(self):
         self._insert()
-        site = FakeSite({TEST_URL: [_fake_result(WALL), _fake_result(CAPTCHA)]})
-        self._run(site)
+        site = FakeSite({TEST_URL: [_fake_result(WALL)] + [_fake_result(CAPTCHA)] * 9})
+        self.assertEqual(self._run(site), 1)
         self.assertEqual(self._row()["crawl_error"], f"blocked: {TEST_URL}")
-        self.assertEqual(len(site.called_urls), 2)
+        self.assertEqual(len(site.called_urls), 4)  # two tries in each pass, then no more
 
     def test_junk_homepage_fails_with_the_reason(self):
         cases = {
@@ -362,6 +366,107 @@ class TestCrawl(_CrawlCase):
             asyncio.run(interrupt())
 
 
+class TestSecondPass(_CrawlCase):
+    EMAIL = f"{TEST_URL}/email"
+
+    def test_only_blocked_sites_get_one(self):
+        self._insert()
+        for n, page in enumerate((_fake_result(""), _fake_result(PROSE, status_code=404), RuntimeError("down"))):
+            self._insert(f"https://bad{n}.test")
+            site = FakeSite({f"https://bad{n}.test": [page, page]})
+            self._run(site)
+            self.assertEqual(len(site.browsers), 1)
+
+    def test_uses_the_browsers_own_identity(self):
+        self._insert()
+        site = FakeSite({TEST_URL: [_fake_result(WALL)] * 2 + [_fake_result(PROSE)]})
+        self._run(site)
+        first, second = site.browsers
+        self.assertTrue(first.user_agent)
+        self.assertIsNone(second.user_agent)
+        self.assertNotIn("sec-ch-ua", second.headers)
+        self.assertFalse(second.enable_stealth)
+
+    def test_blocked_homepage_is_crawled_in_full(self):
+        self._insert()
+        site = FakeSite({
+            TEST_URL: [_fake_result(WALL)] * 2 + [_fake_result(PROSE, [CONTACT])],
+            CONTACT: _fake_result("Contact page. " + PROSE),
+        })
+        self.assertEqual(self._run(site), 0)  # the only site succeeded after all
+        row = self._row()
+        self.assertEqual((row["crawl_status"], row["crawl_error"]), ("crawled", None))
+        self.assertIn("Contact page.", row["markdown"])
+
+    def test_blocked_contact_page_is_added_without_reloading_the_rest(self):
+        self._insert()
+        site = FakeSite({
+            TEST_URL: _fake_result("Home page. " + PROSE, [CONTACT, self.EMAIL]),
+            CONTACT: [_fake_result(WALL)] * 2 + [_fake_result("Contact page. " + PROSE)],
+            self.EMAIL: RuntimeError("boom"),
+        })
+        self._run(site)
+        row = self._row()
+        self.assertEqual(site.called_urls.count(TEST_URL), 1)
+        self.assertEqual(site.called_urls.count(self.EMAIL), 1)
+        self.assertIn("Home page.", row["markdown"])
+        self.assertIn(f"<!-- page: {CONTACT} -->\nContact page.", row["markdown"])
+        self.assertTrue(row["crawl_error"].startswith("unreachable: "), row["crawl_error"])
+        self.assertNotIn("blocked", row["crawl_error"])
+        self.assertEqual((row["analyze_status"], row["rescanned"]), ("pending", 0))
+
+    def test_two_blocked_links_to_the_same_page(self):
+        twin = CONTACT + "/"
+        note = f"blocked: {CONTACT}; blocked: {twin}"
+        site = FakeSite({CONTACT: _fake_result("Contact page. " + PROSE), twin: _fake_result("Contact page. " + PROSE)})
+        home = f"<!-- page: {TEST_URL} -->\n{PROSE}"
+        _, markdown, left = asyncio.run(crawl._second_look(
+            site, (TEST_URL, home, note), crawl.CrawlerRunConfig(), asyncio.Semaphore(1)))
+        self.assertIsNone(left)
+        self.assertEqual(markdown.count("Contact page."), 1)
+
+    def test_still_blocked_changes_nothing(self):
+        self._insert()
+        site = FakeSite({TEST_URL: _fake_result(PROSE, [CONTACT]), CONTACT: _fake_result(WALL)})
+        self.assertEqual(self._run(site), 0)
+        row = self._row()
+        self.assertEqual(row["crawl_error"], f"blocked: {CONTACT}")
+        self.assertEqual(row["markdown"].count("<!-- page:"), 1)
+
+    def test_one_site_at_a_time_with_a_pause_before_each(self):
+        events = []
+        real_sleep = asyncio.sleep
+
+        class Slow(FakeSite):
+            async def arun(self, url, config=None):
+                if len(self.browsers) == 2:
+                    events.append(("start", url))
+                    await real_sleep(0.01)
+                    events.append(("end", url))
+                return _fake_result(CAPTCHA)
+
+        async def note_sleep(seconds):
+            events.append(("pause", seconds))
+            await real_sleep(0)
+
+        for n in range(3):
+            self._insert(f"https://walled{n}.test")
+        with patch.object(crawl, "CRAWL_SECOND_PASS_PAUSE", 5), patch.object(crawl.asyncio, "sleep", note_sleep):
+            self._run(Slow())
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds, ["pause", "start", "end", "start", "end"] * 3)
+        self.assertEqual({s for kind, s in events if kind == "pause"}, {5})
+
+    def test_a_crash_keeps_the_first_pass(self):
+        self._insert()
+        self._insert("https://good.test")
+        site = FakeSite({TEST_URL: _fake_result(WALL), "https://good.test": _fake_result(PROSE)})
+        with patch.object(crawl, "_own_identity", side_effect=RuntimeError("no browser")):
+            self.assertEqual(self._run(site), 0)
+        self.assertEqual(self._row("https://good.test")["crawl_status"], "crawled")
+        self.assertEqual(self._row()["crawl_error"], f"blocked: {TEST_URL}")
+
+
 class TestRescan(_CrawlCase):
     HOME = f"<!-- page: {TEST_URL}/ -->\n{PROSE} [Say hello]({TEST_URL}/hello)"
     HELLO = f"{TEST_URL}/hello"
@@ -396,15 +501,19 @@ class TestRescan(_CrawlCase):
 
     def test_a_page_that_loads_this_time_is_no_longer_a_problem(self):
         page = {self.HELLO: _fake_result("Write to jane@janedoe.test")}
-        self._candidate(crawl_error=f"blocked: {self.HELLO}/")
+        self._candidate(crawl_error=f"unreachable: timeout: {self.HELLO}/")
         self._rescan(page)
         self.assertIsNone(self._row()["crawl_error"])
 
     def test_other_problems_stay_noted(self):
         other = f"unreachable: timeout: {TEST_URL}/email"
-        self._candidate(crawl_error=f"{other}; blocked: {self.HELLO}")
+        self._candidate(crawl_error=f"{other}; blank: {self.HELLO}")
         self._rescan({self.HELLO: _fake_result("Write to jane@janedoe.test")})
         self.assertEqual(self._row()["crawl_error"], other)
+
+    def test_leaves_a_page_that_is_still_blocked_alone(self):
+        self._candidate(crawl_error=f"blocked: {self.HELLO}/")
+        self.assertEqual(self._rescan()[1].called_urls, [])
 
     def test_happens_once(self):
         self._candidate(rescanned=1)

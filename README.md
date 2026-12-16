@@ -89,7 +89,7 @@ The pipeline has four stages that can also be run individually:
 | Command | What it does |
 |---|---|
 | `ingest` | Loads `authors.csv` into the database and tags every URL in the file with a new ingestion batch. Safe to re-run — crawl/analyze progress is never touched. |
-| `crawl` | Fetches each homepage and its contact pages, and stores their Markdown in the DB. Bot checks, error pages, parked domains and blank pages are detected; a bot check or blank page gets one more try after 8 seconds. |
+| `crawl` | Fetches each homepage and its contact pages, and stores their Markdown in the DB. Bot checks, error pages, parked domains and blank pages are detected; a bot check or blank page gets one more try after 8 seconds. Sites still showing a bot check are tried once more at the end, slowly and one at a time. |
 | `analyze` | Sends each site's Markdown to Claude, then checks every email and link it returns against the page. |
 | `export` | Writes one row per site of the most recent ingestion to `data/outputs/export.csv`, including sites that failed. Add `--all` (`-a`) for all past ingestions. |
 | `retry` | Sets failed crawls, sites without an email whose contact page failed, and failed or skipped analyses back to `pending`. Limit it with `--crawl` or `--analyze`. |
@@ -187,6 +187,7 @@ All tunable settings are in `src/author_crawler/config.py`:
 CRAWL_CONCURRENCY = 10      # simultaneous author sites being crawled
 CRAWL_MAX_PAGES   = 8       # root page + up to 7 same-site "contact"/"email" links
 CRAWL_RETRY_DELAY = 8.0     # seconds to wait when a bot check or blank page is loaded again
+CRAWL_SECOND_PASS_PAUSE = 5.0  # seconds before each site in the second pass over blocked sites
 
 # LLM settings
 LLM_MODEL         = "claude-haiku-5-5"
@@ -235,7 +236,7 @@ docs/ROADMAP.md              # What's next
 
 - The pipeline is resumable. If a crawl is interrupted, re-running `crawl` only processes URLs still marked `pending`. Rows marked `failed` are **not** retried automatically.
 - Addresses written to dodge spam bots are decoded: `name [at] site [dot] com`, `(at)`, `{dot}`, `name AT site DOT com`, `name at gmail.com` and similar.
-- The crawler waits for bot checks to finish on their own. It does not solve CAPTCHAs or disguise itself.
+- The crawler waits for bot checks to finish on their own. It does not solve CAPTCHAs. The second pass over blocked sites uses the browser's real identity; the main pass uses crawl4ai's default one, which claims to be an older Chrome on Linux.
 - The crawler does **not** currently rate-limit per domain or read `robots.txt`; each site gets up to 8 page fetches in quick succession.
 - Pipeline logging goes to `logs/pipeline.log`. The crawl stage also prints crawl4ai's own per-page output to the terminal.
 - Known issues and planned work are tracked in `docs/ROADMAP.md`.

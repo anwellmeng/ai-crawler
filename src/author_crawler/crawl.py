@@ -19,6 +19,9 @@ Design notes
   are never stored. A blank or bot-wall page is fetched once more after a wait,
   since many clear by themselves. A bad sub-page does not fail the site; it is
   noted in crawl_error. A bad root page does.
+- Sites that still show a bot wall get one slow second pass at the end of the
+  stage: one site at a time, with the browser's real identity (_own_identity).
+  Whoever refuses that is left alone.
 - Each stored page sits behind a marker line with its final URL, so later
   stages know which page an address came from.
 - rescan() fetches, once, the contact page the model said it could not see.
@@ -32,6 +35,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from contextlib import nullcontext
 from typing import Awaitable, Callable, Optional
 from urllib.parse import urljoin, urlparse
 
@@ -42,6 +46,7 @@ from .config import (
     CRAWL_KEYWORDS,
     CRAWL_MAX_PAGES,
     CRAWL_RETRY_DELAY,
+    CRAWL_SECOND_PASS_PAUSE,
 )
 
 from .db import get_conn
@@ -313,6 +318,46 @@ async def check_browser() -> str | None:
     return None
 
 
+# ── Second pass over blocked sites ────────────────────────────────────────────
+
+def _own_identity() -> BrowserConfig:
+    """Browser settings without crawl4ai's made-up identity.
+
+    crawl4ai claims Chrome 116 on Linux in the request headers while scripts on
+    the page see the real version and platform. WordPress.com's bot check reacts
+    to that mismatch. Without it the browser says what it is, HeadlessChrome.
+    That is not the main pass's setting because some other sites refuse any
+    browser that says so.
+    """
+    config = BrowserConfig()
+    config.user_agent = None
+    config.headers.pop("sec-ch-ua", None)  # BrowserConfig derives it from the user agent
+    return config
+
+
+def _blocked_links(note: str | None) -> list[str]:
+    return [e.removeprefix("blocked: ") for e in (note or "").split("; ") if e.startswith("blocked: ")]
+
+
+async def _second_look(crawler, job, run_config, semaphore):
+    """Retry what was blocked on one site: all of it if the homepage was, else
+    only the blocked pages. job is a _crawl_one outcome, and so is the result."""
+    url, markdown, note = job
+    async with semaphore:
+        await asyncio.sleep(CRAWL_SECOND_PASS_PAUSE)
+        if markdown is None:
+            return await _crawl_one(crawler, url, run_config, nullcontext())
+        for link in _blocked_links(note):
+            stored = [url, *(u for u, _ in split_pages(markdown))]
+            target = (url, link, {_site(u) for u in stored}, {_page_key(u) for u in stored})
+            _, page, problem = await _rescan_one(crawler, target, run_config, nullcontext())
+            if page:
+                markdown += "\n\n" + page_marker(page[0]) + page[1]
+            if not problem:
+                note = _without_problems_for(note or "", link)
+        return url, markdown, note
+
+
 # ── Stage entry points ────────────────────────────────────────────────────────
 
 async def _run_browser(
@@ -320,6 +365,7 @@ async def _run_browser(
     worker: Callable[..., Awaitable],
     handle: Callable[[object], None],
     concurrency: int,
+    browser_config: BrowserConfig | None = None,
 ) -> None:
     """Run worker(crawler, item, run_config, semaphore) for every item in one
     browser, calling handle(result) here in the main coroutine as each finishes.
@@ -328,7 +374,7 @@ async def _run_browser(
     semaphore = asyncio.Semaphore(concurrency)
 
     try:
-        async with AsyncWebCrawler(config=BrowserConfig()) as crawler:
+        async with AsyncWebCrawler(config=browser_config or BrowserConfig()) as crawler:
             tasks = [
                 asyncio.create_task(worker(crawler, item, run_config, semaphore))
                 for item in items
@@ -364,6 +410,7 @@ async def crawl(concurrency: int | None = None) -> int:
     print(f"Crawling {len(urls)} author(s) (concurrency={concurrency})...")
 
     counts = {"succeeded": 0, "failed": 0}
+    blocked: dict[str, tuple] = {}  # url -> first outcome, for the second pass
 
     def handle(outcome: tuple[str, Optional[str], Optional[str]]) -> None:
         url, markdown, note = outcome
@@ -373,11 +420,37 @@ async def crawl(concurrency: int | None = None) -> int:
         else:
             _mark_crawled(url, markdown, note)
             counts["succeeded"] += 1
+        if _blocked_links(note):
+            blocked[url] = outcome
         completed = counts["succeeded"] + counts["failed"]
         if completed % 100 == 0:
             print(f"  {completed}/{len(urls)} complete …")
 
     await _run_browser(urls, _crawl_one, handle, concurrency)
+
+    cleared = 0
+
+    def handle_second(outcome: tuple[str, Optional[str], Optional[str]]) -> None:
+        """Save an improvement. Otherwise the first outcome stands."""
+        nonlocal cleared
+        url, markdown, note = outcome
+        _, first_markdown, first_note = blocked[url]
+        if markdown is None or (markdown, note) == (first_markdown, first_note):
+            return
+        _mark_crawled(url, markdown, note)
+        cleared += not _blocked_links(note)
+        if first_markdown is None:
+            counts["failed"] -= 1
+            counts["succeeded"] += 1
+
+    if blocked:
+        print(f"Trying {len(blocked)} blocked site(s) again, slowly, one at a time...")
+        try:
+            await _run_browser(list(blocked.values()), _second_look, handle_second, 1, _own_identity())
+        except Exception as exc:  # a failed bonus step must not cost the first pass
+            print(f"Second pass failed ({exc}); continuing.")
+            logger.exception("Second pass failed")
+        print(f"Second pass complete: {cleared} of {len(blocked)} no longer blocked.")
 
     print(f"Crawl complete: {counts['succeeded']} succeeded, {counts['failed']} failed.")
     return 0 if counts["succeeded"] else 1
@@ -426,7 +499,7 @@ async def rescan(concurrency: int | None = None) -> int:
     """
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT url, markdown, contact_page_url FROM authors
+            """SELECT url, markdown, contact_page_url, crawl_error FROM authors
                WHERE crawl_status = 'crawled' AND analyze_status = 'done'
                  AND rescanned = 0 AND page_status = 'contact_page_missing'
                  AND COALESCE(contact_page_url, '') != ''
@@ -440,6 +513,8 @@ async def rescan(concurrency: int | None = None) -> int:
         target = _rescan_target(row["url"], row["markdown"] or "", row["contact_page_url"].strip())
         if target:
             link, sites, keys = target
+            if _page_key(link) in map(_page_key, _blocked_links(row["crawl_error"])):
+                continue  # it refused the second pass too; don't come back under another name
             jobs.append((row["url"], link, sites, keys))
     if not jobs:
         return 0
