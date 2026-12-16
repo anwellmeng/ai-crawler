@@ -76,7 +76,36 @@ python3 -m author_crawler run --all
 
 ## Collecting author URLs
 
-Each scraper in `scrapers/` writes a CSV you can pass to `ingest --input`. Run one with `--help` for its flags:
+If your authors come from a book award's website, you can collect their URLs with a **recipe**: a small JSON file in `recipes/` that describes how one site is laid out (which pages list the winners, which link on each page is the author's own site). `discover` reads a site and writes the recipe; `scrape` runs it and writes a CSV for `ingest`. Neither touches the database.
+
+**1. Read the site.** Give `discover` a page that lists the authors or their books, and look at what it found before it writes anything:
+
+```bash
+python3 -m author_crawler discover https://www.example-awards.com/winners/ --report-only
+```
+
+The report lists each decision (how the pages are fetched, how the pages link to each other, which link is the author's) with the evidence for it, then a few sample rows. Check that the sample rows are real author websites and not publishers or bookstores. When you are happy, run it again without `--report-only` (add `--name` to choose the recipe's name). The recipe is written to `recipes/NAME.json`; an existing one is only replaced with `--force`.
+
+**2. Try the recipe on a slice of the site:**
+
+```bash
+python3 -m author_crawler scrape NAME --sample 5
+```
+
+This prints rows instead of writing a file. Look for pages the report calls *ambiguous* (a page that offers several different sites and no way to tell which is the author's: it is skipped, not guessed) and for pages with no match.
+
+**3. Run it and ingest the result:**
+
+```bash
+python3 -m author_crawler scrape NAME                 # writes data/inputs/NAME_authors.csv
+python3 -m author_crawler ingest --input data/inputs/NAME_authors.csv
+```
+
+`--output` chooses another file. If the recipe has a year range, `--start-year` and `--end-year` override it. A recipe made for a CSV of start pages takes it with `--input FILE`.
+
+**When discovery says "unsettled".** Some pages cannot tell which outside link is the author's: a book page may link to the author and the publisher with nothing to tell them apart. Discovery then asks Claude, but only at that point and only to *label* a few sample links; it still works out the rule itself and checks it on every sampled page. This needs `ANTHROPIC_API_KEY` in `.env` (`--no-llm` turns it off). If it is still unsettled, or there is no key, no recipe is written. Set the key and try again, or write the recipe by hand: copy one of the files in `recipes/` that looks like your site and edit it, then check it with `scrape NAME --sample 5`. A wrong URL is worse than a missed one, so discovery would rather write nothing than guess.
+
+The six standalone scripts in `scrapers/` (`*_crawl.py`) still work; run one with `--help` for its flags. `recipes/` holds a recipe for each of them. These were written by hand from the scripts and have not yet been run against the live sites, so check their output against the script's before relying on them.
 
 ```bash
 python3 -m author_crawler.scrapers.pageturner_crawl --help
@@ -201,6 +230,11 @@ LLM_EFFORT        = "medium"  # how much Claude thinks: low, medium or high
 LLM_MAX_TOKENS    = 4_000     # max response tokens (thinking counts toward it)
 LLM_CONCURRENCY   = 10        # simultaneous API calls
 LLM_TOKEN_LIMIT   = 60_000    # longer Markdown is cut at the bottom before sending
+
+# Scraper discovery (`discover`)
+RECIPES_DIR         = PROJECT_ROOT / "recipes"  # where recipes are read and written
+DISCOVER_LLM_MODEL  = "claude-opus-5-5"         # asked only where the page can't tell which link is the author's
+DISCOVER_LLM_EFFORT = "high"
 ```
 
 ---
@@ -228,11 +262,20 @@ src/author_crawler/
     emails.py                # Checks emails and links against the page text
     mail.py                  # Checks that an email's domain can take mail
     utils.py                 # URL cleaning and blocklists
-    scrapers/                # Standalone award-site scrapers that produce input CSVs
+    scrapers/                # Award-site scrapers that produce input CSVs
+        recipe.py            #   recipe format: load, validate, save
+        rules.py             #   picks links out of a page
+        fetch.py             #   page fetchers (requests, browser)
+        engine.py            #   runs a recipe (`scrape`)
+        discover.py          #   works out a recipe from a site (`discover`)
+        discover_llm.py      #   asks Claude where the page can't decide
+        *_crawl.py           #   the six older standalone scripts
+recipes/                     # Scraper recipes, one JSON file per award site
 tests/
     unit/                    # Per-module unit tests
     integration/             # Full pipeline integration tests
 docs/ROADMAP.md              # What's next
+docs/scraper-generator/      # Design notes for `discover` and `scrape`
 ```
 
 ---

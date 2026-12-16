@@ -1,6 +1,6 @@
 # Award Scraper Code Patterns
 
-Annotated boilerplate for a two-phase award site scraper. Copy and adapt — every section is intentional.
+Only for a standalone script, which is the fallback when the recipe format cannot express the site (see SKILL.md; try `discover` and `scrape` first). Annotated boilerplate for a two-phase award site scraper. Copy and adapt — every section is intentional.
 
 ## Full skeleton
 
@@ -196,14 +196,14 @@ When implementing a real scraper, these are the things that change per site:
 
 ## When to use crawl4ai instead of requests
 
-If the site's listing or winner pages are a JavaScript SPA (content doesn't appear in `view-source:`), use crawl4ai with a post-load delay:
+If the site's listing or winner pages are a JavaScript SPA (content doesn't appear in `view-source:`), use crawl4ai. Pass `verbose=False` to every config (its logger bypasses `logging`), and give a slow page a post-load delay with `CrawlerRunConfig(delay_before_return_html=...)`; `wait_for` takes a CSS (`css:...`) or JS condition, not a number of seconds:
 
 ```python
-from crawl4ai import AsyncWebCrawler
+from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
 
 async def fetch_js_page(url: str) -> str:
-    async with AsyncWebCrawler() as crawler:
-        result = await crawler.arun(url=url, js_code=None, wait_for=3.0)
+    async with AsyncWebCrawler(config=BrowserConfig(verbose=False)) as crawler:
+        result = await crawler.arun(url=url, config=CrawlerRunConfig(verbose=False, delay_before_return_html=3.0))
         return result.html or ""
 ```
 
@@ -228,21 +228,19 @@ with open(args.input) as f:
 
 ## Offset-based pagination pattern
 
-Some sites use `/offset=N` instead of `?page=N`:
+Some sites use `?offset=N` instead of `?page=N`. Do not stop on "fewer entries than the first page": and do not loop until the page is empty, because some sites answer an offset past the end with the last page again, which never ends. Stop when a page adds **no new links**, and cap the pages:
 
 ```python
+seen: set[str] = set()
 offset = 0
-step = None  # auto-detected from first page
-while True:
-    page_url = f"{listing_url}/offset={offset}" if offset else listing_url
+for _ in range(MAX_PAGES):             # hard cap
+    page_url = f"{listing_url}?offset={offset}"
     # ... fetch and parse ...
-    entries = soup.select("a.book-entry")
-    if not entries:
+    new = [a for a in entries if a not in seen]
+    if not new:                        # empty page, or the last page repeated
         break
-    # Detect step from first page
-    if step is None:
-        step = len(entries)
-    if len(entries) < step:
-        break  # last page
-    offset += step
+    seen.update(new)
+    offset += step                     # step: the offset in the site's own "next" link
 ```
+
+This is the same rule the recipe engine applies to every paginated listing (`docs/scraper-generator/design.md`, "pagination"). Prefer a recipe with `{"type": "query", "param": "offset", ...}` over writing this loop.

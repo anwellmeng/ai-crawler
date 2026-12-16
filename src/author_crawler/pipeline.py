@@ -516,7 +516,7 @@ def cmd_discover(args: argparse.Namespace) -> int:
         return 1
     _print_discovery(result)
     if asked_for_key and any(u.step in ("extract", "structure") for u in result.unsettled):
-        print("Claude was not asked: set ANTHROPIC_API_KEY (see .env.example) to let Claude settle this, or label the links yourself. (--no-llm hides this note.)")
+        print("Claude was not asked: set ANTHROPIC_API_KEY (see .env.example) to let Claude settle this, or write the recipe by hand (see recipes/ for examples). (--no-llm hides this note.)")
     if result.recipe is None:
         print("No recipe: the structure is not settled by the page alone; nothing written.")
         return 1

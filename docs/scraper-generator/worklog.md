@@ -42,3 +42,7 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
 - Stage 4 (docs) subagent hit the 5-hour usage limit partway (reset 09:30 UTC); session worker restarted.
   On resume (10:51 UTC): CLAUDE.md, README, ROADMAP and the pipeline wording fix were done; the
   new-award-scraper skill was not. Resumed the same subagent to finish it and re-verify doc claims.
+- Stage 4 finished after resume: skill rewritten (discover --report-only first; script fallback; arun and offset
+  examples fixed), doc claims re-verified (make_fetcher patch target, --sample wording, browser fallback wording).
+  Orchestrator checked README diff, the skill, and claims (budget 80, six hand-written notes). 566 tests pass.
+  Committed.

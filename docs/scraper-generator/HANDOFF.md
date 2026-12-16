@@ -41,7 +41,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 - [x] Stage 1 — engine/recipes/scrape — done, reviewed, 409 tests pass
 - [x] Stage 2 — discovery — done, reviewed (2 rounds), 512 tests pass
 - [x] Stage 3 — Claude fallback — done, reviewed, 566 tests pass
-- [ ] Stage 4 — docs — **next**
+- [x] Stage 4 — docs (CLAUDE.md, README, ROADMAP, new-award-scraper skill) — done, reviewed
 - [ ] Final review, push. No PR unless the user asks.
 
 Baseline before this work: 218 tests passing (`python3 -m pytest tests/ -q`).

@@ -6,11 +6,15 @@ One item at a time: finish it, do a real run, then pick the next. Counts below c
 ## Next
 
 ### 1. Scraper fixes
+Recipes and the engine (`scrape`, `discover`) already dedup, stop on a repeated last page, use `is_blocked_url` and write the `source_url` column. The skill reference no longer has the wrong `arun` example or the looping offset pattern. What is left is for the six old `*_crawl.py` scripts only:
 - Page Turner has no dedup (491 rows, 369 unique) and an unguarded `future.result()`.
 - NAIWE uses `lstrip("www.")`, which strips characters, not the prefix; its link regex lets junk through.
 - Use `is_blocked_url` everywhere instead of four blocklists. Logs to `logs/`, CSVs to `data/inputs/`, regardless of working directory.
 - Name the second CSV column `source_url`.
-- Skill reference: the `arun(wait_for=3.0)` example is wrong, and its offset pagination loops on sites that repeat the last page.
+- Or retire the scripts once their recipes are checked against the live sites (open question).
+
+### 2. Check the six recipes against the live sites
+Run each recipe in `recipes/` and compare with the old script's output. They were written by hand and have never run on the real sites.
 
 ## Future features (not now)
 
