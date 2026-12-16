@@ -55,3 +55,8 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   `git show be5a71d:...` restore hint for all six names, loaded all six recipes, removed a stray blank line in
   CLAUDE.md's command block. Left the skill's `{site_name}_crawl.py` naming for future standalone scripts as is.
   566 tests pass.
+- 20:10 UTC: user answered open question 1 — discovery fallback uses Sonnet 5.5. Subagent changed
+  `DISCOVER_LLM_MODEL`, the six test expectations, README, CLAUDE.md and an as-built line in design-stage3.md.
+  Orchestrator checked the Claude API reference: Sonnet 5.5 runs adaptive thinking when `thinking` is omitted,
+  takes effort "high" and `fallbacks="default"` with the same beta, so the request is unchanged. 566 tests pass.
+  Still open: how to do live checks (question 3); the bookfest sample and a discover run wait for the user's Mac.

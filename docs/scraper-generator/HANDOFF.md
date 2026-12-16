@@ -16,7 +16,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 | Workflow: a Sonnet 5.5 subagent (medium effort) writes code; the Opus session reviews and tests | user | |
 | Existing six `*_crawl.py` scrapers were left untouched while building; six recipes re-express them | orchestrator | superseded: the user chose to retire them (see open question 2); ROADMAP "Scraper fixes" item removed |
 | Recipes live in `recipes/` at repo root (committed), `config.RECIPES_DIR` | orchestrator | |
-| Discovery fallback model: `claude-opus-5-5` (Claude API skill default), one config constant | orchestrator | user may prefer Sonnet 5.5 — easy switch |
+| Discovery fallback model: `claude-sonnet-5-5`, one config constant (was `claude-opus-5-5`) | user, 2026-12-16 | request unchanged; Sonnet 5.5 accepts the same shape |
 | Precision over recall: ambiguous detail pages skipped; discovery writes no recipe when unsettled | orchestrator | per CLAUDE.md |
 | Tests are offline only (fake sites); this container's proxy blocks award sites | constraint | live check needs the user's machine or allowed hosts |
 
@@ -27,7 +27,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 - Stage 3: `design-stage3.md` (written). Summary: Claude fallback at the `Unsettled` points. Plan: `client.beta.messages.create`
   with `model=DISCOVER_LLM_MODEL`, `betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`,
   `output_config={"effort": "high", "format": {"type": "json_schema", ...}}`, no sampling params, no
-  `thinking` param (Opus 5.5 is always adaptive). Claude only picks among discovered candidates or fills a
+  `thinking` param (adaptive by default on both Opus 5.5 and Sonnet 5.5). Claude only picks among discovered candidates or fills a
   rule from the fixed vocabulary; its answer goes through `load_recipe` + the sample run like any other.
   Page text is untrusted input: say so in the system prompt. Reuse analyze.py's client/retry conventions
   (max_retries=0 + own retry, StageAbort-style handling of 401/402/404). Tests with `tests/fakes.py`.
@@ -50,7 +50,7 @@ Branch: `claude/optimistic-brahmagupta-bivbgu`.
 
 ## Open questions for the user (non-blocking)
 
-1. Discovery fallback model: Opus 5.5 (current) or Sonnet 5.5?
+1. ~~Discovery fallback model: Opus 5.5 or Sonnet 5.5?~~ **Answered 2026-12-16: Sonnet 5.5.** Switched in `config.DISCOVER_LLM_MODEL`.
 2. ~~Retire the six old `*_crawl.py` scripts?~~ **Answered 2026-12-16: retire them.** Done on this branch;
    restore any from git with `git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`.
 3. Allow a few award hosts in the cloud environment for a live end-to-end check, or run it locally?

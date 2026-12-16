@@ -238,14 +238,14 @@ class TestClaudeInTheCommand(DiscoverCliCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(create_of(cls).await_count, 1)
         self.assertIn("[medium] claude: the author link is selected by the CSS selector", out)
-        self.assertIn("Claude (claude-opus-5-5) was asked 1 question:", out)
+        self.assertIn("Claude (claude-sonnet-5-5) was asked 1 question:", out)
         self.assertIn("extract: used: the CSS selector", out)
         self.assertIn("Claude: the byline", out)
         self.assertNotIn("ANTHROPIC_API_KEY", out)
         self.assertNotIn("Low-confidence", out)   # a labelled css rule is medium
         recipe = load_recipe(self.recipes / "award.json")
         self.assertIs(recipe.discovery["llm_used"], True)
-        self.assertEqual(recipe.discovery["llm_model"], "claude-opus-5-5")
+        self.assertEqual(recipe.discovery["llm_model"], "claude-sonnet-5-5")
         cls.return_value.close.assert_awaited()   # the client is closed
 
     def test_no_llm_makes_no_call_and_says_nothing_about_the_key(self):

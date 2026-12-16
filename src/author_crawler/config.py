@@ -83,5 +83,5 @@ LLM_CONCURRENCY = 10       # simultaneous API calls
 LLM_TOKEN_LIMIT = 60_000   # tiktoken tokens. Truncation cuts the bottom, where contact pages are appended, so keep it high; Claude counts ~30% more than tiktoken, and the price step is at 100K Claude tokens.
 
 # Scraper discovery (stage 3): Claude labels links where the DOM cannot decide; at most 2 calls per `discover` run
-DISCOVER_LLM_MODEL  = "claude-opus-5-5"   # a few calls per award site, so the stronger model is cheap enough; wrong labels cost more than tokens
+DISCOVER_LLM_MODEL  = "claude-sonnet-5-5" # a few calls per award site; the user's choice (Dec 2026), cheaper than Opus 5.5
 DISCOVER_LLM_EFFORT = "high"              # always adaptive thinking on this model; effort is the only dial

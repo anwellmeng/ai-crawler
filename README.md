@@ -229,7 +229,7 @@ LLM_TOKEN_LIMIT   = 60_000    # longer Markdown is cut at the bottom before send
 
 # Scraper discovery (`discover`)
 RECIPES_DIR         = PROJECT_ROOT / "recipes"  # where recipes are read and written
-DISCOVER_LLM_MODEL  = "claude-opus-5-5"         # asked only where the page can't tell which link is the author's
+DISCOVER_LLM_MODEL  = "claude-sonnet-5-5"       # asked only where the page can't tell which link is the author's
 DISCOVER_LLM_EFFORT = "high"
 ```
 

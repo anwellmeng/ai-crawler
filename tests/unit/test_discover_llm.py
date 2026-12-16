@@ -103,9 +103,9 @@ class TestExtractQuestion(LLMCase):
         result, _ = self.discover(site, fake_anthropic(side_effect=label_authors()))
         d = result.recipe["discovery"]
         self.assertIs(d["llm_used"], True)
-        self.assertEqual(d["llm_model"], "claude-opus-5-5")
+        self.assertEqual(d["llm_model"], "claude-sonnet-5-5")
         (q,) = d["llm_questions"]
-        self.assertEqual((q["kind"], q["model"]), ("extract", "claude-opus-5-5"))
+        self.assertEqual((q["kind"], q["model"]), ("extract", "claude-sonnet-5-5"))
         self.assertTrue(q["outcome"].startswith("used: the CSS selector"))
         self.assertEqual(q["reason"], "The byline links to the author's own domain.")
         self.assertEqual(len(q["answer"]), 5)
@@ -118,7 +118,7 @@ class TestExtractQuestion(LLMCase):
         self.discover(sites.byline_site(), cls)
         kwargs = create_of(cls).call_args.kwargs
         self.assertEqual(set(kwargs), {"model", "max_tokens", "betas", "fallbacks", "system", "messages", "output_config"})
-        self.assertEqual(kwargs["model"], "claude-opus-5-5")
+        self.assertEqual(kwargs["model"], "claude-sonnet-5-5")
         self.assertEqual(kwargs["model"], config.DISCOVER_LLM_MODEL)
         self.assertEqual(kwargs["max_tokens"], 16000)
         self.assertEqual(kwargs["betas"], ["server-side-fallback-2026-07-01"])
@@ -418,7 +418,7 @@ class TestStructureQuestion(LLMCase):
         self.discover(home_site(), cls)
         kwargs = create_of(cls).call_args.kwargs
         self.assertEqual(kwargs["output_config"]["format"]["schema"], llm.STRUCTURE_SCHEMA)
-        self.assertEqual(kwargs["model"], "claude-opus-5-5")
+        self.assertEqual(kwargs["model"], "claude-sonnet-5-5")
         evidence = evidence_of(kwargs)
         self.assertEqual(evidence["page_url"], f"{HOST}/")
         self.assertEqual(evidence["title"], "The Award")

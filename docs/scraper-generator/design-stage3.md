@@ -30,6 +30,7 @@ At most 2 Claude calls per `discover` run (one per kind). Report every call in F
   output_config={"effort": config.DISCOVER_LLM_EFFORT, "format": {"type": "json_schema", "schema": ...}})`.
   `DISCOVER_LLM_MODEL = "claude-opus-5-5"`, `DISCOVER_LLM_EFFORT = "high"` in config.py.
   No `thinking` param (Opus 5.5 is always adaptive), no temperature/top_p/top_k.
+As built (2026-12-16): the model was switched to `claude-sonnet-5-5` at the user's request. The request is unchanged: Sonnet 5.5 also runs adaptive thinking when `thinking` is omitted, takes effort "high", and accepts the server-side fallback beta with `fallbacks="default"`.
 - Retries: same policy as analyze (`_RETRYABLE`, `_SPEND_LIMIT`, `_retry_delay`; import them, don't copy).
   401/402/404/spend limit → stop asking, report the error in Findings; never crash discovery.
 - Reply: reuse `analyze._reply_text` (refusal / max_tokens / empty → ValueError → treated as "no answer").
