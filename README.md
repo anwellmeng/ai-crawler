@@ -40,7 +40,7 @@ ANTHROPIC_API_KEY=your_key_here
 
 **4. Prepare your input CSV:**
 
-Create `data/inputs/authors.csv` with one URL per row in the first column. A header row is optional — the pipeline detects and skips it automatically. An optional second column can hold the page you found the author on (an award's winner page); it is carried through to the export.
+Create `data/inputs/authors.csv` with one URL per row in the first column. An Excel `.xlsx` file works too (first sheet only), passed with `--input`. If the first column has no links, the column headed `url` or `website` is used, or else the only column with links; when that isn't clear, nothing is ingested. A header row is optional — the pipeline detects and skips it automatically. An optional second column can hold the page you found the author on (an award's winner page); it is carried through to the export.
 
 Before anything is crawled, the list is cleaned: different spellings of one address count once (also against earlier lists), bookstore and social media links are skipped, and cells that aren't exactly one web address are listed on screen. An export file is refused as input.
 
@@ -66,11 +66,28 @@ python3 -m author_crawler run
 python3 -m author_crawler status
 ```
 
-The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. To include every site from all past runs, add `--all`:
+The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. A `rep` address from a link that isn't a homepage (often a book page on a publisher's site) has `publisher_possible` = `yes`; it stays in the list, so filter on that column to leave them out. An address that an earlier list already exported is marked with the date in `exported_before`.
+
+**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses are left out of both output files. If the file can't be read, nothing is exported.
+
+To include every site from all past runs, add `--all`:
 
 ```bash
 python3 -m author_crawler run --all
 ```
+
+---
+
+## Desktop app (in progress)
+
+A Mac app around the same pipeline is being built; for now it only opens a test window. To build it, on a Mac and in a clean virtual environment:
+
+```bash
+pip install -e ".[app,build]" -c packaging/constraints.txt
+pyinstaller packaging/author_crawler.spec --noconfirm
+```
+
+The app lands in `dist/`. On first launch it downloads its browser (about 300 MB on disk).
 
 ---
 

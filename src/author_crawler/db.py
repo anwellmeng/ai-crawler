@@ -1,8 +1,9 @@
 """
 Thin SQLite layer.
 
-All pipeline state lives in a single `authors` table.  Every stage
+All pipeline state lives in the `authors` table.  Every stage
 reads the status columns it cares about and writes only its own.
+The `exported` table is export's history of the addresses it has listed.
 """
 
 from __future__ import annotations
@@ -80,6 +81,14 @@ def init_db() -> None:
 
                 created_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        # Kept by a plain `reset`: what was mailed stays mailed.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS exported (
+                address           TEXT PRIMARY KEY,  -- lowercased
+                batch_id          INTEGER,           -- batch that first exported it
+                first_exported_at TEXT
             )
         """)
         # Migrate older databases: add any missing column, and fold pre-batch rows
