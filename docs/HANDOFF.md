@@ -3,7 +3,7 @@
 Progress notes for whoever continues this work (for example a cloud session). Delete this file
 when the app ships. How the code works today is in `CLAUDE.md`; later ideas are in `docs/ROADMAP.md`.
 
-**Last updated:** 2026-12-16, branch `feature/app-packaging-proof`.
+**Last updated:** 2026-12-16, branch `feature/app-window` (step 3).
 
 ## Goal
 Two non-technical people download an app, choose a CSV of author sites, press Start and get the
@@ -18,9 +18,9 @@ only scrapes and extracts.
 3. **Build the window.** Run (choose a list, progress, Stop), Results (filter by status, save the
    CSV), Settings (API key, kept in the system keychain). Plain-language errors for a bad key, no
    internet or no credit. Warn before quitting mid-run; keep the computer awake during one.
-4. **Mac download.** A public `.dmg` on GitHub Releases, Apple silicon first. Intel needs its own
-   build; the owner will find out whether one is needed. No paid Apple signing for now.
-5. **Windows download.** Built on GitHub's Windows machines, unsigned, tried on a real Windows PC.
+
+The current plan ends at step 3. The Mac and Windows downloads (formerly steps 4 and 5) are under
+future plans in `docs/ROADMAP.md`.
 
 Design: `pywebview` window, same Python code underneath, the terminal commands keep working. Data
 goes in the per-user app folder. Each person enters their own API key; no key ships with the app.
@@ -90,9 +90,21 @@ export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` desc
 those addresses are recorded in `exported` even if nothing is sent. A later batch then marks them
 `exported before` (a note only; nobody is removed). Should a stopped run count? Behaviour unchanged.
 
+## Step 3: in progress, branch `feature/app-window` (off main)
+Steps 1 and 2 are merged. PR #14 (stopped runs are not recorded as exported) may still be open:
+merge `main` into this branch once it lands. Design, decided:
+
+- **Two parts, each pushed when reviewed:** (A) the Python behind the window, testable without a
+  window; (B) the page itself, the window wiring and the packaging changes.
+- **API key:** `keyring` (system keychain), never a file; put into the environment before a run.
+- **Page:** local HTML/CSS/JS shipped in the package. Scraped text is shown as text, never as HTML.
+- **Keep awake:** `caffeinate` on Mac while a run is going. **Quit mid-run:** ask, then stop the run
+  so its CSV is written.
+- **At start:** `init_db()`, `stop_orphaned_runs()`, and the browser check/download.
+
 ## Next
-1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.
-2. Finish, review and test step 2, then open its PR. Then step 3.
+1. Part A, then part B, then check the real window and a packaged build on a Mac.
+2. Open the step 3 PR into main.
 
 A cloud session has no `data/`, no `.env` and no Mac. It can write step 2 and its tests (they use
 fakes, no network or key), but can't build the Mac app or run real lists.

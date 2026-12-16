@@ -14,6 +14,8 @@ Run each recipe in `recipes/` with `scrape NAME --sample 5`, then in full. They 
 
 ## Future features (not now)
 
+- **Mac download of the app** (was step 4 of the app plan). A public `.dmg` on GitHub Releases with no key or contact data inside, Apple silicon first; Intel needs its own build. No paid Apple signing, so each user approves the app in System Settings.
+- **Windows download** (was step 5). Built on GitHub's Windows machines, unsigned, and tried on a real Windows PC. A windowed build has no stdout, so `--self-check` needs another way to report there.
 - **OpenRouter as a second fallback provider**, for when the Claude API is down or out of credit. Provider code in `analyze.py` is confined to `make_client()`, `build_request()`, `_create_with_retry()` and `_reply_text()`.
 - `robots.txt` and a per-host delay.
 - Upgrade `playwright` (and its Chromium 140) after comparing block rates on real sites.
