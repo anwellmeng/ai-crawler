@@ -167,3 +167,55 @@ yields EXACTLY the expected author URLs, and the expected rule types:
 - caching: no URL fetched twice during discover + sample.
 - CLI: writes the recipe file, refuses overwrite without --force, --report-only writes nothing, exit codes.
 Plus focused unit tests for signature building, url_template, pagination detection a–e, year detection.
+
+## As built (deviations and additions)
+
+Implemented in `scrapers/discover.py`; fake sites in `tests/sites.py`. Where the spec was ambiguous the more conservative
+reading was taken. Differences:
+
+- **Unsettled steps**: "structure", "extract", "budget" as specified, plus "fetch" (start page unfetchable) and
+  "recipe" (a proposed recipe failed `load_recipe`; a bug, reported instead of crashing). Candidate dict shapes
+  (`kind` key): `page_links` (extract: `page`, `links[{url,text,label,signature}]`, one per sampled page), `group`
+  (structure: `signature, template, size, in_chrome, examples, reason`), `budget` (`fetched, max_fetches`), `error` (`reason`).
+- **Conflicting evidence stops discovery**: if sampled pages look like detail pages (one outside link each) AND hold a
+  new list of internal item links, the result is Unsettled("structure") instead of choosing.
+- **Many-case guard**: an outside-link group on a listing page is "author links" only after a chrome probe (up to two
+  nav pages are fetched; outside links found there are chrome), and a strictly larger internal item group wins over it.
+  For sampled pages (category pages of author links) the bar is 5 distinct sites, not 3, because a detail page may
+  legitimately list three outside links.
+- **Sample-level chrome**: besides outside links on >= 2 samples, internal links on the parent page or on >= 2 samples
+  are not counted as "deeper items" (nav menus built from plain `div`s).
+- **`header`/`footer` inside an `article`** are not chrome regions (article headers hold the title link).
+- **url_template** keeps the last segment and appends the parameter names when the URL has a query
+  (`/product?id`), otherwise `/product?id=5` and `/about` would share `/*`.
+- **Offset pagination with extra params** (`limit=100`) sets `first_bare: false`, so page 0 is also asked with the
+  extras (`offset=0&limit=100`); the bare URL may use a different default page size.
+- **Arrow-only "next" links** (`›`, `»`) become a `css` rule on the link's signature, never `link_text` (their
+  normalised text is empty and would match every image link). The `next` rule is also run on page 2 and must not lead back.
+- **Years that are not consecutive** (sibling links 2024, 2022) are written as `{"values": [...]}`, not a range.
+  The extreme sibling years are fetched and shape-checked; one that fails is dropped. Ordinal var name: `edition`.
+- **Follow/many rules** also try the `scope` of the group's lowest classed common ancestor, and a variant with
+  the chrome links in `exclude_urls`.
+- **Findings**: steps used are "fetcher", "layer N", "layer N pagination", "extract", "extract pagination",
+  "seeds", "verify".
+- **0-row sample**: the CLI does not write a recipe that found nothing (it exits 1); the Discovery still holds it.
+- **engine.ordinal** is now public (`_ordinal` kept as an alias); tested in test_engine.py.
+- **CLI**: `--report-only` never writes, even over an existing file; the overwrite check happens before any fetch.
+
+### As built, round 2 (precision and chrome)
+
+- **One outside link per page does not say whose it is.** `derive_extract` (public) accepts, without asking:
+  a `link_text` or `label` rule whose normalised value is in `AUTHOR_LINK_WORDS` (high; medium when pages also
+  link to other sites), and, single-candidate pages only, a `css` rule whose signature contains one of
+  `AUTHOR_CLASS_HINTS` ("author", "byline", "website", "homepage"; medium). A feature (text, label, signature)
+  containing a `NON_AUTHOR_WORDS` word ("publisher", "press", "imprint", "buy", ...) is never used. Anything else is
+  `Unsettled("extract")`, no recipe. `first_external` is no longer produced by discovery (the engine keeps the type).
+- **`Unsettled("extract")` candidates** now carry `"single": true|false` on every `page_links` entry: true when each
+  sampled page has exactly one outside candidate site, false when some page has two or more.
+- **`derive_extract(..., labelled=True)`** is for stage 3: `cands` are exactly the links Claude labelled as the
+  author's. Any link_text/label/css rule that selects exactly them is accepted (the NON_AUTHOR filter still applies),
+  and the last resort is `{"type": "url", "exclude_urls": chrome}` (low), so the engine skips pages that grow a second site.
+- **Chrome among samples** (`sample_chrome`): an outside link is chrome only if it is on >= 2 samples and in a chrome
+  region on every one, or on ALL samples (>= 3 samples). An author with several sampled books, or a publisher on two
+  of five pages in the main content, stays a candidate; a sponsor block in the main content of every page is still chrome.
+  (The page-level chrome probe for author-link listings is unchanged.)

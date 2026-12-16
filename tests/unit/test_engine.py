@@ -470,6 +470,10 @@ class TestShippedRecipes(unittest.TestCase):
 
 
 class TestSeeds(unittest.TestCase):
+    def test_public_ordinal_helper(self):
+        self.assertEqual([engine.ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22, 112)],
+                         ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "112th"])
+
     def test_ordinals(self):
         rec = recipe(seeds={"template": "https://award.test/{n}", "vars": {"n": {"range": [1, 24], "format": "ordinal"}}})
         urls = expand_seeds(rec.seeds)

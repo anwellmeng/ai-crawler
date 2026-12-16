@@ -17,6 +17,8 @@ Usage  (python3 -m author_crawler <command>)
   dump-md [url]          Dump one or all authors' markdown to disk
   scrape RECIPE [--output CSV] [--input FILE] [--sample N]
                          Run a scraper recipe (recipes/NAME.json) to build an input CSV
+  discover URL [--name NAME] [--output PATH] [--report-only] [--force] [--samples N] [--browser|--no-browser]
+                         Work out an award site's structure and write a recipe for it (no LLM)
 """
 
 from __future__ import annotations
@@ -428,6 +430,80 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_discovery(result, limit: int = 10) -> None:
+    """The findings, the open questions and the sample rows of a discovery."""
+    print("Findings:")
+    for f in result.findings:
+        print(f"  [{f.confidence}] {f.step}: {f.choice}")
+        print(f"      {f.evidence}")
+    for u in result.unsettled:
+        print(f"Unsettled ({u.step}): {u.question}")
+        for cand in u.candidates[:6]:
+            if cand.get("kind") == "page_links":
+                shown = "; ".join(f"{l['text'] or '(no text)'} -> {l['url']}" for l in cand["links"][:4])
+                print(f"      {cand['page']}: {shown}")
+            elif cand.get("kind") == "group":
+                print(f"      {cand['size']} links like {cand['template']} at {cand['signature']}: {cand['reason']}")
+            else:
+                print(f"      {cand}")
+    sample = result.sample
+    if sample is not None:
+        print(f"Sample: {len(sample.rows)} author URLs from {sample.pages_fetched} pages "
+              f"({len(sample.failed)} failed, {len(sample.no_match)} without a match, {len(sample.ambiguous)} ambiguous)")
+        for author, source in sample.rows[:limit]:
+            print(f"  {author}\t{source}")
+        if len(sample.rows) > limit:
+            print(f"  ... and {len(sample.rows) - limit} more")
+
+
+def cmd_discover(args: argparse.Namespace) -> int:
+    """Work out a recipe for an award site; write it unless --report-only."""
+    import re
+
+    from .scrapers import discover as dsc
+
+    if not re.match(r"https?://[^/\s]+", args.url, re.IGNORECASE):
+        print(f"discover: not an http(s) URL: {args.url}")
+        return 1
+    name = args.name or dsc.derive_name(args.url)
+    target = Path(args.output) if args.output else RECIPES_DIR / f"{name}.json"
+    if not args.report_only and target.exists() and not args.force:
+        print(f"discover: {target} already exists; use --force to overwrite it, --output to write elsewhere, or --report-only")
+        return 1
+    mode = True if args.browser else False if args.no_browser else None
+
+    async def go():
+        fetchers = dsc.make_fetchers(mode)
+        try:
+            return await dsc.discover(args.url, fetchers, name=name, max_samples=args.samples)
+        finally:
+            for fetcher in fetchers.values():
+                await fetcher.close()
+
+    try:
+        result = asyncio.run(go())
+    except (ValueError, OSError) as exc:
+        print(f"discover: {exc}")
+        logging.getLogger(__name__).error("discover %s: %s", args.url, exc)
+        return 1
+    _print_discovery(result)
+    if result.recipe is None:
+        print("No recipe: the structure is not settled by the page alone; nothing written.")
+        return 1
+    if result.sample is None or not result.sample.rows:
+        print("The proposed recipe found no author URLs on the sample; nothing written.")
+        return 1
+    if args.report_only:
+        print(f"Report only: would write {target}")
+        return 0
+    from .scrapers.recipe import load_recipe, save_recipe
+    save_recipe(load_recipe(result.recipe), target)
+    print(f"Wrote recipe to {target}")
+    shown = name if not args.output else str(target)
+    print(f"Run it with: python3 -m author_crawler scrape {shown}")
+    return 0
+
+
 # ── CLI wiring ────────────────────────────────────────────────────────────────
 
 _COMMANDS = {
@@ -442,10 +518,11 @@ _COMMANDS = {
     "debug-analyze":  cmd_debug_analyze,
     "dump-md":        cmd_dump_md,
     "scrape":         cmd_scrape,
+    "discover":       cmd_discover,
 }
 
 # Commands that never touch the database (and so must not create it).
-_NO_DB_COMMANDS = {"scrape"}
+_NO_DB_COMMANDS = {"scrape", "discover"}
 
 
 def _positive_int(value: str) -> int:
@@ -522,6 +599,17 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Dry run: a small slice of the site; prints rows instead of writing")
     scrape.add_argument("--start-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
     scrape.add_argument("--end-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
+
+    disc = sub.add_parser("discover", help="Work out an award site's structure and write a scraper recipe (no LLM)")
+    disc.add_argument("url", help="An award site page that lists the authors or their books")
+    disc.add_argument("--name", default=None, help="Recipe name (default: derived from the host)")
+    disc.add_argument("--output", "-o", metavar="PATH", default=None, help="Recipe file (default: recipes/NAME.json)")
+    disc.add_argument("--report-only", action="store_true", help="Print the report; write nothing")
+    disc.add_argument("--force", action="store_true", help="Overwrite an existing recipe file")
+    disc.add_argument("--samples", type=_positive_int, metavar="N", default=5, help="Pages sampled per decision (default 5)")
+    browser = disc.add_mutually_exclusive_group()
+    browser.add_argument("--browser", action="store_true", help="Use the browser for every page")
+    browser.add_argument("--no-browser", action="store_true", help="Never start a browser")
 
     return parser
 

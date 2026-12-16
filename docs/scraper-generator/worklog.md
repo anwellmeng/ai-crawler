@@ -31,3 +31,5 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
     `url` + exclude_urls so the engine's ambiguity check protects unseen pages.
   - RECALL: an author with several books among the samples had their link treated as chrome. New chrome rule:
     ≥2 samples and in a chrome region wherever seen, or on all samples.
+- Stage 2 round 2: 512 tests pass; adversarial script now gives Unsettled for publisher-only and unlabelled
+  byline sites, and a correct label recipe for the repeated-author site. CLI report checked by hand. Committed.

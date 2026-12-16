@@ -47,9 +47,13 @@ class RunResult:
 
 # ── Seeds ─────────────────────────────────────────────────────────────────────
 
-def _ordinal(n: int) -> str:
+def ordinal(n: int) -> str:
+    """19 -> "19th" (11, 12 and 13 take "th")."""
     suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
     return f"{n}{suffix}"
+
+
+_ordinal = ordinal   # old name
 
 
 def _var_values(var: Var) -> list[str]:
@@ -57,7 +61,7 @@ def _var_values(var: Var) -> list[str]:
         return list(var.values or ())
     first, last = var.range
     step = 1 if last >= first else -1
-    return [_ordinal(n) if var.format == "ordinal" else str(n) for n in range(first, last + step, step)]
+    return [ordinal(n) if var.format == "ordinal" else str(n) for n in range(first, last + step, step)]
 
 
 def expand_seeds(

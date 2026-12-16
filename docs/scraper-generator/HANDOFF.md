@@ -39,8 +39,8 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 
 - [x] Proposal, approach chosen (A, DOM-first)
 - [x] Stage 1 — engine/recipes/scrape — done, reviewed, 409 tests pass
-- [ ] Stage 2 — discovery — **next** (spec: design-stage2.md)
-- [ ] Stage 3 — Claude fallback
+- [x] Stage 2 — discovery — done, reviewed (2 rounds), 512 tests pass
+- [ ] Stage 3 — Claude fallback — **next** (spec: design-stage3.md)
 - [ ] Stage 4 — docs
 - [ ] Final review, push. No PR unless the user asks.
 
