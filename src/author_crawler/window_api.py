@@ -1,0 +1,374 @@
+"""What the app's window can call.
+
+Imports config (through db and runner), so app.py must call setup_environment()
+before importing this module.
+
+pywebview exposes every public attribute of the js_api object to the page and
+runs each call on its own thread. So all state has an underscore name, and every
+public method returns a dict and never raises: a failure is {"error": sentence}.
+The technical detail goes to the log only.
+"""
+
+from __future__ import annotations
+
+import csv
+import functools
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+from collections import Counter
+from pathlib import Path
+
+from . import db, keychain
+from .app import install_browser
+from .awake import keep_awake
+from .runner import Run
+
+logger = logging.getLogger(__name__)
+
+_INPUT_TYPES = (".csv", ".xlsx")
+
+MISSING_KEY = "No API key is set. Add your Anthropic API key in Settings."
+BAD_KEY = "Claude did not accept the API key. Check it in Settings."
+KEY_NOT_ALLOWED = "This API key is not allowed to do that. Check the key in your Anthropic account."
+NO_CREDIT = ("The Anthropic account has no credit left or has reached its spending limit. "
+             "Check billing in your Anthropic account.")
+NO_INTERNET = "Could not reach Claude. Check your internet connection and try again."
+CLAUDE_UNAVAILABLE = "Claude could not be used just now. Try again in a few minutes."
+BROWSER_FAILED = "The browser the app uses could not start. Quit the app, open it again and retry."
+GENERIC = "Something went wrong. The details are in the log file."
+BUSY = "A run is in progress. Stop it or wait for it to finish first."
+
+# Sentences from runner.py and export.py that are already fit to show.
+_PLAIN_STARTS = ("Claude refused the request", "The file has no usable", "Some steps had work",
+                 "The run stopped early")
+_EXPORT_REFUSED = "Nothing was exported."
+
+
+def plain_error(raw: str | None) -> str | None:
+    """A run's stored error as a sentence for someone who is not technical."""
+    if not raw:
+        return None
+    head, refused, tail = raw.partition(_EXPORT_REFUSED)
+    if refused:  # runner appends the do-not-email reason to any earlier error
+        return " ".join(filter(None, [plain_error(head.strip()), refused + tail]))
+    if raw.startswith(_PLAIN_STARTS):
+        return raw
+    text = raw.lower()
+
+    def has(*words):
+        return any(w in text for w in words)
+
+    if has("anthropic_api_key is not set"):
+        return MISSING_KEY
+    if has("headless browser", "browser failed", "browsertype.", "playwright", "browser has been closed"):
+        return BROWSER_FAILED
+    if has("credit balance", "billing", "error code: 402", "spend limit", "spending limit", "usage limit"):
+        return NO_CREDIT
+    if has("error code: 401", "authentication_error", "invalid x-api-key"):
+        return BAD_KEY
+    if has("error code: 403", "permission_error"):
+        return KEY_NOT_ALLOWED
+    if has("connection error", "request timed out"):
+        return NO_INTERNET
+    if has("test call to"):
+        return CLAUDE_UNAVAILABLE
+    return GENERIC
+
+
+class _Refused(Exception):
+    """A request that can't be done; its text is for the user."""
+
+
+def _safe(method):
+    @functools.wraps(method)
+    def call(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except (_Refused, keychain.KeychainError) as exc:
+            return {"error": str(exc)}
+        except Exception:
+            logger.exception("%s failed", method.__name__)
+            return {"error": GENERIC}
+
+    return call
+
+
+def _first(chosen) -> str | None:
+    """pywebview's dialogs return a tuple, a string or None."""
+    if isinstance(chosen, (list, tuple)):
+        chosen = chosen[0] if chosen else None
+    return str(chosen) if chosen else None
+
+
+def _mail_list(path: Path) -> Path:
+    """The mailing list export writes beside a CSV."""
+    return path.with_name(f"{path.stem}-hypermail.csv")
+
+
+def _load_env_file() -> None:
+    """analyze.py loads .env on import. Do that before changing the key, so a
+    later first import can't bring a deleted key back."""
+    from . import analyze  # noqa: F401
+
+
+class Api:
+    def __init__(self, pick_file=lambda: None, pick_save=lambda name: None, *,
+                 install=install_browser, awake=keep_awake):
+        """pick_file() and pick_save(suggested_name) show the file dialogs and
+        return a path, or None if cancelled."""
+        self._pick_file = pick_file
+        self._pick_save = pick_save
+        self._install = install
+        self._awake = awake
+        self._run = Run()
+        self._lock = threading.Lock()  # start, resume and key changes, one at a time
+        self._setup_lock = threading.Lock()
+        self._setup = {"browser": "installing", "percent": None, "error": None}
+        self._setup_thread: threading.Thread | None = None
+        self._logged: set[tuple] = set()
+
+    # ── For app.py, not the page ──────────────────────────────────────────────
+
+    def _startup(self) -> None:
+        """Call once, after setup_environment(). The browser installs in the background."""
+        from .pipeline import _configure_logging
+
+        _configure_logging()
+        with self._setup_lock:
+            if self._setup_thread and self._setup_thread.is_alive():
+                return
+            self._setup = {"browser": "installing", "percent": None, "error": None}
+        try:
+            db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)  # nothing else creates it
+            db.init_db()
+            db.stop_orphaned_runs()
+        except Exception:
+            logger.exception("Could not open the database")
+            self._set_setup(browser="failed",
+                            error="The app's saved data could not be opened. The details are in the log file.")
+            return
+        with self._setup_lock:
+            self._setup_thread = threading.Thread(target=self._install_browser, name="setup", daemon=True)
+            self._setup_thread.start()
+
+    def _set_setup(self, **fields) -> None:
+        with self._setup_lock:
+            self._setup.update(fields)
+
+    def _install_browser(self) -> None:
+        def progress(line: str) -> None:
+            found = re.search(r"(\d{1,3})%", line)
+            if found:
+                self._set_setup(percent=int(found.group(1)))
+
+        try:
+            self._install(progress)
+        except Exception as exc:
+            logger.exception("Browser install failed")
+            offline = any(w in str(exc) for w in ("ENOTFOUND", "EAI_AGAIN", "ECONN", "ETIMEDOUT", "ENETUNREACH"))
+            why = " Check your internet connection." if offline else " The details are in the log file."
+            self._set_setup(browser="failed", error="The browser could not be downloaded." + why)
+        else:
+            self._set_setup(browser="ready", percent=None)
+
+    def _is_busy(self) -> bool:
+        return self._run.busy
+
+    def _shutdown(self, timeout: float = 60.0) -> bool:
+        """Before quitting: stop any run and wait for its CSV. False if it is
+        still going after `timeout` seconds (the next start marks it stopped)."""
+        self._run.stop()
+        self._run.join(timeout)
+        return not self._run.busy
+
+    # ── Startup state ─────────────────────────────────────────────────────────
+
+    @_safe
+    def get_state(self) -> dict:
+        with self._setup_lock:
+            setup = dict(self._setup)
+        return dict(setup, ready=setup["browser"] == "ready", key=self.get_key())
+
+    @_safe
+    def retry_setup(self) -> dict:
+        """After a failed browser install."""
+        with self._setup_lock:
+            failed = self._setup["browser"] == "failed"
+        if failed:
+            self._startup()
+        return self.get_state()
+
+    # ── Runs ──────────────────────────────────────────────────────────────────
+
+    def _translate(self, run_id, raw: str | None) -> str | None:
+        if raw and (run_id, raw) not in self._logged:  # the page polls; log once
+            self._logged.add((run_id, raw))
+            logger.error("Run %s: %s", run_id, raw)
+        return plain_error(raw)
+
+    @_safe
+    def get_status(self) -> dict:
+        state = self._run.snapshot()
+        state["error"] = self._translate(state["run_id"], state["error"])
+        state["busy"] = self._run.busy
+        return state
+
+    def _ready_to_run(self) -> None:
+        with self._setup_lock:
+            if self._setup["browser"] != "ready":
+                raise _Refused(self._setup["error"] or "The app is still getting ready. Try again shortly.")
+        if self._run.busy:
+            raise _Refused(BUSY)
+        _load_env_file()
+        if not keychain.apply_key():
+            raise _Refused(MISSING_KEY)
+
+    def _watch(self) -> None:
+        """Keep the computer awake until the run that just started ends."""
+        def wait():
+            with self._awake():
+                self._run.join()
+
+        threading.Thread(target=wait, name="keep-awake", daemon=True).start()
+
+    @_safe
+    def choose_file(self) -> dict:
+        path = _first(self._pick_file())
+        return {"path": path, "name": Path(path).name if path else None}
+
+    @_safe
+    def start(self, path: str) -> dict:
+        file = Path(str(path or ""))
+        if file.suffix.lower() not in _INPUT_TYPES:
+            raise _Refused("Choose a .csv or .xlsx file.")
+        if not file.is_file():
+            raise _Refused("That file could not be found. Choose it again.")
+        with self._lock:
+            self._ready_to_run()
+            run_id = self._run.start(file)
+            self._watch()
+        return {"run_id": run_id}
+
+    @_safe
+    def stop(self) -> dict:
+        self._run.stop()
+        return {"state": self._run.snapshot()["state"]}
+
+    @_safe
+    def resume(self, run_id: int) -> dict:
+        run_id = int(run_id)
+        with self._lock:
+            row = db.get_run(run_id)
+            if row is None:
+                raise _Refused("That run no longer exists.")
+            if row["state"] not in ("stopped", "failed"):
+                raise _Refused("Only a stopped or failed run can be resumed.")
+            if row["batch_id"] is None:
+                raise _Refused("This run stopped before its list was read. Start it again with the file.")
+            self._ready_to_run()
+            self._run.resume(run_id)
+            self._watch()
+        return {"run_id": run_id}
+
+    @_safe
+    def list_runs(self) -> dict:
+        runs = []
+        for row in db.list_runs():
+            run = {k: row[k] for k in ("id", "file_name", "state", "started_at", "ended_at", "sites",
+                                       "input_tokens", "output_tokens", "cost")}
+            run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
+            run["error"] = self._translate(row["id"], row["error"])
+            run["can_resume"] = row["state"] in ("stopped", "failed") and row["batch_id"] is not None
+            run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
+            runs.append(run)
+        return {"runs": runs}
+
+    # ── Results ───────────────────────────────────────────────────────────────
+
+    def _csv_of(self, run_id: int) -> Path:
+        state = self._run.snapshot()
+        if state["run_id"] == run_id and state["state"] in ("running", "stopping"):
+            raise _Refused("This run is still going. Its results are ready when it ends.")
+        row = db.get_run(run_id)
+        if row is None:
+            raise _Refused("That run no longer exists.")
+        if not row["csv_path"] or not Path(row["csv_path"]).is_file():
+            raise _Refused("This run has no results file.")
+        return Path(row["csv_path"])
+
+    @_safe
+    def results(self, run_id: int, status: str | None = None) -> dict:
+        run_id = int(run_id)
+        with self._csv_of(run_id).open(newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        counts = dict(Counter(r["status"] for r in rows))
+        total = len(rows)
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        return {"run_id": run_id, "rows": rows, "counts": counts, "total": total}
+
+    @_safe
+    def save_results(self, run_id: int, dest_path: str | None = None) -> dict:
+        source = self._csv_of(int(run_id))
+        if not _mail_list(source).is_file():
+            raise _Refused("This run has no mailing list to save.")
+        chosen = dest_path or _first(self._pick_save(f"contacts-{int(run_id)}.csv"))
+        if not chosen:
+            return {"saved": False}
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".csv":
+            dest = dest.with_name(dest.name + ".csv")
+        mail = _mail_list(dest)
+        if dest.parent.resolve() == source.parent.resolve():
+            raise _Refused("Choose a folder outside the app's own data.")
+        try:
+            # First, so a failed copy can't leave an older list to be sent.
+            mail.unlink(missing_ok=True)
+            shutil.copyfile(source, dest)
+            temp = mail.with_name(mail.name + ".tmp")
+            try:
+                shutil.copyfile(_mail_list(source), temp)
+                os.replace(temp, mail)
+            finally:
+                temp.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not save results to %s", dest)
+            raise _Refused("The files could not be saved there. Close them if they are open, "
+                           "or choose another folder.") from None
+        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail)}
+
+    # ── Settings ──────────────────────────────────────────────────────────────
+
+    @_safe
+    def get_key(self) -> dict:
+        _load_env_file()
+        stored = keychain.get_key()
+        key = stored or os.environ.get(keychain.ENV_VAR)
+        return {"set": bool(key), "last4": key[-4:] if key else None,
+                "source": "keychain" if stored else "environment" if key else None}
+
+    @_safe
+    def save_key(self, key: str) -> dict:
+        key = str(key or "").strip()
+        if len(key) < 20 or any(c.isspace() for c in key):  # short: last 4 would give too much away
+            raise _Refused("That does not look like an API key. Paste the whole key.")
+        with self._lock:
+            if self._run.busy:  # each stage reads the key anew
+                raise _Refused(BUSY)
+            _load_env_file()
+            keychain.save_key(key)
+            keychain.apply_key()
+        return self.get_key()
+
+    @_safe
+    def delete_key(self) -> dict:
+        with self._lock:
+            if self._run.busy:
+                raise _Refused(BUSY)
+            _load_env_file()
+            keychain.delete_key()
+        return self.get_key()
