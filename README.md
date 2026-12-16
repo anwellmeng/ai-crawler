@@ -40,7 +40,7 @@ ANTHROPIC_API_KEY=your_key_here
 
 **4. Prepare your input CSV:**
 
-Create `data/inputs/authors.csv` with one URL per row in the first column. A header row is optional — the pipeline detects and skips it automatically. An optional second column can hold the page you found the author on (an award's winner page); it is carried through to the export.
+Create `data/inputs/authors.csv` with one URL per row in the first column. An Excel `.xlsx` file works too (first sheet only), passed with `--input`. If the first column has no links, the column headed `url` or `website` is used, or else the only column with links; when that isn't clear, nothing is ingested. A header row is optional — the pipeline detects and skips it automatically. An optional second column can hold the page you found the author on (an award's winner page); it is carried through to the export.
 
 Before anything is crawled, the list is cleaned: different spellings of one address count once (also against earlier lists), bookstore and social media links are skipped, and cells that aren't exactly one web address are listed on screen. An export file is refused as input.
 
