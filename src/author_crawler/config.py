@@ -15,6 +15,7 @@ OUTPUTS_DIR = DATA_DIR / "outputs"
 LOGS_DIR = _BASE / "logs"
 
 AUTHORS_CSV = INPUTS_DIR / "authors.csv"
+DO_NOT_EMAIL = INPUTS_DIR / "do_not_email.csv"  # export also reads a .txt of this name
 AUTHORS_CONTACTS_CSV = OUTPUTS_DIR / "export.csv"
 DB_PATH = DATA_DIR / "pipeline.db"
 # -------

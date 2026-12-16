@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from author_crawler import db
 from author_crawler import export
+from author_crawler import suppress
 
 
 COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
@@ -262,7 +263,7 @@ class TestExport(unittest.TestCase):
         with target.open() as f:
             self.assertEqual([r["url"] for r in csv.DictReader(f)], ["https://a.test/"])
         self.assertFalse(self.csv_path.exists())
-        self.assertEqual([p.name for p in target.parent.iterdir()], ["one.csv"])
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["one-hypermail.csv", "one.csv"])
 
     def test_an_interrupted_export_leaves_the_old_file_whole(self):
         self._insert("https://a.test/")
@@ -272,6 +273,135 @@ class TestExport(unittest.TestCase):
                 export.export()
         self.assertEqual(self.csv_path.read_text(), "old,file\n")
         self.assertEqual([p.name for p in self.csv_path.parent.iterdir() if p.suffix == ".tmp"], [])
+
+
+class TestMailList(unittest.TestCase):
+    setUp = TestExport.setUp
+    _insert = TestExport._insert
+    _export = TestExport._export
+
+    def _mail(self):
+        with self.csv_path.with_name("hypermail.csv").open(newline="", encoding="utf-8") as f:
+            return list(csv.reader(f))
+
+    def test_one_row_per_sendable_address_author_wins(self):
+        self._insert("https://a.test/", rep_emails="Jane@jane.test; agent@rep.test",
+                     check_emails="doubt@x.test", source_award="award.test")
+        self._insert("https://b.test/", author_emails="jane@jane.test", source_url="https://award.test/w")
+        self._export()
+        self.assertEqual(self._mail(), [
+            ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"],
+            ["jane@jane.test", "author", "", "https://b.test/", "", "https://award.test/w", ""],
+            ["agent@rep.test", "rep", "", "https://a.test/", "award.test", "", ""],
+        ])
+
+    def test_dead_domain_is_left_out(self):
+        self._insert(author_emails="a@dead.test")
+        with patch.object(export, "check_domains", return_value={"dead.test": "no such domain"}), \
+             redirect_stdout(StringIO()):
+            export.export()
+        self.assertEqual(len(self._mail()), 1)
+
+    def test_old_list_never_survives(self):
+        self.csv_path.with_name("hypermail.csv").write_text("email\nold@x.test\n")
+        with redirect_stdout(StringIO()):
+            export.export()  # empty database
+        self.assertEqual(len(self._mail()), 1)
+
+
+class TestMailListWithRepeats(unittest.TestCase):
+    """The mailing list, the do-not-email list and one-address-one-send together."""
+
+    setUp = TestExport.setUp
+    _insert = TestExport._insert
+    _export = TestExport._export
+    _mail = TestMailList._mail
+
+    def _list(self, text):
+        path = Path(self._tmp.name) / "do_not_email.csv"
+        path.write_text(text)
+        p = patch.object(suppress, "DO_NOT_EMAIL", path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_listed_address_is_removed_before_repeats_are_counted(self):
+        self._list("no@pub.test\n")
+        self._insert("https://a.test/", author_emails="no@pub.test; yes@pub.test")
+        self._insert("https://b.test/", author_emails="no@pub.test")
+        self._insert("https://c.test/", author_emails="no@pub.test; yes@pub.test")
+        a, b, c = self._export()
+        self.assertEqual((a["status"], a["author_emails"]), ("ok", "yes@pub.test"))
+        for row in (b, c):
+            self.assertIn("on your do-not-email list: no@pub.test", row["note"])
+        self.assertEqual(b["status"], "do not email")
+        self.assertNotIn("already listed", b["note"])
+        # Something was listed and something repeated: the list is the reason given.
+        self.assertEqual(c["status"], "do not email")
+        self.assertIn("email already listed for https://a.test/", c["note"])
+        self.assertEqual([line[0] for line in self._mail()[1:]], ["yes@pub.test"])
+
+    def test_a_dropped_homepage_repeat_still_clears_the_publisher_flag(self):
+        self._insert("https://pub.test/books/1", rep_emails="pr@pub.test")
+        self._insert("https://jane.test/", rep_emails="pr@pub.test")
+        first, second = self._export()
+        self.assertEqual((second["status"], second["rep_emails"]), ("repeat", ""))
+        self.assertEqual(self._mail()[1][:4], ["pr@pub.test", "rep", "", "https://pub.test/books/1"])
+
+    def test_a_later_author_row_still_wins_in_the_mailing_list(self):
+        self._insert("https://a.test/", rep_emails="jane@jane.test")
+        self._insert("https://b.test/", author_emails="jane@jane.test")
+        self._export()
+        self.assertEqual(self._mail()[1][:4], ["jane@jane.test", "author", "", "https://b.test/"])
+
+    def test_exported_before_is_noted_on_the_deduplicated_row_only(self):
+        self._insert("https://old.test/", author_emails="x@pub.test", batch_id=1)
+        self._export()
+        self._insert("https://a.test/", author_emails="x@pub.test", batch_id=2)
+        self._insert("https://b.test/", author_emails="x@pub.test", batch_id=2)
+        a, b = self._export()
+        self.assertIn("exported before: x@pub.test", a["note"])
+        self.assertNotIn("exported before", b["note"])
+        self.assertTrue(self._mail()[1][-1])
+
+    def test_a_custom_out_path_gets_its_own_mailing_list(self):
+        self._insert(author_emails="a@pub.test")
+        default = self.csv_path.with_name("hypermail.csv")
+        default.write_text("untouched")
+        target = Path(self._tmp.name) / "runs" / "run-1.csv"
+        with redirect_stdout(StringIO()):
+            self.assertEqual(export.export(batch_id=1, out_path=target), 0)
+        with target.with_name("run-1-hypermail.csv").open(newline="") as f:
+            self.assertEqual([line[0] for line in csv.reader(f)], ["email", "a@pub.test"])
+        self.assertEqual(default.read_text(), "untouched")
+
+    def test_a_bad_list_removes_only_the_target_csv(self):
+        self._insert(author_emails="a@pub.test")
+        self._export()
+        target = Path(self._tmp.name) / "run-1.csv"
+        target.write_text("old")
+        self._list("no address here\n")
+        with redirect_stdout(StringIO()):
+            self.assertEqual(export.export(batch_id=1, out_path=target), 1)
+        self.assertFalse(target.exists())
+        self.assertTrue(self.csv_path.exists())
+        with target.with_name("run-1-hypermail.csv").open(newline="") as f:
+            self.assertEqual(len(list(csv.reader(f))), 1)
+
+    def test_nothing_is_recorded_as_exported_if_a_file_could_not_be_written(self):
+        self._insert(author_emails="a@pub.test")
+        real = export._replace_file
+
+        def fail_on_full_list(path, header, lines):
+            if path.name == "hypermail.csv" and lines:
+                raise OSError("disk full")
+            real(path, header, lines)
+
+        with patch.object(export, "_replace_file", fail_on_full_list), \
+             self.assertRaises(OSError), redirect_stdout(StringIO()):
+            export.export()
+        with db.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM exported").fetchone()[0], 0)
+        self.assertEqual(len(self._mail()), 1)
 
 
 class TestDumpMarkdown(unittest.TestCase):

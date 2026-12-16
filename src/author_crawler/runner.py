@@ -299,7 +299,8 @@ class Run:
                     on_progress=on_progress, on_batch=on_batch, usage=usage)
                 exported = known["stage"] == "export"
                 if rc != 0:
-                    state, error = "failed", self._explain(rc, known["stage"])
+                    refused = self._list_problem() if exported else None
+                    state, error = "failed", refused or self._explain(rc, known["stage"])
         except asyncio.CancelledError:
             state = "stopped"
         except Exception as exc:
@@ -310,7 +311,9 @@ class Run:
         if not exported and known["batch_id"] is not None:
             try:
                 from .export import export
-                await _in_thread(export, batch_id=known["batch_id"], out_path=out_path)
+                if await _in_thread(export, batch_id=known["batch_id"], out_path=out_path) != 0:
+                    # No CSV, also after a stop or another failure: say why.
+                    error = " ".join(filter(None, [error, self._list_problem()])) or None
             except asyncio.CancelledError:  # stop() during this export; it has finished
                 pass
             except Exception:
@@ -321,6 +324,16 @@ class Run:
                       sites=sum(counts.values()), batch_id=known["batch_id"])
         self._set(state=state, error=error, counts=counts,
                   csv_path=str(out_path) if out_path.exists() else None)
+
+    @staticmethod
+    def _list_problem() -> str | None:
+        """Why export refuses to write anything, if the do-not-email list can't be honoured."""
+        from .suppress import load_do_not_email
+        try:
+            load_do_not_email()
+        except ValueError as exc:
+            return f"Nothing was exported. {exc}"
+        return None
 
     @staticmethod
     def _explain(rc: int, stage: str) -> str:

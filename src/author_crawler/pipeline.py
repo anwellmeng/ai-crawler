@@ -368,9 +368,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", metavar="command")
     sub.required = True
 
-    _input_help = "CSV file to ingest (default: data/inputs/authors.csv)"
+    _input_help = "CSV or .xlsx file to ingest (default: data/inputs/authors.csv)"
 
-    ingest_p = sub.add_parser("ingest", help="Load a CSV of author URLs into the database")
+    ingest_p = sub.add_parser("ingest", help="Load a list of author URLs into the database")
     ingest_p.add_argument("--input", "-i", metavar="FILE", default=None, help=_input_help)
 
     _all_help = "Export every analyzed row, not just the most recent ingestion"

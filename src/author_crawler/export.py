@@ -6,6 +6,11 @@ Two responsibilities:
                   happened to it, so nothing silently disappears.
                   Defaults to the most recent ingestion (latest batch_id);
                   pass all_batches=True to export every site.
+                  Also writes hypermail.csv next to it: the mailing list, one
+                  row per sendable address. An export to another file (the
+                  app's runs) gets <name>-hypermail.csv beside that file.
+                  Addresses on the do-not-email list are left out of both, and
+                  ones an earlier batch exported are marked (see suppress.py).
 2. dump_markdown() — write markdown from the DB back to disk for inspection.
 
 The CSV is always written fresh (not appended) so re-running export
@@ -18,6 +23,7 @@ Each row gets a status that says what to do with it:
   check by hand  a person should look: unverified emails, failed or odd pages
   nothing found  the page was read and has no contact info
   repeat         its only address is already listed on an earlier row (see _drop_repeats)
+  do not email   nothing left to send, and an address found here is on the do-not-email list
 """
 
 from __future__ import annotations
@@ -33,13 +39,15 @@ from urllib.parse import urlsplit
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
 from .db import get_conn
 from .mail import check_domains
+from .suppress import exported_before, is_listed, load_do_not_email, record_exported
 from .utils import is_blocked_url, site
 
 logger = logging.getLogger(__name__)
 
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
-_STATUSES = ["ok", "form only", "check by hand", "nothing found", "repeat"]
+_STATUSES = ["ok", "form only", "check by hand", "nothing found", "repeat", "do not email"]
+_MAIL_COLUMNS = ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"]
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
@@ -106,6 +114,24 @@ def _move_dead(row, problems: dict[str, str]) -> tuple[dict, dict[str, str]]:
     return row, dead
 
 
+def _remove_listed(row, entries: set[str]) -> tuple[dict, list[str]]:
+    """The row without the addresses on the do-not-email list, and those
+    addresses. Nothing is changed in the database."""
+    row = dict(row)
+    listed: list[str] = []
+    for column in ("author_emails", "rep_emails", "check_emails"):
+        if not row[column]:
+            continue  # keep NULL apart from ""
+        kept = []
+        for address in _split(row[column]):
+            if is_listed(address, entries):
+                listed.append(address)
+            else:
+                kept.append(address)
+        row[column] = "; ".join(kept)
+    return row, list(dict.fromkeys(listed))
+
+
 def _drop_repeats(row: dict, seen: dict[str, str]) -> tuple[dict, list[str]]:
     """One address, one send: the address stays sendable only on the first row
     that lists it. `seen` maps each address (lowercase) to that row's URL and is
@@ -129,12 +155,14 @@ def _drop_repeats(row: dict, seen: dict[str, str]) -> tuple[dict, list[str]]:
     return row, first_urls
 
 
-def _status(row, links: str) -> str:
+def _status(row, links: str, listed: list[str]) -> str:
     """First matching rule wins. See the module docstring for the meanings."""
     if row["author_emails"] or row["rep_emails"]:
         return "ok"
     if row["check_emails"]:
         return "check by hand"
+    if listed:
+        return "do not email"
     if row["crawl_status"] != "crawled" or row["analyze_status"] != "done":
         return "check by hand"
     if row["author_emails"] is None:
@@ -146,13 +174,29 @@ def _status(row, links: str) -> str:
     return "nothing found"
 
 
-def _note(row, dead: dict[str, str] | None = None, repeats: list[str] = ()) -> str:
+def _inner_page(url: str) -> bool:
+    """Not a homepage: a rep address found from there may be a publisher's or shop's."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return True  # unknown, so flag it
+    return bool(parts.path.strip("/") or parts.query)
+
+
+def _note(row, dead: dict[str, str], listed: list[str], before: list[str],
+          repeats: list[str]) -> str:
     """Short reasons a person might want to know, joined with "; "."""
     notes = []
     if row["author_emails"] or row["rep_emails"] or row["check_emails"]:
         notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
-    notes += [f"{domain}: {reason}" for domain, reason in (dead or {}).items()]
+    notes += [f"{domain}: {reason}" for domain, reason in dead.items()]
+    if listed:
+        notes.append(f"on your do-not-email list: {', '.join(listed)}")
     notes += [f"email already listed for {url}" for url in repeats]
+    if before:
+        notes.append(f"exported before: {', '.join(before)}")
+    if row["rep_emails"] and _inner_page(row["url"]):
+        notes.append("rep_emails from an inner page: may be the publisher's")
     if row["crawl_error"]:
         notes.append(row["crawl_error"])
     if row["analyze_error"]:
@@ -170,15 +214,68 @@ def _note(row, dead: dict[str, str] | None = None, repeats: list[str] = ()) -> s
     return "; ".join(notes)
 
 
+def _replace_file(path: Path, header: list[str], lines: list[list[str]]) -> None:
+    """Write beside the target and then move over it, so an interrupted write
+    leaves the old file whole."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    try:
+        with temp.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
+            writer.writerows(lines)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
+    """One entry per address whatever its case. The first row wins, except that
+    an author address beats an earlier rep one. A rep address is flagged as
+    possibly a publisher's only if no homepage row has it."""
+    inner = _inner_page(row["url"])
+    for kind, column in (("author", "author_emails"), ("rep", "rep_emails")):
+        flag = "yes" if kind == "rep" and inner else ""
+        for address in _split(row[column]):
+            key = address.lower()
+            if key not in recipients or (kind == "author" and recipients[key][1] == "rep"):
+                recipients[key] = [address, kind, flag, row["url"], row["source_award"] or "",
+                                   row["source_url"] or ""]
+            elif kind == "rep" and not inner:
+                recipients[key][2] = ""
+
+
 def export(all_batches: bool = False, batch_id: int | None = None, out_path: Path | None = None) -> int:
-    """Write the CSV. Scope: `batch_id` if given, else every batch with
-    all_batches, else the latest ingestion. out_path defaults to export.csv.
-    The file is written beside the target and then moved over it, so an
-    interrupted export leaves the old file whole."""
-    out_path = Path(out_path) if out_path else AUTHORS_CONTACTS_CSV
+    """Write the CSV and the mailing list. Scope: `batch_id` if given, else every
+    batch with all_batches, else the latest ingestion. out_path defaults to
+    export.csv, with the mailing list in hypermail.csv beside it; with another
+    out_path the list is "<name>-hypermail.csv" beside that file."""
+    if out_path:
+        out_path = Path(out_path)
+        mail_list = out_path.with_name(f"{out_path.stem}-hypermail.csv")
+    else:
+        out_path = AUTHORS_CONTACTS_CSV
+        mail_list = out_path.with_name("hypermail.csv")
+
+    # Emptied first, so that an export that finds nothing or fails part way
+    # can't leave an old list to be sent.
+    _replace_file(mail_list, _MAIL_COLUMNS, [])
+
+    try:
+        do_not_email = load_do_not_email()
+    except ValueError as exc:
+        # An older CSV at this path may still name people who are on the list now.
+        out_path.unlink(missing_ok=True)
+        print(f"Error: {exc}\nNothing was exported.")
+        logger.error("Export refused: %s", exc)
+        return 1
+    if do_not_email is not None:
+        print(f"Do-not-email list: {len(do_not_email)} "
+              f"entr{'y' if len(do_not_email) == 1 else 'ies'} applied.")
+
     query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
                       author_emails, rep_emails, check_emails, contact_links, page_status,
-                      email_pages, source_award, source_url
+                      email_pages, source_award, source_url, batch_id
                FROM authors"""
     params: tuple = ()
     if batch_id is not None:
@@ -196,55 +293,64 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
 
     if not rows:
         print(f"No authors to export ({scope}).")
+        print(f"Mailing list: {mail_list} (0 addresses)")
         return 0
+
+    filtered = [_remove_listed(r, do_not_email or set()) for r in rows]
+    exported_batch = max(r["batch_id"] for r in rows)
+    earlier = exported_before(exported_batch)
 
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
     # stored: a domain can come back or go, so every export looks again.
-    domains = {_domain(a) for r in rows for c in ("author_emails", "rep_emails") for a in _split(r[c])}
+    domains = {_domain(a) for r, _ in filtered for c in ("author_emails", "rep_emails") for a in _split(r[c])}
     problems = check_domains(domains - {""})
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = out_path.with_name(out_path.name + ".tmp")
 
     counts = dict.fromkeys(_STATUSES, 0)
     moved = repeated = 0
     unchecked = False
     seen: dict[str, str] = {}  # address (lowercase) -> the first row's URL that lists it
-    try:
-        with temp.open("w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(_COLUMNS)
-            for original in rows:
-                row, dead = _move_dead(original, problems)
-                moved += len(_split(original["author_emails"]) + _split(original["rep_emails"])) - len(
-                    _split(row["author_emails"]) + _split(row["rep_emails"]))
-                unchecked |= "could not be checked" in dead.values()
-                row, first_urls = _drop_repeats(row, seen)
-                repeated += row.get("dropped", 0)
-                links = _filter_links(row["contact_links"], row["url"])
-                status = _status(row, links)
-                # Only a row that has nothing else to go on is a "repeat".
-                if row.get("dropped") and status == "nothing found":
-                    status = "repeat"
-                counts[status] += 1
-                writer.writerow([
-                    row["url"],
-                    status,
-                    _join(row["author_emails"]),
-                    _join(row["rep_emails"]),
-                    _join(row["check_emails"]),
-                    links,
-                    _note(row, dead, first_urls),
-                    row["source_award"] or "",
-                    row["source_url"] or "",
-                ])
-        os.replace(temp, out_path)
-    finally:
-        temp.unlink(missing_ok=True)
+    recipients: dict[str, list[str]] = {}
+    lines: list[list[str]] = []
+    for original, listed in filtered:
+        row, dead = _move_dead(original, problems)
+        moved += len(_split(original["author_emails"]) + _split(original["rep_emails"])) - len(
+            _split(row["author_emails"]) + _split(row["rep_emails"]))
+        unchecked |= "could not be checked" in dead.values()
+        # Before repeats are dropped: the list has its own one-per-address rules,
+        # which need every row that has the address.
+        _add_recipients(recipients, row)
+        row, first_urls = _drop_repeats(row, seen)
+        repeated += row.get("dropped", 0)
+        links = _filter_links(row["contact_links"], row["url"])
+        status = _status(row, links, listed)
+        # Only a row that has nothing else to go on is a "repeat".
+        if row.get("dropped") and status == "nothing found":
+            status = "repeat"
+        before = [a for a in _split(row["author_emails"]) + _split(row["rep_emails"])
+                  if a.lower() in earlier]
+        counts[status] += 1
+        lines.append([
+            row["url"],
+            status,
+            _join(row["author_emails"]),
+            _join(row["rep_emails"]),
+            _join(row["check_emails"]),
+            links,
+            _note(row, dead, listed, before, first_urls),
+            row["source_award"] or "",
+            row["source_url"] or "",
+        ])
+
+    _replace_file(out_path, _COLUMNS, lines)
+    _replace_file(mail_list, _MAIL_COLUMNS,
+                  [[*entry, earlier.get(key, "")] for key, entry in recipients.items()])
+    # Only now: an address counts as exported once both files hold it.
+    record_exported(list(recipients), exported_batch)
 
     print(f"Exported {len(rows)} row(s) to {out_path} ({scope})")
     for status in _STATUSES:
         print(f"  {status:<14} {counts[status]}")
+    print(f"Mailing list: {mail_list} ({len(recipients)} address{'' if len(recipients) == 1 else 'es'})")
     if moved:
         print(f"{moved} address(es) moved to check_emails: their domain can't take mail.")
     if repeated:

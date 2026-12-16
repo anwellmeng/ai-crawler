@@ -2,11 +2,14 @@ import asyncio
 import csv
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from author_crawler import analyze, crawl, db, export, ingest, runner
+from openpyxl import Workbook
+
+from author_crawler import analyze, crawl, db, export, ingest, runner, suppress
 
 
 async def _none():
@@ -87,6 +90,57 @@ class RunnerTest(unittest.TestCase):
             r.resume(run_id)
             r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "finished")
+
+    def _bad_do_not_email_list(self):
+        path = self.tmp / "do_not_email.csv"
+        path.write_text("no address here\n")
+        p = patch.object(suppress, "DO_NOT_EMAIL", path)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_bad_do_not_email_list_is_named_as_the_failure(self):
+        self.fake_stages()
+        self._bad_do_not_email_list()
+        r = runner.Run()
+        run_id = r.start(self.list)
+        r.join(10)
+        run = db.get_run(run_id)
+        self.assertEqual(run["state"], "failed")
+        self.assertIn("Nothing was exported.", run["error"])
+        self.assertIn("do_not_email.csv", run["error"])
+        self.assertNotIn("none of it succeeded", run["error"])
+        self.assertIsNone(r.snapshot()["csv_path"])
+
+    def test_stopped_run_says_why_there_is_no_csv(self):
+        async def hang():
+            await asyncio.sleep(60)
+
+        self.fake_stages(hang)
+        self._bad_do_not_email_list()
+        r = runner.Run()
+        run_id = r.start(self.list)
+        for _ in range(200):
+            if r.snapshot()["stage"] == "crawl":
+                break
+            time.sleep(0.02)
+        r.stop()
+        r.join(10)
+        run = db.get_run(run_id)
+        self.assertEqual(run["state"], "stopped")
+        self.assertIn("do_not_email.csv", run["error"])
+
+    def test_excel_list_runs(self):
+        self.fake_stages()
+        book = Workbook()
+        for row in (["url"], ["https://a.example.com"], ["https://b.example.com"]):
+            book.active.append(row)
+        path = self.tmp / "list.xlsx"
+        book.save(path)
+        r = runner.Run()
+        run_id = r.start(path)
+        r.join(10)
+        run = db.get_run(run_id)
+        self.assertEqual((run["state"], run["sites"], run["file_name"]), ("finished", 2, "list.xlsx"))
 
     def test_failed_preflight_fails_the_run(self):
         async def bad():
