@@ -17,6 +17,7 @@ dependencies = [
   "beautifulsoup4==4.14.0",
   "requests==2.32.5",
   "dnspython==2.9.2",
+  "openpyxl==3.1.5",
   "chardet<6",  # crawl4ai pulls a newer one, which requests warns about
 ]
 
