@@ -39,3 +39,6 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   authors; request shape checked (opus-5-5, server-side fallback beta, fallbacks "default", effort high,
   json_schema, no thinking/sampling). Committed. For stage 4: the no-key note says "label the links yourself",
   which has no mechanism — reword to "write the recipe by hand".
+- Stage 4 (docs) subagent hit the 5-hour usage limit partway (reset 09:30 UTC); session worker restarted.
+  On resume (10:51 UTC): CLAUDE.md, README, ROADMAP and the pipeline wording fix were done; the
+  new-award-scraper skill was not. Resumed the same subagent to finish it and re-verify doc claims.
