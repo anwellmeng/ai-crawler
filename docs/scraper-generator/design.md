@@ -73,9 +73,16 @@ Stop conditions (all types): fetch fails / HTTP >= 400; the page yields **no new
 Types:
 - `link_text`: `{"text": "author's website", "match": "exact"|"contains"}` — compare normalised anchor text
   (casefold, whitespace collapsed, curly quotes → straight, strip trailing ":" and surrounding punctuation/arrows).
-- `label`: `{"label": "Website"}` — anchors whose preceding text inside the same parent element (text since the
-  previous anchor or start of parent) ends with the label, optional colon, whitespace. Covers
-  `<p>Author: <a>Name</a></p>` and `<div><strong>Website:</strong> <a>..</a></div>`.
+- `label`: `{"label": "Website"}` — the label must be the **whole last field** before the anchor. The text before the
+  anchor (siblings, nearest first, stopping at a sibling that is or contains another anchor) is split into fields at
+  line breaks (`<br>`, block-level elements: p div li dt dd tr td th h1-h6 section article ul ol dl table; inline tags
+  count as nothing) and at `|` `•` `·` `;`. The last non-empty field, normalised like `link_text` (casefold, curly
+  quotes, edge colon/punctuation stripped), must EQUAL the normalised label. So "Publisher: Foo<br>Website: " matches
+  "Website", "Publisher website:" does not (use label "Publisher website" for that), nor does "Co-Author:" match
+  "Author". If only whitespace precedes the anchor in its parent, the search climbs to the parent and reads what
+  precedes that element, up to 3 levels, but never past another anchor. Covers `<p>Author: <a>`,
+  `<strong>Website:</strong> <a>`, `<dt>Website</dt><dd><a>`, `<th>Website</th><td><a>`, `<strong>Website:</strong>
+  <span><a>` and `<p>Website:</p><p><a>`.
 - `css`: `{"selector": "div.pro-details-sku a"}` — matched elements that are `a[href]`, plus `a[href]` inside matches.
 - `wraps_img`: anchors that contain an `<img>`.
 - `url`: all anchors; use with `url_regex` to select by URL shape.
@@ -137,3 +144,10 @@ and `async def close()`; usable as `async with`.
 Reject unknown keys at every level (except inside `discovery`), unknown rule/pagination types, bad regex (compile it),
 bad CSS selector (try `soupsieve.compile`), template/var mismatch, `first_external` used in `follow`, non-http `site`.
 `recipe_to_dict` / `save_recipe(recipe, path)` round-trips (pretty JSON, indent 2, trailing newline).
+
+### extract.pagination (optional; only with `per_page: "many"`)
+`"extract": {"per_page": "many", "rule": ..., "pagination": {...}, "max_pages": 200}`. Same types, validation and
+defaults as layer pagination (`max_pages` default 200). Each extract page is walked like a listing: pages are fetched
+one after another and every page's links are rows, with `source_url` the page they were found on. The walk stops on a
+failed fetch (404/410 after the first page is not reported), on a page with no NEW extract link within this walk
+(sites that repeat their last page), or at `max_pages`; sample mode reads at most 2 pages. Rejected with `"one"`.

@@ -17,3 +17,8 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
     th/td and nested-span layouts missed. New semantics: label must equal the whole last field; ancestor climb ≤ 3.
   - spec gap (mine): extract pages could not paginate (paginated listing of outside author links). Adding
     `extract.pagination`, valid only with per_page "many".
+- Round 2 delivered: label rule now "whole last field" + separators + ancestor climb (≤3), extract pagination
+  (per_page "many" only), one shared `_walk` for layers and extract. 409 tests pass. Orchestrator spot-checked
+  9 label layouts (incl. dt/dd and th/td with a second "Publisher" row, a label far above unrelated text): all correct.
+  Known nit, left: with query pagination a failed first extract page can be counted in both `failed` and `no_match`.
+- Stage 1 committed.

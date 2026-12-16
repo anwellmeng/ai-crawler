@@ -9,6 +9,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 INPUTS_DIR = DATA_DIR / "inputs"
 OUTPUTS_DIR = DATA_DIR / "outputs"
 LOGS_DIR = PROJECT_ROOT / "logs"
+RECIPES_DIR = PROJECT_ROOT / "recipes"  # scraper recipes (committed), run by `scrape`
 
 AUTHORS_CSV = INPUTS_DIR / "authors.csv"
 AUTHORS_CONTACTS_CSV = OUTPUTS_DIR / "export.csv"

@@ -1,0 +1,42 @@
+{
+  "name": "mca_store",
+  "site": "https://store.momschoiceawards.com",
+  "fetcher": "browser",
+  "concurrency": 10,
+  "delay": 0.0,
+  "seeds": {
+    "urls": [
+      "https://store.momschoiceawards.com/category/6"
+    ]
+  },
+  "layers": [
+    {
+      "pagination": {
+        "type": "query",
+        "param": "offset",
+        "start": 0,
+        "step": 100,
+        "extra": {
+          "limit": "100"
+        }
+      },
+      "follow": {
+        "type": "url",
+        "scope": ".product-wrap",
+        "url_regex": "^https://store\\.momschoiceawards\\.com/product/\\d+$"
+      },
+      "max_pages": 200
+    }
+  ],
+  "extract": {
+    "per_page": "one",
+    "rule": {
+      "type": "label",
+      "label": "Website",
+      "scope": ".pro-details-sku"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from mca_store_crawl.py"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "naiwe",
+  "site": "https://news.naiwe.org",
+  "fetcher": "browser",
+  "concurrency": 5,
+  "delay": 0.0,
+  "seeds": {
+    "input": true
+  },
+  "layers": [],
+  "extract": {
+    "per_page": "one",
+    "rule": {
+      "type": "label",
+      "label": "Author",
+      "exclude_regex": "^https?://(?:[^/]*\\.)?naiwe\\.com(?:[/:?#]|$)"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from naiwe_crawl.py"
+  }
+}

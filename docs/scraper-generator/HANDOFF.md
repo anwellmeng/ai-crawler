@@ -38,8 +38,8 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 ## Status
 
 - [x] Proposal, approach chosen (A, DOM-first)
-- [ ] Stage 1 — engine/recipes/scrape — **in progress** (subagent writing; then review + tests + commit)
-- [ ] Stage 2 — discovery
+- [x] Stage 1 — engine/recipes/scrape — done, reviewed, 409 tests pass
+- [ ] Stage 2 — discovery — **next** (spec: design-stage2.md)
 - [ ] Stage 3 — Claude fallback
 - [ ] Stage 4 — docs
 - [ ] Final review, push. No PR unless the user asks.

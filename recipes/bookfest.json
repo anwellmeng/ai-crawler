@@ -1,0 +1,47 @@
+{
+  "name": "bookfest",
+  "site": "https://www.thebookfest.com",
+  "fetcher": "browser",
+  "concurrency": 10,
+  "delay": 0.0,
+  "seeds": {
+    "template": "https://www.thebookfest.com/pavillion/books-{season}-{year}/",
+    "vars": {
+      "season": {
+        "values": [
+          "spring",
+          "fall"
+        ]
+      },
+      "year": {
+        "range": [
+          2026,
+          2020
+        ]
+      }
+    }
+  },
+  "layers": [
+    {
+      "pagination": {
+        "type": "path",
+        "template": "{url}page/{n}/"
+      },
+      "follow": {
+        "type": "wraps_img",
+        "exclude_regex": "^https://www\\.thebookfest\\.com(?:/?$|/(?:pavillion/|programming/|wp-|cdn-cgi/|award-winners|signup|dashboard|bookfest-book-awards|grand-prize-giveaway|critiki-bar))"
+      },
+      "max_pages": 200
+    }
+  ],
+  "extract": {
+    "per_page": "one",
+    "rule": {
+      "type": "link_text",
+      "text": "author's website"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from bookfest_crawl.py"
+  }
+}

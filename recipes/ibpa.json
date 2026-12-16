@@ -1,0 +1,21 @@
+{
+  "name": "ibpa",
+  "site": "https://ibpabookaward.org",
+  "fetcher": "browser",
+  "concurrency": 5,
+  "delay": 0.0,
+  "seeds": {
+    "input": true
+  },
+  "layers": [],
+  "extract": {
+    "per_page": "many",
+    "rule": {
+      "type": "link_text",
+      "text": "click to purchase"
+    }
+  },
+  "discovery": {
+    "note": "hand-written from ibpa_crawl.py"
+  }
+}

@@ -15,6 +15,8 @@ Usage  (python3 -m author_crawler <command>)
   reset --hard [--yes]   Back up, then delete the database
   debug-analyze <url>    Replay LLM call and print raw response
   dump-md [url]          Dump one or all authors' markdown to disk
+  scrape RECIPE [--output CSV] [--input FILE] [--sample N]
+                         Run a scraper recipe (recipes/NAME.json) to build an input CSV
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import db
-from .config import LOGS_DIR
+from .config import INPUTS_DIR, LOGS_DIR, RECIPES_DIR
 from .db import get_conn, init_db
 
 
@@ -381,6 +383,51 @@ def cmd_dump_md(args: argparse.Namespace) -> int:
     return dump_markdown(args.url)
 
 
+def _resolve_recipe(name: str) -> Path:
+    """`name` as a path if such a file exists, else a bare name in RECIPES_DIR."""
+    path = Path(name)
+    if path.is_file() or path.suffix == ".json" or "/" in name or "\\" in name:
+        return path
+    return RECIPES_DIR / f"{name}.json"
+
+
+def cmd_scrape(args: argparse.Namespace) -> int:
+    """Run a recipe and write (or, with --sample, print) its author URLs."""
+    from .scrapers import engine
+    from .scrapers.fetch import FetchError
+    from .scrapers.recipe import RecipeError, load_recipe
+
+    if (args.start_year is None) != (args.end_year is None):
+        print("scrape: --start-year and --end-year go together")
+        return 1
+    try:
+        recipe = load_recipe(_resolve_recipe(args.recipe))
+        if args.input and not recipe.seeds.input:
+            raise engine.EngineError(f"recipe '{recipe.name}' does not read a file: drop --input")
+        input_urls = engine.read_input_urls(args.input) if args.input else None
+        year_range = (args.start_year, args.end_year) if args.start_year is not None else None
+        result = asyncio.run(engine.scrape(
+            recipe, input_urls=input_urls, sample=args.sample, year_range=year_range, progress=print,
+        ))
+    except (RecipeError, engine.EngineError, FetchError, OSError) as exc:
+        print(f"scrape: {exc}")
+        logging.getLogger(__name__).error("scrape %s: %s", args.recipe, exc)
+        return 1
+    for line in engine.summary_lines(result):
+        print(line)
+    if not result.rows:
+        print("No author URLs found; nothing written.")
+        return 1
+    if args.sample and not args.output:
+        for author, source in result.rows:
+            print(f"{author}\t{source}")
+        return 0
+    output = Path(args.output) if args.output else INPUTS_DIR / f"{recipe.name}_authors.csv"
+    engine.write_rows(result.rows, output)
+    print(f"Wrote {len(result.rows)} rows to {output}")
+    return 0
+
+
 # ── CLI wiring ────────────────────────────────────────────────────────────────
 
 _COMMANDS = {
@@ -394,7 +441,11 @@ _COMMANDS = {
     "reset":          cmd_reset,
     "debug-analyze":  cmd_debug_analyze,
     "dump-md":        cmd_dump_md,
+    "scrape":         cmd_scrape,
 }
+
+# Commands that never touch the database (and so must not create it).
+_NO_DB_COMMANDS = {"scrape"}
 
 
 def _positive_int(value: str) -> int:
@@ -461,6 +512,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Author URL to dump (omit to dump all)",
     )
 
+    scrape = sub.add_parser("scrape", help="Run a scraper recipe to build an input CSV of author URLs")
+    scrape.add_argument("recipe", help="Recipe file, or the name of one in recipes/ (e.g. bookfest)")
+    scrape.add_argument("--output", "-o", metavar="CSV", default=None,
+                        help="Output CSV (default: data/inputs/NAME_authors.csv)")
+    scrape.add_argument("--input", "-i", metavar="FILE", default=None,
+                        help="CSV of start URLs, for recipes whose seeds are 'input'")
+    scrape.add_argument("--sample", type=_positive_int, metavar="N", default=None,
+                        help="Dry run: a small slice of the site; prints rows instead of writing")
+    scrape.add_argument("--start-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
+    scrape.add_argument("--end-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
+
     return parser
 
 
@@ -469,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     _configure_logging()
     # reset --hard must not create the database it is about to delete.
-    if not (args.command == "reset" and args.hard):
+    if not (args.command == "reset" and args.hard) and args.command not in _NO_DB_COMMANDS:
         init_db()
     try:
         return _COMMANDS[args.command](args)
