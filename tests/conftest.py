@@ -15,3 +15,11 @@ def _no_dns():
     from author_crawler import export
     with patch.object(export, "check_domains", return_value={}):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _no_do_not_email_list(tmp_path):
+    """No test reads the real do-not-email list."""
+    from author_crawler import suppress
+    with patch.object(suppress, "DO_NOT_EMAIL", tmp_path / "no_list" / "do_not_email.csv"):
+        yield

@@ -8,6 +8,8 @@ Two responsibilities:
                   pass all_batches=True to export every site.
                   Also writes hypermail.csv next to it: the mailing list, one
                   row per sendable address.
+                  Addresses on the do-not-email list are left out of both, and
+                  ones an earlier batch exported are marked (see suppress.py).
 2. dump_markdown() — write markdown from the DB back to disk for inspection.
 
 The CSV is always written fresh (not appended) so re-running export
@@ -19,6 +21,7 @@ Each row gets a status that says what to do with it:
   form only      no email, but a contact form link was found
   check by hand  a person should look: unverified emails, failed or odd pages
   nothing found  the page was read and has no contact info
+  do not email   every address found is on the do-not-email list
 """
 
 from __future__ import annotations
@@ -33,14 +36,15 @@ from urllib.parse import urlsplit
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
 from .db import get_conn
 from .mail import check_domains
+from .suppress import exported_before, is_listed, load_do_not_email, record_exported
 from .utils import is_blocked_url, site
 
 logger = logging.getLogger(__name__)
 
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
-_STATUSES = ["ok", "form only", "check by hand", "nothing found"]
-_MAIL_COLUMNS = ["email", "type", "website", "award", "award_page"]
+_STATUSES = ["ok", "form only", "check by hand", "nothing found", "do not email"]
+_MAIL_COLUMNS = ["email", "type", "website", "award", "award_page", "exported_before"]
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
@@ -107,12 +111,32 @@ def _move_dead(row, problems: dict[str, str]) -> tuple[dict, dict[str, str]]:
     return row, dead
 
 
-def _status(row, links: str) -> str:
+def _remove_listed(row, entries: set[str]) -> tuple[dict, list[str]]:
+    """The row without the addresses on the do-not-email list, and those
+    addresses. Nothing is changed in the database."""
+    row = dict(row)
+    listed: list[str] = []
+    for column in ("author_emails", "rep_emails", "check_emails"):
+        if not row[column]:
+            continue  # keep NULL apart from ""
+        kept = []
+        for address in _split(row[column]):
+            if is_listed(address, entries):
+                listed.append(address)
+            else:
+                kept.append(address)
+        row[column] = "; ".join(kept)
+    return row, list(dict.fromkeys(listed))
+
+
+def _status(row, links: str, listed: list[str]) -> str:
     """First matching rule wins. See the module docstring for the meanings."""
     if row["author_emails"] or row["rep_emails"]:
         return "ok"
     if row["check_emails"]:
         return "check by hand"
+    if listed:
+        return "do not email"
     if row["crawl_status"] != "crawled" or row["analyze_status"] != "done":
         return "check by hand"
     if row["author_emails"] is None:
@@ -124,12 +148,16 @@ def _status(row, links: str) -> str:
     return "nothing found"
 
 
-def _note(row, dead: dict[str, str] | None = None) -> str:
+def _note(row, dead: dict[str, str], listed: list[str], before: list[str]) -> str:
     """Short reasons a person might want to know, joined with "; "."""
     notes = []
     if row["author_emails"] or row["rep_emails"] or row["check_emails"]:
         notes += [f"from {u}" for u in _join(row["email_pages"]).split("; ") if u]
-    notes += [f"{domain}: {reason}" for domain, reason in (dead or {}).items()]
+    notes += [f"{domain}: {reason}" for domain, reason in dead.items()]
+    if listed:
+        notes.append(f"on your do-not-email list: {', '.join(listed)}")
+    if before:
+        notes.append(f"exported before: {', '.join(before)}")
     if row["crawl_error"]:
         notes.append(row["crawl_error"])
     if row["analyze_error"]:
@@ -168,7 +196,7 @@ def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
 def export(all_batches: bool = False) -> int:
     query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
                       author_emails, rep_emails, check_emails, contact_links, page_status,
-                      email_pages, source_award, source_url
+                      email_pages, source_award, source_url, batch_id
                FROM authors"""
     if not all_batches:
         # Scope to the most recent ingestion only.
@@ -182,15 +210,31 @@ def export(all_batches: bool = False) -> int:
     mail_list.parent.mkdir(parents=True, exist_ok=True)
     _write_mail_list(mail_list, [])
 
+    try:
+        do_not_email = load_do_not_email()
+    except ValueError as exc:
+        # An older export.csv may still name people who are on the list now.
+        AUTHORS_CONTACTS_CSV.unlink(missing_ok=True)
+        print(f"Error: {exc}\nNothing was exported.")
+        logger.error("Export refused: %s", exc)
+        return 1
+    if do_not_email is not None:
+        print(f"Do-not-email list: {len(do_not_email)} "
+              f"entr{'y' if len(do_not_email) == 1 else 'ies'} applied.")
+
     scope = "all batches" if all_batches else "latest ingestion"
     if not rows:
         print(f"No authors to export ({scope}).")
         print(f"Mailing list: {mail_list} (0 addresses)")
         return 0
 
+    filtered = [_remove_listed(r, do_not_email or set()) for r in rows]
+    batch_id = max(r["batch_id"] for r in rows)
+    earlier = exported_before(batch_id)
+
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
     # stored: a domain can come back or go, so every export looks again.
-    domains = {_domain(a) for r in rows for c in ("author_emails", "rep_emails") for a in _split(r[c])}
+    domains = {_domain(a) for r, _ in filtered for c in ("author_emails", "rep_emails") for a in _split(r[c])}
     problems = check_domains(domains - {""})
 
     recipients: dict[str, list[str]] = {}
@@ -200,13 +244,15 @@ def export(all_batches: bool = False) -> int:
     with AUTHORS_CONTACTS_CSV.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(_COLUMNS)
-        for original in rows:
+        for original, listed in filtered:
             row, dead = _move_dead(original, problems)
             moved += len(_split(original["author_emails"]) + _split(original["rep_emails"])) - len(
                 _split(row["author_emails"]) + _split(row["rep_emails"]))
             unchecked |= "could not be checked" in dead.values()
             links = _filter_links(row["contact_links"], row["url"])
-            status = _status(row, links)
+            status = _status(row, links, listed)
+            before = [a for a in _split(row["author_emails"]) + _split(row["rep_emails"])
+                      if a.lower() in earlier]
             counts[status] += 1
             _add_recipients(recipients, row)
             writer.writerow([
@@ -216,12 +262,13 @@ def export(all_batches: bool = False) -> int:
                 _join(row["rep_emails"]),
                 _join(row["check_emails"]),
                 links,
-                _note(row, dead),
+                _note(row, dead, listed, before),
                 row["source_award"] or "",
                 row["source_url"] or "",
             ])
 
-    _write_mail_list(mail_list, list(recipients.values()))
+    _write_mail_list(mail_list, [[*entry, earlier.get(key, "")] for key, entry in recipients.items()])
+    record_exported(list(recipients), batch_id)
 
     print(f"Exported {len(rows)} row(s) to {AUTHORS_CONTACTS_CSV} ({scope})")
     for status in _STATUSES:

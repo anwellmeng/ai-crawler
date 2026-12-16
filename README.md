@@ -66,7 +66,11 @@ python3 -m author_crawler run
 python3 -m author_crawler status
 ```
 
-The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. To include every site from all past runs, add `--all`:
+The output CSV is written to `data/outputs/export.csv` when the pipeline finishes. By default it contains only the sites from your **most recent ingestion** — the URLs in the input file you just ran. `export` also writes `data/outputs/hypermail.csv`, the mailing list: one row per safe-to-send address with its type (`author` or `rep`), website and award, each address once. An address that an earlier list already exported is marked with the date in `exported_before`.
+
+**Do-not-email list:** put the addresses to leave out in `data/inputs/do_not_email.csv` (or `.txt`). Every address anywhere in the file counts, so an old `export.csv` works as it is, and `@example.com` blocks a whole domain (a bare `example.com` does nothing). Listed addresses are left out of both output files. If the file can't be read, nothing is exported.
+
+To include every site from all past runs, add `--all`:
 
 ```bash
 python3 -m author_crawler run --all
