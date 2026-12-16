@@ -33,3 +33,9 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
     ≥2 samples and in a chrome region wherever seen, or on all samples.
 - Stage 2 round 2: 512 tests pass; adversarial script now gives Unsettled for publisher-only and unlabelled
   byline sites, and a correct label recipe for the repeated-author site. CLI report checked by hand. Committed.
+- Stage 3 delivered (discover_llm.py, asker seam in discover.py, CLI --no-llm): 565 → 566 tests after one review
+  fix (labelled `url` last resort reported "low", caution line in the CLI). Orchestrator ran discover end to end
+  on the byline site with a fake Claude: css rule p.byline derived from labels, verified on 5/5 samples, exact
+  authors; request shape checked (opus-5-5, server-side fallback beta, fallbacks "default", effort high,
+  json_schema, no thinking/sampling). Committed. For stage 4: the no-key note says "label the links yourself",
+  which has no mechanism — reword to "write the recipe by hand".

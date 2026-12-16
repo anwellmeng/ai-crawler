@@ -1,9 +1,11 @@
 """DOM-first discovery: one award-site URL in, a verified recipe (or a named open question) out.
 
-No LLM is involved. Discovery reads fetched pages, proposes a structure and
-accepts it only when it is verified on fetched pages. When the DOM cannot settle
-a decision it says so with an `Unsettled` result and writes no recipe; stage 3
-hands exactly those results to Claude.
+Discovery reads fetched pages, proposes a structure and accepts it only when it is
+verified on fetched pages. When the DOM cannot settle a decision it says so with an
+`Unsettled` result and writes no recipe. Only if the caller passes an `Asker`
+(discover_llm.LLMAsker) are the "extract" and "structure" questions put to Claude, once
+each: Claude only labels links; the rule is still derived and verified here, so the
+DOM-only behaviour is unchanged without an asker.
 
 A wrong author URL is worse than a missed one, so every heuristic here prefers
 to give up rather than guess. See docs/scraper-generator/design-stage2.md.
@@ -16,9 +18,9 @@ import logging
 import math
 import re
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
@@ -66,6 +68,10 @@ RULE_STRAY = 0.1
 FEATURES_PER_TYPE = 6
 DISCOVER_CONCURRENCY = 3
 DISCOVER_DELAY = 0.25
+CONTEXT_CHARS = 150      # text around an outside link, for Claude's evidence
+ASK_MAX_PAGES = 5        # sample pages sent to Claude in one question
+ASK_MAX_LINKS = 20       # candidate links per page sent to Claude
+ASK_MAX_STRUCTURE_LINKS = 60   # internal links of the start page sent to Claude
 
 
 # ── Result types ──────────────────────────────────────────────────────────────
@@ -84,7 +90,7 @@ class Unsettled:
     """A decision the DOM could not make (stage 3 hands these to Claude).
 
     `candidates` is a list of dicts, each with a "kind":
-      "page_links"  (step "extract")   {"kind", "single", "page", "links": [{"url","text","label","signature"}]}
+      "page_links"  (step "extract")   {"kind", "single", "page", "title", "links": [{"url","text","label","signature","context"}]}
       "group"       (step "structure") {"kind", "signature", "template", "size", "in_chrome", "examples", "reason"}
       "budget"      (step "budget")    {"kind", "fetched", "max_fetches"}
       "error"       (step "fetch"/"recipe") {"kind", "reason"}
@@ -101,6 +107,40 @@ class Discovery:
     findings: list[Finding]
     unsettled: list[Unsettled]
     sample: RunResult | None
+    llm: list[dict] = field(default_factory=list)   # one entry per question put to Claude (kind, model, answer, outcome)
+    llm_error: str = ""                             # Claude could not be asked at all (bad key, no credit, spend limit)
+
+
+class AskAborted(Exception):
+    """Claude cannot be asked at all (bad key, no credit, unknown model, spend limit): stop asking."""
+
+
+@dataclass
+class ExtractAnswer:
+    """Claude's labels for an "extract" question. `picks` maps a page URL to the index of the author's link
+    in that page's candidate list (-1: none); None when there is no usable answer (`error` says why)."""
+    picks: dict[str, int] | None
+    reason: str = ""
+    error: str = ""
+
+
+@dataclass
+class StructureAnswer:
+    """Claude's pick for a "structure" question: the URL of one candidate link (`index` into the list), or
+    url None for "none" / no usable answer (`error` says which)."""
+    url: str | None
+    index: int = -1
+    reason: str = ""
+    error: str = ""
+
+
+class Asker(Protocol):
+    """What discovery needs from stage 3 (discover_llm.LLMAsker). Claude only labels; this module derives and verifies."""
+    model: str
+
+    async def author_links(self, unsettled: Unsettled) -> ExtractAnswer: ...
+
+    async def listing_link(self, unsettled: Unsettled) -> StructureAnswer: ...
 
 
 # ── Fetching with a cache and a budget ────────────────────────────────────────
@@ -214,6 +254,7 @@ class Link:
     in_chrome_region: bool
     internal: bool
     label: str = ""                      # rules.label_field, external non-blocked links only
+    context: str = ""                    # ~CONTEXT_CHARS of text around the link, same links only
     rel: tuple[str, ...] = ()
     chain: tuple[str, ...] = ()          # every ancestor as tag.class tokens, outermost first
 
@@ -230,6 +271,7 @@ class PageInfo:
     anchors: int                          # raw count of a[href]
     text_chars: int
     empty_mount: bool
+    title: str = ""                       # the first <h1>, else <title>
 
     @property
     def key(self) -> str:
@@ -265,12 +307,39 @@ def _in_chrome(anchor: Tag) -> bool:
     return False
 
 
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def link_context(anchor: Tag, width: int = CONTEXT_CHARS) -> str:
+    """About `width` characters of page text around the anchor: its paragraph, widened up to 3 levels until it holds some text."""
+    own = _flat(anchor.get_text(" "))
+    block = anchor
+    for _ in range(3):
+        parent = block.parent
+        if not isinstance(parent, Tag) or parent.name in ("body", "html", "main", "article", "[document]"):
+            break
+        block = parent
+        if len(_flat(block.get_text(" "))) >= width:
+            break
+    text = _flat(block.get_text(" "))
+    if len(text) <= width:
+        return text
+    at = text.find(own) if own else -1
+    start = 0 if at < 0 else max(0, at - max(0, width - len(own)) // 2)
+    return text[start:start + width].strip()
+
+
 def parse_page(page: Page, award_site: str | None = None) -> PageInfo:
     base = page.final_url or page.url
     award = award_site or site(base)
     soup = BeautifulSoup(page.html or "", "html.parser")
     for junk in soup(["script", "style", "noscript", "template"]):
         junk.decompose()
+    heading = soup.find("h1")
+    title = _flat(heading.get_text(" ")) if heading else ""
+    if not title and soup.title is not None:
+        title = _flat(soup.title.get_text(" "))
     anchors = soup.find_all("a", href=True)
     mount = soup.find(id=re.compile(r"^(root|app|__next)$"))
     empty_mount = mount is not None and mount.find("a") is None and len(mount.get_text(strip=True)) < 100
@@ -280,7 +349,8 @@ def parse_page(page: Page, award_site: str | None = None) -> PageInfo:
         if url is None:
             continue
         internal = on_site(url, award)
-        label = "" if internal or is_blocked_url(url) else label_field(a)
+        outside = not (internal or is_blocked_url(url))
+        label = label_field(a) if outside else ""
         chain = _chain(a)
         links.append(Link(
             url=url,
@@ -290,10 +360,11 @@ def parse_page(page: Page, award_site: str | None = None) -> PageInfo:
             in_chrome_region=_in_chrome(a),
             internal=internal,
             label=label,
+            context=link_context(a) if outside else "",
             rel=tuple(r.lower() for r in (a.get("rel") or [])),
             chain=chain,
         ))
-    return PageInfo(base, page.html or "", links, len(anchors), len(soup.get_text(" ", strip=True)), empty_mount)
+    return PageInfo(base, page.html or "", links, len(anchors), len(soup.get_text(" ", strip=True)), empty_mount, title)
 
 
 def _looks_unrendered(info: PageInfo) -> bool:
@@ -831,12 +902,19 @@ def sample_chrome(infos: list[PageInfo]) -> set[str]:
 
 
 def _link_dict(link: Link) -> dict:
-    return {"url": link.url, "text": link.text, "label": link.label, "signature": link.signature}
+    return {"url": link.url, "text": link.text, "label": link.label, "signature": link.signature, "context": link.context}
 
 
 class _Discoverer:
-    def __init__(self, url, fetchers, name, max_samples, max_fetches, progress):
+    def __init__(self, url, fetchers, name, max_samples, max_fetches, progress, asker: Asker | None = None):
         self.url = url
+        self.asker = asker
+        self.asked: set[str] = set()                # kinds already put to Claude: at most one question of each per run
+        self.llm_log: list[dict] = []
+        self.llm_error = ""
+        self.restarted = False
+        self.start_url = url
+        self._root: tuple[Unsettled, PageInfo] | None = None   # the start page's structure question, if it ended there
         self.name = name
         self.max_samples = max(max_samples, 3)
         self.run_samples = max_samples
@@ -871,16 +949,32 @@ class _Discoverer:
 
     async def run(self) -> Discovery:
         try:
-            return await self._run()
+            result = await self._run()
         except BudgetExceeded as exc:
             self.unsettled.append(Unsettled(
                 "budget",
                 f"Discovery used its {exc.maximum} fetches without settling the structure; raise the budget or hand over the pages seen so far.",
                 [{"kind": "budget", "fetched": exc.used, "max_fetches": exc.maximum}], [self.url],
             ))
-            return Discovery(None, self.findings, self.unsettled, None)
+            result = Discovery(None, self.findings, self.unsettled, None)
+        result.llm, result.llm_error = self.llm_log, self.llm_error
+        return result
 
     async def _run(self) -> Discovery:
+        result = await self._attempt()
+        root, self._root = self._root, None
+        if result.recipe is not None or root is None or self.asker is None or self.restarted:
+            return result
+        target = await self._ask_structure(*root)
+        if target is None:
+            return result
+        # Claude named the page that holds the list: start again from there, once.
+        self.unsettled.remove(root[0])
+        self.restarted = True
+        self.start_url, self.url, self.notes = self.url, target, []
+        return await self._attempt()
+
+    async def _attempt(self) -> Discovery:
         info = await self._start()
         if info is None:
             return Discovery(None, self.findings, self.unsettled, None)
@@ -895,7 +989,9 @@ class _Discoverer:
             self.unsettled.append(plan.unsettled)
             return Discovery(None, self.findings, self.unsettled, None)
         if plan is None:
-            self.unsettled.append(self._structure_unsettled(info))
+            unsettled = self._structure_unsettled(info)
+            self.unsettled.append(unsettled)
+            self._root = (unsettled, info)
             return Discovery(None, self.findings, self.unsettled, None)
         self.findings.extend(plan.findings)
         seeds = await self._seeds(info, plan, token)
@@ -920,8 +1016,13 @@ class _Discoverer:
                 "rows": len(result.rows), "pages_fetched": result.pages_fetched, "pages_failed": len(result.failed),
                 "no_match": len(result.no_match), "ambiguous": len(result.ambiguous),
             },
-            "llm_used": False,
+            "llm_used": bool(self.llm_log),
         }
+        if self.llm_log:
+            out["discovery"]["llm_model"] = self.llm_log[0]["model"]
+            out["discovery"]["llm_questions"] = self.llm_log
+        if self.restarted:
+            out["discovery"]["start_url"] = self.start_url
         load_recipe(out)
         return Discovery(out, self.findings, self.unsettled, result)
 
@@ -1107,7 +1208,7 @@ class _Discoverer:
         if detail_ok:
             found = derive_extract(infos, cands, chrome_urls, award, multi=False)
             if found is None:   # one outside link per page does not say whose it is
-                return _Stop(self._extract_unsettled(infos, cands, single=True))
+                return await self._settle_extract(infos, cands, chrome_urls, single=True)
             return self._detail_plan(found, infos, n_single, n)
         if many_group:
             rep_idx = next(i for i, o in enumerate(many_group) if o)
@@ -1125,7 +1226,7 @@ class _Discoverer:
             found = derive_extract(infos, cands, chrome_urls, award, multi=True)
             if found is not None:
                 return self._detail_plan(found, infos, n_single, n)
-            return _Stop(self._extract_unsettled(infos, cands, single=False))
+            return await self._settle_extract(infos, cands, chrome_urls, single=False)
         self.notes.append(self._note(g, f"{n_with} of {n} sampled pages have an outside link and the pages are not listings"))
         return None
 
@@ -1133,7 +1234,7 @@ class _Discoverer:
     def _extract_unsettled(infos, cands, *, single: bool) -> Unsettled:
         return Unsettled(
             "extract", "Which link on these pages is the author's own website?",
-            [{"kind": "page_links", "single": single, "page": i.url, "links": [_link_dict(l) for l in c]}
+            [{"kind": "page_links", "single": single, "page": i.url, "title": i.title, "links": [_link_dict(l) for l in c]}
              for i, c in zip(infos, cands)],
             [i.url for i in infos])
 
@@ -1201,6 +1302,100 @@ class _Discoverer:
             "structure",
             "Which links on this page lead to the author pages (or to the listings that do), and how do those pages show the author's website?",
             self.notes[:5], [info.url])
+
+    # Claude (stage 3): it labels, this module derives and verifies
+
+    def _record(self, kind: str, answer: dict, outcome: str, reason: str = "", error: str = "") -> None:
+        entry = {"kind": kind, "model": self.asker.model, "answer": answer, "reason": reason, "outcome": outcome}
+        if error:
+            entry["error"] = error
+        self.llm_log.append(entry)
+
+    def _down(self, kind: str, exc: AskAborted) -> None:
+        """Claude cannot be asked at all: say so, and ask nothing more."""
+        self.llm_error = str(exc)
+        self._record(kind, {}, "Claude could not be asked", error=str(exc))
+        logger.warning("discover: Claude could not be asked: %s", exc)
+        self.asked |= {"extract", "structure"}
+
+    async def _settle_extract(self, infos, cands, chrome_urls, *, single: bool) -> _Plan | _Stop:
+        """The author link cannot be told from the DOM. Ask Claude to label it on each sampled page (once per run);
+        its labels must still yield a rule that selects exactly those links and nothing on pages it labelled none."""
+        unsettled = self._extract_unsettled(infos, cands, single=single)
+        if self.asker is None or "extract" in self.asked:
+            return _Stop(unsettled)
+        self.asked.add("extract")
+        keep, seen = [], set()
+        for k in spread(list(range(len(infos))), ASK_MAX_PAGES):
+            if infos[k].url not in seen:
+                seen.add(infos[k].url)
+                keep.append(k)
+        shown = [cands[k][:ASK_MAX_LINKS] for k in keep]
+        asked = replace(unsettled, candidates=[
+            {**unsettled.candidates[k], "links": unsettled.candidates[k]["links"][:ASK_MAX_LINKS]} for k in keep])
+        try:
+            answer = await self.asker.author_links(asked)
+        except AskAborted as exc:
+            self._down("extract", exc)
+            return _Stop(unsettled)
+        pages = [infos[k].url for k in keep]
+        picks = answer.picks
+        if picks is None or set(picks) - set(pages) or any(not -1 <= i < len(c) for i, c in zip((picks.get(u, -1) for u in pages), shown)):
+            self._record("extract", {}, f"no usable answer: {answer.error or 'invalid labels'}", answer.reason, answer.error)
+            return _Stop(unsettled)
+        labelled = [[c[picks[u]]] if picks.get(u, -1) >= 0 else [] for u, c in zip(pages, shown)]
+        record = {u: (c[picks[u]].url if picks.get(u, -1) >= 0 else None) for u, c in zip(pages, shown)}
+        got = sum(bool(l) for l in labelled)
+        if got < max(2, math.ceil(DETAIL_SHARE * len(pages))):
+            self._record("extract", record, f"not used: Claude found the author's link on only {got} of {len(pages)} pages", answer.reason)
+            return _Stop(unsettled)
+        found = derive_extract([infos[k] for k in keep], labelled, chrome_urls, self.award, multi=not single, labelled=True)
+        if found is None:
+            self._record("extract", record, "not used: no rule selects exactly the links Claude labelled", answer.reason)
+            return _Stop(unsettled)
+        rule, confidence, evidence = found
+        self._record("extract", record, f"used: {_describe_rule(rule)}", answer.reason)
+        finding = Finding("claude", f"the author link is selected by {_describe_rule(rule)}",
+                          f"Claude labelled the author's link on {got}/{len(pages)} sampled pages ({answer.reason or 'no reason given'}); "
+                          f"derived and checked here: {evidence}", "low" if confidence == "low" else "medium")
+        return _Plan([], {"per_page": "one", "rule": rule}, [finding], ("items",))
+
+    async def _ask_structure(self, unsettled: Unsettled, info: PageInfo) -> str | None:
+        """The start page holds no list the DOM can see. Ask Claude which of its internal links leads to one (once per run).
+        Returns the URL to start again from, or None."""
+        if "structure" in self.asked:
+            return None
+        self.asked.add("structure")
+        links: dict[str, Link] = {}
+        for l in info.links:
+            if l.internal and l.key != info.key and (l.key not in links or (not links[l.key].text and l.text)):
+                links[l.key] = l
+        shown = list(links.values())[:ASK_MAX_STRUCTURE_LINKS]
+        asked = replace(unsettled, candidates=[{
+            "kind": "links", "page": info.url, "title": info.title,
+            "links": [{"url": l.url, "text": l.text, "in_chrome_region": l.in_chrome_region} for l in shown]}])
+        try:
+            answer = await self.asker.listing_link(asked)
+        except AskAborted as exc:
+            self._down("structure", exc)
+            return None
+        record = {"page": info.url, "index": answer.index, "url": answer.url}
+        if answer.url is None:
+            outcome = f"no usable answer: {answer.error}" if answer.error else "not used: Claude found no link to a list"
+            self._record("structure", record, outcome, answer.reason, answer.error)
+            return None
+        target = answer.url
+        try:
+            valid = on_site(target, self.award) and page_key(target) != info.key and any(l.url == target for l in shown)
+        except ValueError:
+            valid = False
+        if not valid:
+            self._record("structure", record, "not used: the chosen link is not another page of the award site", answer.reason)
+            return None
+        self._record("structure", record, f"used: starting again from {target}", answer.reason)
+        self.findings.append(Finding("claude", f"start from {target}",
+                                     f"Claude chose this link on {info.url} as the one that leads to the list ({answer.reason or 'no reason given'}); discovery restarts there", "medium"))
+        return target
 
     # step 8
 
@@ -1293,6 +1488,7 @@ async def discover(
     max_samples: int = 5,
     max_fetches: int = 80,
     progress: Callable[[str], None] = print,
+    ask: Asker | None = None,
 ) -> Discovery:
     """Work out a recipe for the award site at `url` from fetched pages.
 
@@ -1304,4 +1500,4 @@ async def discover(
         raise ValueError(f"not an http(s) URL: {url!r}")
     if not fetchers:
         raise ValueError("at least one fetcher is needed")
-    return await _Discoverer(url, fetchers, name or derive_name(url), max_samples, max_fetches, progress).run()
+    return await _Discoverer(url, fetchers, name or derive_name(url), max_samples, max_fetches, progress, ask).run()

@@ -25,7 +25,7 @@ def message(text, stop_reason="end_turn", category=None):
 
 
 def fake_anthropic(text="{}", raises=None, message_=None, side_effect=None):
-    """A mock AsyncAnthropic class. The client's create is at `create_of(cls)`."""
+    """A mock AsyncAnthropic class. The client's create is at `create_of(cls)`; `client.beta.messages` is the same object."""
     if side_effect is None:
         side_effect = raises
     cls = MagicMock()
@@ -33,7 +33,21 @@ def fake_anthropic(text="{}", raises=None, message_=None, side_effect=None):
     cls.return_value.messages.create = AsyncMock(
         side_effect=side_effect, return_value=message_ or message(text)
     )
+    cls.return_value.beta.messages = cls.return_value.messages
     return cls
+
+
+def status_error(status, headers=None, cls=None):
+    """The exception the SDK raises for an HTTP error status."""
+    import anthropic
+    import httpx2
+    response = httpx2.Response(status, headers=headers, request=httpx2.Request("POST", "https://x"))
+    cls = cls or {
+        400: anthropic.BadRequestError, 401: anthropic.AuthenticationError,
+        402: anthropic.PaymentRequiredError, 403: anthropic.PermissionDeniedError,
+        404: anthropic.NotFoundError, 429: anthropic.RateLimitError, 529: anthropic.OverloadedError,
+    }[status]
+    return cls(f"status {status}", response=response, body=None)
 
 
 def create_of(cls):

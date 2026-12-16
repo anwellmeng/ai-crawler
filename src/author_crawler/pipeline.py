@@ -17,8 +17,9 @@ Usage  (python3 -m author_crawler <command>)
   dump-md [url]          Dump one or all authors' markdown to disk
   scrape RECIPE [--output CSV] [--input FILE] [--sample N]
                          Run a scraper recipe (recipes/NAME.json) to build an input CSV
-  discover URL [--name NAME] [--output PATH] [--report-only] [--force] [--samples N] [--browser|--no-browser]
-                         Work out an award site's structure and write a recipe for it (no LLM)
+  discover URL [--name NAME] [--output PATH] [--report-only] [--force] [--samples N] [--browser|--no-browser] [--no-llm]
+                         Work out an award site's structure and write a recipe for it
+                         (Claude is asked only where the page alone cannot decide; --no-llm never)
 """
 
 from __future__ import annotations
@@ -446,6 +447,9 @@ def _print_discovery(result, limit: int = 10) -> None:
                 print(f"      {cand['size']} links like {cand['template']} at {cand['signature']}: {cand['reason']}")
             else:
                 print(f"      {cand}")
+    if any(f.confidence == "low" for f in result.findings):
+        print("Low-confidence step(s): check the sample rows above before running the full scrape.")
+    _print_llm(result)
     sample = result.sample
     if sample is not None:
         print(f"Sample: {len(sample.rows)} author URLs from {sample.pages_fetched} pages "
@@ -454,6 +458,20 @@ def _print_discovery(result, limit: int = 10) -> None:
             print(f"  {author}\t{source}")
         if len(sample.rows) > limit:
             print(f"  ... and {len(sample.rows) - limit} more")
+
+
+def _print_llm(result) -> None:
+    """How many questions went to Claude, which model, and what came of each."""
+    if not result.llm:
+        return
+    n = len(result.llm)
+    print(f"Claude ({result.llm[0]['model']}) was asked {n} question{'s' if n != 1 else ''}:")
+    for q in result.llm:
+        print(f"  {q['kind']}: {q['outcome']}")
+        if q.get("reason"):
+            print(f"      Claude: {q['reason']}")
+    if result.llm_error:
+        print(f"Claude could not be asked: {result.llm_error}")
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -472,13 +490,23 @@ def cmd_discover(args: argparse.Namespace) -> int:
         return 1
     mode = True if args.browser else False if args.no_browser else None
 
+    asked_for_key = False
+
     async def go():
+        nonlocal asked_for_key
+        asker = None
+        if not args.no_llm:
+            from .scrapers import discover_llm
+            asker = discover_llm.make_asker()
+            asked_for_key = asker is None
         fetchers = dsc.make_fetchers(mode)
         try:
-            return await dsc.discover(args.url, fetchers, name=name, max_samples=args.samples)
+            return await dsc.discover(args.url, fetchers, name=name, max_samples=args.samples, ask=asker)
         finally:
             for fetcher in fetchers.values():
                 await fetcher.close()
+            if asker is not None:
+                await asker.close()
 
     try:
         result = asyncio.run(go())
@@ -487,6 +515,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
         logging.getLogger(__name__).error("discover %s: %s", args.url, exc)
         return 1
     _print_discovery(result)
+    if asked_for_key and any(u.step in ("extract", "structure") for u in result.unsettled):
+        print("Claude was not asked: set ANTHROPIC_API_KEY (see .env.example) to let Claude settle this, or label the links yourself. (--no-llm hides this note.)")
     if result.recipe is None:
         print("No recipe: the structure is not settled by the page alone; nothing written.")
         return 1
@@ -600,13 +630,14 @@ def _build_parser() -> argparse.ArgumentParser:
     scrape.add_argument("--start-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
     scrape.add_argument("--end-year", type=int, metavar="Y", default=None, help="Override the recipe's year range")
 
-    disc = sub.add_parser("discover", help="Work out an award site's structure and write a scraper recipe (no LLM)")
+    disc = sub.add_parser("discover", help="Work out an award site's structure and write a scraper recipe (Claude settles what the page cannot)")
     disc.add_argument("url", help="An award site page that lists the authors or their books")
     disc.add_argument("--name", default=None, help="Recipe name (default: derived from the host)")
     disc.add_argument("--output", "-o", metavar="PATH", default=None, help="Recipe file (default: recipes/NAME.json)")
     disc.add_argument("--report-only", action="store_true", help="Print the report; write nothing")
     disc.add_argument("--force", action="store_true", help="Overwrite an existing recipe file")
     disc.add_argument("--samples", type=_positive_int, metavar="N", default=5, help="Pages sampled per decision (default 5)")
+    disc.add_argument("--no-llm", action="store_true", help="Never ask Claude, even where the page alone cannot decide")
     browser = disc.add_mutually_exclusive_group()
     browser.add_argument("--browser", action="store_true", help="Use the browser for every page")
     browser.add_argument("--no-browser", action="store_true", help="Never start a browser")

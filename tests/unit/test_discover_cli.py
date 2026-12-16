@@ -4,15 +4,17 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from author_crawler import db, pipeline
+import anthropic
+
+from author_crawler import analyze, db, pipeline
 from author_crawler.scrapers import discover as dsc
 from author_crawler.scrapers.discover import Discovery, Finding
 from author_crawler.scrapers.engine import RunResult
 from author_crawler.scrapers.recipe import load_recipe
 from tests import sites
-from tests.fakes import FakeFetcher
+from tests.fakes import FakeFetcher, create_of, fake_anthropic, message, status_error
 
 SITE = sites.paged_site()
 
@@ -31,6 +33,7 @@ class DiscoverCliCase(unittest.TestCase):
             patch.object(pipeline, "_configure_logging"),
             patch.object(db, "DB_PATH", self.tmp / "pipeline.db"),
             patch.object(dsc, "make_fetcher", side_effect=self.make_fetcher),
+            patch.object(analyze, "AsyncAnthropic", fake_anthropic(raises=AssertionError("no test may call the API unasked"))),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -52,9 +55,9 @@ class TestDiscoverCommand(DiscoverCliCase):
         self.assertIn("discover", pipeline._COMMANDS)
         self.assertIn("discover", pipeline._NO_DB_COMMANDS)
         args = pipeline._build_parser().parse_args(
-            ["discover", SITE.start, "--name", "x", "-o", "p.json", "--report-only", "--force", "--samples", "3", "--no-browser"])
-        self.assertEqual((args.name, args.output, args.report_only, args.force, args.samples, args.no_browser),
-                         ("x", "p.json", True, True, 3, True))
+            ["discover", SITE.start, "--name", "x", "-o", "p.json", "--report-only", "--force", "--samples", "3", "--no-browser", "--no-llm"])
+        self.assertEqual((args.name, args.output, args.report_only, args.force, args.samples, args.no_browser, args.no_llm),
+                         ("x", "p.json", True, True, 3, True, True))
         self.assertEqual(pipeline._build_parser().parse_args(["discover", "https://x.test/"]).samples, 5)
 
     def test_writes_the_recipe_and_says_how_to_run_it(self):
@@ -122,7 +125,7 @@ class TestDiscoverCommand(DiscoverCliCase):
     def test_unsettled_prints_the_question_and_writes_nothing(self):
         site = sites.byline_site()
         self.pages = site.pages
-        code, out = self.main(site.start)
+        code, out = self.main(site.start, "--no-llm")
         self.assertEqual(code, 1)
         self.assertIn("Unsettled (extract): Which link on these pages is the author's own website?", out)
         self.assertIn("Jane Doe -> https://jane-doe-books.test/", out)
@@ -132,7 +135,7 @@ class TestDiscoverCommand(DiscoverCliCase):
     def test_structure_unsettled_prints_the_candidate_groups(self):
         site = sites.plain_home_site()
         self.pages = site.pages
-        code, out = self.main(site.start)
+        code, out = self.main(site.start, "--no-llm")
         self.assertEqual(code, 1)
         self.assertIn("Unsettled (structure)", out)
         self.assertIn("links like /*", out)
@@ -184,7 +187,7 @@ class TestBrowserModes(DiscoverCliCase):
 
     def test_no_browser_never_makes_one(self):
         self.shell = True
-        code, _ = self.main(SITE.start, "--no-browser")
+        code, _ = self.main(SITE.start, "--no-browser", "--no-llm")
         self.assertEqual(set(self.made), {"requests"})
         self.assertEqual(code, 1)
 
@@ -202,3 +205,109 @@ class TestBrowserModes(DiscoverCliCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClaudeInTheCommand(DiscoverCliCase):
+    """Claude is asked only for an Unsettled extract/structure point, and only with a key and without --no-llm."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = sites.byline_site()
+        self.pages = self.site.pages
+        patcher = patch("asyncio.sleep", AsyncMock())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def answers(self):
+        def reply(**request):
+            content = request["messages"][0]["content"]
+            evidence = json.loads(content[content.index("{"):])
+            picks = [{"page_url": p["page_url"], "author_link": next(c["index"] for c in p["candidates"] if "-books.test" in c["url"])}
+                     for p in evidence["pages"]]
+            return message(json.dumps({"pages": picks, "reason": "the byline"}))
+        return fake_anthropic(side_effect=reply)
+
+    def run_with(self, cls, *argv, key="test-key"):
+        env = {"ANTHROPIC_API_KEY": key}
+        with patch.object(analyze, "AsyncAnthropic", cls), patch.dict("os.environ", env):
+            return self.main(self.site.start, *argv)
+
+    def test_default_asks_claude_writes_the_recipe_and_reports_the_call(self):
+        cls = self.answers()
+        code, out = self.run_with(cls)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(create_of(cls).await_count, 1)
+        self.assertIn("[medium] claude: the author link is selected by the CSS selector", out)
+        self.assertIn("Claude (claude-opus-5-5) was asked 1 question:", out)
+        self.assertIn("extract: used: the CSS selector", out)
+        self.assertIn("Claude: the byline", out)
+        self.assertNotIn("ANTHROPIC_API_KEY", out)
+        self.assertNotIn("Low-confidence", out)   # a labelled css rule is medium
+        recipe = load_recipe(self.recipes / "award.json")
+        self.assertIs(recipe.discovery["llm_used"], True)
+        self.assertEqual(recipe.discovery["llm_model"], "claude-opus-5-5")
+        cls.return_value.close.assert_awaited()   # the client is closed
+
+    def test_no_llm_makes_no_call_and_says_nothing_about_the_key(self):
+        cls = self.answers()
+        code, out = self.run_with(cls, "--no-llm")
+        self.assertEqual(code, 1)
+        cls.assert_not_called()
+        self.assertIn("Unsettled (extract)", out)
+        self.assertNotIn("ANTHROPIC_API_KEY", out)
+        self.assertNotIn("Claude (", out)
+
+    def test_without_a_key_nothing_is_called_and_the_report_says_how_to_set_one(self):
+        cls = self.answers()
+        code, out = self.run_with(cls, key="")
+        self.assertEqual(code, 1)
+        cls.assert_not_called()
+        self.assertIn("set ANTHROPIC_API_KEY", out)
+        self.assertIn("Unsettled (extract)", out)
+        self.assertFalse(self.recipes.exists())
+
+    def test_a_key_is_not_mentioned_when_the_dom_settled_everything(self):
+        self.site, self.pages = SITE, SITE.pages
+        code, out = self.run_with(self.answers(), key="")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("ANTHROPIC_API_KEY", out)
+
+    def test_a_rejected_key_is_reported_without_a_traceback_and_nothing_is_written(self):
+        cls = fake_anthropic(side_effect=status_error(401))
+        code, out = self.run_with(cls)
+        self.assertEqual(code, 1)
+        self.assertIn("Claude could not be asked: HTTP 401", out)
+        self.assertIn("No recipe", out)
+        self.assertNotIn("Traceback", out)
+        self.assertEqual(create_of(cls).await_count, 1)
+        self.assertFalse(self.recipes.exists())
+        cls.return_value.close.assert_awaited()
+
+    def test_no_credit_and_spend_limits_are_reported_too(self):
+        for exc in (status_error(402), status_error(429, cls=anthropic.EnforcedSpendLimitReachedError)):
+            with self.subTest(type(exc).__name__):
+                code, out = self.run_with(fake_anthropic(side_effect=exc))
+                self.assertEqual(code, 1)
+                self.assertIn("Claude could not be asked: HTTP", out)
+
+    def test_an_unusable_answer_is_reported_and_exits_1(self):
+        code, out = self.run_with(fake_anthropic("not json"))
+        self.assertEqual(code, 1)
+        self.assertIn("extract: no usable answer", out)
+        self.assertIn("No recipe", out)
+
+    def test_report_only_still_asks_and_still_writes_nothing(self):
+        cls = self.answers()
+        code, out = self.run_with(cls, "--report-only")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(create_of(cls).await_count, 1)
+        self.assertFalse(self.recipes.exists())
+
+    def test_a_low_confidence_finding_gets_a_caution_line(self):
+        self.site = sites.single_link_site(
+            lambda i: f'<p class="imprint"><a href="{sites.author_site(i)}">{sites.NAMES[i]}</a></p>', authors=True)
+        self.pages = self.site.pages
+        code, out = self.run_with(self.answers())
+        self.assertEqual(code, 0, out)
+        self.assertIn("[low] claude:", out)
+        self.assertIn("Low-confidence step(s): check the sample rows above before running the full scrape.", out)

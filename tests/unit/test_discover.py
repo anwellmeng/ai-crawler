@@ -36,6 +36,29 @@ def steps(result, step):
     return [f for f in result.findings if f.step == step]
 
 
+class TestEvidenceForClaude(unittest.TestCase):
+    def test_title_is_the_h1_else_the_title_element(self):
+        self.assertEqual(info_of("<html><head><title>T</title></head><body><h1> My  Book </h1></body></html>").title, "My Book")
+        self.assertEqual(info_of("<html><head><title>Only Title</title></head><body><p>x</p></body></html>").title, "Only Title")
+        self.assertEqual(info_of("<p>x</p>").title, "")
+
+    def test_context_is_the_text_around_an_outside_link_and_only_for_those(self):
+        info = info_of('<html><body><nav><a href="/about/">About</a></nav><main><div><p>Website: <a href="https://jane-doe-books.test/">Jane</a></p></div></main></body></html>')
+        outside = next(l for l in info.links if not l.internal)
+        self.assertEqual(outside.context, "Website: Jane")
+        self.assertEqual(next(l for l in info.links if l.internal).context, "")
+
+    def test_context_is_cut_to_about_150_characters_around_the_link(self):
+        words = " ".join(f"word{i}" for i in range(80))
+        info = info_of(f'<html><body><p>{words} <a href="https://jane-doe-books.test/">Jane Doe</a> {words}</p></body></html>')
+        context = info.links[0].context
+        self.assertLessEqual(len(context), 150)
+        self.assertIn("Jane Doe", context)
+        before, after = context.split("Jane Doe")
+        self.assertGreater(len(before), 40)    # the window is centred on the link, not taken from the start
+        self.assertGreater(len(after), 40)
+
+
 class SiteCase(unittest.TestCase):
     def assertExact(self, site, result):
         """The recipe, run in full on the same site, finds exactly the expected author URLs."""
@@ -167,8 +190,10 @@ class TestFakeSites(SiteCase):
         self.assertEqual(first["page"], unsettled.page_urls[0])
         self.assertEqual(len(first["links"]), 2)
         self.assertIs(first["single"], False)
-        self.assertEqual(set(first["links"][0]), {"url", "text", "label", "signature"})
+        self.assertEqual(set(first["links"][0]), {"url", "text", "label", "signature", "context"})
+        self.assertEqual(first["title"], "Book Jane Doe")   # the page's <h1>
         by_text = {l["text"]: l for l in first["links"]}
+        self.assertIn("Jane Doe", by_text["Jane Doe"]["context"])
         self.assertIn("p.byline > a", by_text["Jane Doe"]["signature"])
         self.assertIn("p.imprint > a", by_text["Quill House"]["signature"])
         self.assertEqual(by_text["Jane Doe"]["url"], sites.author_site(0))
