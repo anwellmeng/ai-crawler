@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
 _STATUSES = ["ok", "form only", "check by hand", "nothing found", "do not email"]
-_MAIL_COLUMNS = ["email", "type", "website", "award", "award_page", "exported_before"]
+_MAIL_COLUMNS = ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"]
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
@@ -148,6 +148,15 @@ def _status(row, links: str, listed: list[str]) -> str:
     return "nothing found"
 
 
+def _inner_page(url: str) -> bool:
+    """Not a homepage: a rep address found from there may be a publisher's or shop's."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return True  # unknown, so flag it
+    return bool(parts.path.strip("/") or parts.query)
+
+
 def _note(row, dead: dict[str, str], listed: list[str], before: list[str]) -> str:
     """Short reasons a person might want to know, joined with "; "."""
     notes = []
@@ -158,6 +167,8 @@ def _note(row, dead: dict[str, str], listed: list[str], before: list[str]) -> st
         notes.append(f"on your do-not-email list: {', '.join(listed)}")
     if before:
         notes.append(f"exported before: {', '.join(before)}")
+    if row["rep_emails"] and _inner_page(row["url"]):
+        notes.append("rep_emails from an inner page: may be the publisher's")
     if row["crawl_error"]:
         notes.append(row["crawl_error"])
     if row["analyze_error"]:
@@ -184,13 +195,18 @@ def _write_mail_list(path: Path, entries: list[list[str]]) -> None:
 
 def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
     """One entry per address whatever its case. The first row wins, except that
-    an author address beats an earlier rep one."""
+    an author address beats an earlier rep one. A rep address is flagged as
+    possibly a publisher's only if no homepage row has it."""
+    inner = _inner_page(row["url"])
     for kind, column in (("author", "author_emails"), ("rep", "rep_emails")):
+        flag = "yes" if kind == "rep" and inner else ""
         for address in _split(row[column]):
             key = address.lower()
             if key not in recipients or (kind == "author" and recipients[key][1] == "rep"):
-                recipients[key] = [address, kind, row["url"], row["source_award"] or "",
+                recipients[key] = [address, kind, flag, row["url"], row["source_award"] or "",
                                    row["source_url"] or ""]
+            elif kind == "rep" and not inner:
+                recipients[key][2] = ""
 
 
 def export(all_batches: bool = False) -> int:

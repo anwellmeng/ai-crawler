@@ -49,6 +49,18 @@ class TestSuppress(unittest.TestCase):
         self.assertIn("do-not-email list", rows[0]["note"])
         self.assertEqual([m["email"] for m in mail], ["bo@bo.test"])
 
+    def test_rep_from_inner_page_is_flagged_not_removed(self):
+        self._insert("https://press.test/books/x", rep_emails="pr@press.test; both@both.test",
+                     author_emails="a@a.test")
+        self._insert("https://home.test/", rep_emails="both@both.test; agent@home.test")
+        _, rows, mail = self._export()
+        flags = {m["email"]: m["publisher_possible"] for m in mail}
+        self.assertEqual(flags, {"a@a.test": "", "pr@press.test": "yes",
+                                 "both@both.test": "", "agent@home.test": ""})
+        self.assertIn("publisher", rows[0]["note"])
+        self.assertNotIn("publisher", rows[1]["note"])
+        self.assertEqual(rows[0]["rep_emails"], "pr@press.test; both@both.test")
+
     def test_utf16_list_is_read(self):
         self._insert("https://a.test/", author_emails="a@a.test")
         self.list_path.write_text("a@a.test\n", encoding="utf-16")

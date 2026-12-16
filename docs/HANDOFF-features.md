@@ -16,7 +16,7 @@ Don't work on the desktop app's branches. Non-major design choices are delegated
 | 1 | `.xlsx` input, links in any column | `feature/looser-input` | PR #6 open |
 | 2 | `hypermail.csv`, one address per row | `feature/hypermail-file` | PR #7 open |
 | 3 | do-not-email list, "exported before" | `feature/do-not-email` | PR #8 open |
-| 4 | publisher/shop pages not marked safe | `feature/publisher-pages` (off do-not-email) | not started |
+| 4 | publisher/shop pages not marked safe | `feature/publisher-pages` (off do-not-email) | PR open (flag only) |
 
 ## Decisions
 - Ambiguous input columns ingest nothing rather than guess.
@@ -29,6 +29,12 @@ Intent: an email found through a book or product page on a publisher's or shop's
 product/book path, but many such paths are on the author's own site, so the URL alone is not enough.
 The plan was to read a real run of that list before designing the rule, and to drop the feature if
 wrong addresses turn out to be rare.
+
+Result of that run (529 rows): no `author_emails` address from a book page looked wrong; about 6 of
+45 addresses from inner (non-homepage) pages were publisher publicity staff, all already `rep`. A
+"host listed several times" rule did not find them. **Decided:** flag, don't move: a `rep` address
+whose input link is not a homepage gets `publisher_possible` = yes in `hypermail.csv` and a note in
+`export.csv`.
 
 ## Watch out for
 - A cloud session has no `data/` and no `.env`: it can write code and tests, not run real lists.
