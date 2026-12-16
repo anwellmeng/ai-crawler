@@ -1,0 +1,58 @@
+# Scraper generator — handoff
+
+Read this first if you are picking this work up in a fresh session.
+
+## Goal (from the user)
+
+Give the app an award-site link; it works out the site's structure before crawling and produces a
+scraper for it — a generator for the award-site crawlers in `src/author_crawler/scrapers/*_crawl.py`.
+
+## Decisions made
+
+| Decision | By | Notes |
+|---|---|---|
+| Approach A: JSON **recipe** + one shared **engine** (not generated `.py` files) | user | |
+| Discovery is **DOM-first**: structure from rendered HTML (link groups by URL shape, pagination, comparing sample detail pages); Claude only when DOM signals don't settle it | user | |
+| Workflow: a Sonnet 5.5 subagent (medium effort) writes code; the Opus session reviews and tests | user | |
+| Existing six `*_crawl.py` scrapers are left untouched; six recipes re-express them | orchestrator | roadmap item 1 ("Scraper fixes") is partly superseded — not yet updated in ROADMAP.md |
+| Recipes live in `recipes/` at repo root (committed), `config.RECIPES_DIR` | orchestrator | |
+| Discovery fallback model: `claude-opus-5-5` (Claude API skill default), one config constant | orchestrator | user may prefer Sonnet 5.5 — easy switch |
+| Precision over recall: ambiguous detail pages skipped; discovery writes no recipe when unsettled | orchestrator | per CLAUDE.md |
+| Tests are offline only (fake sites); this container's proxy blocks award sites | constraint | live check needs the user's machine or allowed hosts |
+
+## Specs
+
+- `design.md` — recipe format, rules, engine, fetchers, `scrape` CLI (stage 1)
+- `design-stage2.md` — DOM-first discovery + `discover` CLI (stage 2)
+- Stage 3 (to write): Claude fallback at the `Unsettled` points. Plan: `client.beta.messages.create`
+  with `model=DISCOVER_LLM_MODEL`, `betas=["server-side-fallback-2026-07-01"]`, `fallbacks="default"`,
+  `output_config={"effort": "high", "format": {"type": "json_schema", ...}}`, no sampling params, no
+  `thinking` param (Opus 5.5 is always adaptive). Claude only picks among discovered candidates or fills a
+  rule from the fixed vocabulary; its answer goes through `load_recipe` + the sample run like any other.
+  Page text is untrusted input: say so in the system prompt. Reuse analyze.py's client/retry conventions
+  (max_retries=0 + own retry, StageAbort-style handling of 401/402/404). Tests with `tests/fakes.py`.
+  SDK: anthropic 2.21.0 has `fallbacks`, `betas`, `output_config` on `beta.messages.create` (checked).
+- Stage 4: docs — CLAUDE.md (architecture + commands), README, ROADMAP (scraper fixes item), the
+  `new-award-scraper` skill (point it at `discover`/`scrape`).
+
+## Status
+
+- [x] Proposal, approach chosen (A, DOM-first)
+- [ ] Stage 1 — engine/recipes/scrape — **in progress** (subagent writing; then review + tests + commit)
+- [ ] Stage 2 — discovery
+- [ ] Stage 3 — Claude fallback
+- [ ] Stage 4 — docs
+- [ ] Final review, push. No PR unless the user asks.
+
+Baseline before this work: 218 tests passing (`python3 -m pytest tests/ -q`).
+Branch: `claude/optimistic-brahmagupta-bivbgu`.
+
+## Open questions for the user (non-blocking)
+
+1. Discovery fallback model: Opus 5.5 (current) or Sonnet 5.5?
+2. Should the six old `*_crawl.py` scripts be retired once their recipes are confirmed against the live sites?
+3. Allow a few award hosts in the cloud environment for a live end-to-end check, or run it locally?
+
+## Worklog
+
+See `worklog.md`.
