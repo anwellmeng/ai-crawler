@@ -16,10 +16,10 @@ DB_PATH = DATA_DIR / "pipeline.db"
 # -------
 # Crawl Settings
 CRAWL_CONCURRENCY = 10
-CRAWL_MAX_DEPTH = 2
 CRAWL_MAX_PAGES = 8
 CRAWL_KEYWORDS = ["contact","email"]
-CRAWL_KEYWORD_WEIGHT = 0.7
+CRAWL_PAGE_TIMEOUT = 30.0  # seconds a page may take to load (crawl4ai's own default is 60)
+CRAWL_SITE_BUDGET = 120.0  # seconds per site; once spent, its remaining contact pages are skipped
 CRAWL_RETRY_DELAY = 8.0   # seconds to wait before reading a blank or bot-wall page on the second try
 CRAWL_SECOND_PASS_PAUSE = 5.0  # seconds before each site in the second pass, which takes blocked sites one at a time
 # -------
@@ -38,8 +38,20 @@ BLOCKED_DOMAINS: frozenset = frozenset([
     "youtube.com", "youtu.be",
     "tiktok.com",
     "pinterest.com",
-    # Book catalogues (not author contact pages)
+    # Book catalogues and bookstores (not author contact pages)
     "goodreads.com",
+    "bookshop.org", "barnesandnoble.com", "indiebound.org", "booksamillion.com",
+    "powells.com", "waterstones.com", "thriftbooks.com", "abebooks.com",
+    "books.google.com", "play.google.com", "books.apple.com", "kobo.com",
+    "audible.com", "target.com", "walmart.com",
+])
+# Newsletter and website-builder hosts: stripped from contact_links at export
+# only (an author's own site may well be hosted there, so ingest keeps them).
+BLOCKED_LINK_DOMAINS: frozenset = frozenset([
+    "mailerlite.com", "mailchimp.com", "mailchi.mp", "list-manage.com", "eepurl.com",
+    "ck.page", "convertkit.com", "kit.com", "e2ma.net", "sibforms.com", "icpage.net",
+    "constantcontact.com", "constantcontactpages.com", "substack.com", "beehiiv.com",
+    "flodesk.com", "wix.com",
 ])
 # -------
 # Junk email domains — placeholders and website platforms. Addresses on these

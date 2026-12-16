@@ -1,10 +1,13 @@
 import csv
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from author_crawler import db
+from author_crawler import export
 from author_crawler import ingest
 
 AUTHOR_URLS = [
@@ -155,6 +158,114 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(result, 0)
         rows = self._rows()
         self.assertEqual(len(rows), 1)
+
+
+class TestInputCleaning(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.csv_path = Path(self._tmp.name) / "winners.csv"
+        patcher = patch.object(db, "DB_PATH", Path(self._tmp.name) / "test.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
+
+    def _ingest(self, *rows, encoding="utf-8"):
+        with self.csv_path.open("w", newline="", encoding=encoding) as f:
+            csv.writer(f).writerows([r if isinstance(r, list) else [r] for r in rows])
+        out = StringIO()
+        with redirect_stdout(out):
+            code = ingest.ingest(self.csv_path)
+        return code, out.getvalue()
+
+    def _rows(self):
+        with db.get_conn() as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM authors ORDER BY rowid")]
+
+    def _urls(self):
+        return [r["url"] for r in self._rows()]
+
+    def test_one_page_spelled_many_ways_is_one_author(self):
+        code, printed = self._ingest("https://JaneDoe.test/", "http://www.janedoe.test", "https://janedoe.test/#top",
+                                     "https://janedoe.test/?utm_source=x")
+        self.assertEqual((code, self._urls()), (0, ["https://janedoe.test/"]))
+        self.assertIn("Ingested 1 new", printed)
+        self.assertIn("3 repeated", printed)
+        self.assertIn("0 already in database", printed)
+
+    def test_matches_an_old_row_stored_as_it_was_written(self):
+        # Inserting it again would crawl and mail the author twice.
+        with db.get_conn() as conn:
+            conn.execute("INSERT INTO authors (url, crawl_status, batch_id) VALUES ('https://www.JaneDoe.test.', 'crawled', 1)")
+            conn.execute("INSERT INTO authors (url, batch_id) VALUES ('http://[broken', 1)")
+        _, printed = self._ingest("http://janedoe.test/")
+        row = self._rows()[0]
+        self.assertEqual(len(self._rows()), 2)
+        self.assertEqual((row["url"], row["crawl_status"], row["batch_id"]), ("https://www.JaneDoe.test.", "crawled", 2))
+        self.assertIn("1 already in database", printed)
+
+    def test_single_page_app_routes_are_different_pages(self):
+        self._ingest("https://awards.test/#!/A/p/1", "https://awards.test/#!/B/p/2")
+        self.assertEqual(len(self._urls()), 2)
+
+    def test_reports_cells_that_are_not_one_address(self):
+        bad = ["https://a.test/ also  https://www.b.test/x", "https://a.test,https://b.test", "https://a.test,",
+               "janedoe.test", "jane@janedoe.test", "ftp://a.test/", "https://localhost/", "n/a", "http://[x"]
+        code, printed = self._ingest("url", *bad, "https://good.test/?next=https://x.test/")
+        self.assertEqual((code, self._urls()), (0, ["https://good.test/?next=https://x.test/"]))
+        self.assertIn(f"{len(bad)} unusable", printed)
+        self.assertIn("line 2: https://a.test/ also", printed)
+        self.assertIn("line 5: janedoe.test", printed)
+
+    def test_long_lists_of_bad_cells_are_cut(self):
+        _, printed = self._ingest("url", *["n/a"] * 13, "https://good.test/")
+        self.assertEqual(printed.count("  line "), 10)
+        self.assertIn("and 3 more", printed)
+
+    def test_first_row_without_header_is_never_lost(self):
+        _, printed = self._ingest("janedoe.test", "https://good.test/")
+        self.assertIn("line 1: janedoe.test", printed)
+        self._ingest("https://first.test/", "https://second.test/", encoding="utf-8-sig")  # Excel
+        self.assertIn("https://first.test/", self._urls())
+
+    def test_refuses_an_export(self):
+        for header in (["url", "emails", "contact_links"], export._COLUMNS):
+            with self.subTest(header):
+                code, printed = self._ingest(header, ["https://a.test/"] + [""] * (len(header) - 1))
+                self.assertEqual((code, self._rows()), (1, []))
+                self.assertIn("export", printed)
+
+    def test_nothing_usable_stops_before_exporting_the_last_list(self):
+        self._ingest("https://a.test/")
+        for rows in (["url"], [], ["url", "n/a"], ["https://bookshop.org/p/1"]):
+            with self.subTest(rows):
+                code, printed = self._ingest(*rows)
+                self.assertEqual(code, 1)
+                self.assertIn("no usable URL", printed)
+        self.assertIn("1 blocked", printed)
+        self.assertEqual([r["batch_id"] for r in self._rows()], [1])
+
+    def _source(self):
+        (row,) = self._rows()
+        return row["source_award"], row["source_url"]
+
+    def test_records_the_award_page(self):
+        self._ingest(["author_website_url", "page"], ["https://a.test/", "https://www.award.test/w/1"],
+                     ["https://www.a.test", "https://award.test/w/2"])
+        self.assertEqual(self._source(), ("award.test", "https://www.award.test/w/1"))
+
+    def test_without_an_award_page_the_file_name_is_the_source(self):
+        self._ingest("https://a.test/")
+        self.assertEqual(self._source(), ("winners", None))
+
+    def test_latest_award_wins_but_never_erases_a_page(self):
+        self._ingest("https://a.test/")
+        self._ingest(["https://a.test/", "https://one.test/w"])
+        self.assertEqual(self._source(), ("one.test", "https://one.test/w"))
+        self._ingest(["https://a.test/", "https://two.test/w"])
+        self.assertEqual(self._source(), ("two.test", "https://two.test/w"))
+        self._ingest(["https://a.test/", "Fiction"])
+        self.assertEqual(self._source(), ("two.test", "https://two.test/w"))
 
 
 class TestIngestCustomPath(unittest.TestCase):

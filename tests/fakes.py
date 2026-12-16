@@ -29,6 +29,7 @@ def fake_anthropic(text="{}", raises=None, message_=None, side_effect=None):
     if side_effect is None:
         side_effect = raises
     cls = MagicMock()
+    cls.return_value.close = AsyncMock()
     cls.return_value.messages.create = AsyncMock(
         side_effect=side_effect, return_value=message_ or message(text)
     )

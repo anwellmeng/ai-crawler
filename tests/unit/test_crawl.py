@@ -38,10 +38,12 @@ class FakeSite:
         self.called_urls: list[str] = []
         self.delays: list[float] = []
         self.browsers: list = []
+        self.configs: list = []
 
     async def arun(self, url, config=None):
         self.called_urls.append(url)
         self.delays.append(config.delay_before_return_html)
+        self.configs.append(config)
         page = self.pages.get(url, _fake_result())
         if isinstance(page, list):
             page = page.pop(0)
@@ -292,6 +294,13 @@ class TestCrawl(_CrawlCase):
                 self.assertIn("ERR_NAME_NOT_RESOLVED", error)
                 self.assertNotIn("\n", error)
 
+    def test_unreachable_reason_is_the_real_one(self):
+        error = ("Unexpected error in _crawl_web at line 558 in wrap_api_call (../../../Library/Frameworks/x.py):\n"
+                 "Error: Page.content: Target closed\n\nCode context:\n 553  ...")
+        self._insert()
+        self._run(FakeSite({TEST_URL: RuntimeError(error)}))
+        self.assertEqual(self._row()["crawl_error"], f"unreachable: Page.content: Target closed: {TEST_URL}")
+
     def test_a_bad_contact_page_does_not_lose_the_site(self):
         problems = {
             "blocked": [_fake_result(WALL), _fake_result(WALL)],
@@ -364,6 +373,74 @@ class TestCrawl(_CrawlCase):
         with patch.object(crawl, "AsyncWebCrawler", ClosingFails), \
              self.assertRaises(asyncio.CancelledError):
             asyncio.run(interrupt())
+
+
+class TestTimeLimits(_CrawlCase):
+    LINKS = [f"{TEST_URL}/contact-{n}" for n in range(3)]
+
+    def _site(self, seconds_per_page):
+        """A site where every page load moves the clock on."""
+        case = self
+        self.now = 1000.0
+
+        class SlowSite(FakeSite):
+            async def arun(self, url, config=None):
+                case.now += seconds_per_page
+                return await super().arun(url, config)
+
+        return SlowSite({TEST_URL: _fake_result("Home page. " + PROSE, self.LINKS),
+                         **{u: _fake_result("Contact page. " + PROSE) for u in self.LINKS}})
+
+    def _run_timed(self, site):
+        with patch.object(crawl.time, "monotonic", lambda: self.now):
+            return self._run(site)
+
+    def test_slow_site_keeps_what_was_read(self):
+        self._insert()
+        site = self._site(crawl.CRAWL_SITE_BUDGET / 2 + 1)
+        self.assertEqual(self._run_timed(site), 0)
+        row = self._row()
+        self.assertEqual(site.called_urls, [TEST_URL, self.LINKS[0]])
+        self.assertEqual(row["markdown"].count("<!-- page:"), 2)
+        self.assertEqual(row["crawl_error"], "; ".join(f"out of time: {u}" for u in self.LINKS[1:]))
+
+    def test_waiting_in_the_queue_does_not_count(self):
+        for n in range(4):
+            self._insert(f"https://queued{n}.test", crawl_status="pending")
+        self._insert()
+        site = self._site(crawl.CRAWL_SITE_BUDGET / 5)
+        with patch.object(crawl, "CRAWL_CONCURRENCY", 1):
+            self._run_timed(site)
+        self.assertIsNone(self._row()["crawl_error"])
+
+    def test_second_pass_has_the_same_limit(self):
+        blocked = "; ".join(f"blocked: {u}" for u in self.LINKS)
+        site = self._site(crawl.CRAWL_SITE_BUDGET + 1)
+        with patch.object(crawl.time, "monotonic", lambda: self.now):
+            _, markdown, note = asyncio.run(crawl._second_look(
+                site, (TEST_URL, f"<!-- page: {TEST_URL} -->\n{PROSE}", blocked),
+                crawl.CrawlerRunConfig(), asyncio.Semaphore(1)))
+        self.assertEqual(site.called_urls, self.LINKS[:1])
+        self.assertIn("Contact page.", markdown)
+        self.assertEqual(note, "; ".join(f"blocked: {u}" for u in self.LINKS[1:]))
+
+    def test_every_load_is_quiet_and_has_the_page_timeout(self):
+        self._insert()
+        site = FakeSite({TEST_URL: _fake_result(WALL)})  # covers the retry and the second pass too
+        self._run(site)
+        self.assertEqual(len(site.configs), 4)
+        self.assertEqual({c.page_timeout for c in site.configs}, {crawl.CRAWL_PAGE_TIMEOUT * 1000})
+        self.assertFalse(any(c.verbose for c in site.configs + site.browsers))
+
+    def test_logs_one_line_per_site(self):
+        self._insert()
+        self._insert("https://dead.test")
+        with self.assertLogs("author_crawler.crawl", "INFO") as logs:
+            self._run(FakeSite({"https://dead.test": RuntimeError("net::ERR_NAME_NOT_RESOLVED")}))
+        lines = [r.getMessage() for r in logs.records]
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(any(TEST_URL in m and "1 page" in m for m in lines), lines)
+        self.assertTrue(any("dead.test" in m and "ERR_NAME_NOT_RESOLVED" in m for m in lines), lines)
 
 
 class TestSecondPass(_CrawlCase):
