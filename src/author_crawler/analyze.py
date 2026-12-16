@@ -443,7 +443,10 @@ async def check_llm() -> str | None:
     client = make_client()
     if client is None:
         return "ANTHROPIC_API_KEY is not set (see .env.example)."
-    problem = await _probe(client)
+    try:
+        problem = await _probe(client)
+    finally:
+        await client.close()  # or the event loop closes under its open connections
     if problem is None:
         return None
     if isinstance(problem, RateLimitError) and not isinstance(problem, _SPEND_LIMIT):
@@ -513,6 +516,7 @@ async def analyze(concurrency: int | None = None) -> int:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await client.close()
 
     print(f"Analyze complete: {done} done, {failed} failed, {skipped} skipped.")
     return 1 if failed and not done else 0

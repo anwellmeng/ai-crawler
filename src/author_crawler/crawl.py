@@ -35,9 +35,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from contextlib import nullcontext
 from typing import Awaitable, Callable, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 from crawl4ai import AsyncWebCrawler
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
@@ -45,31 +46,19 @@ from .config import (
     CRAWL_CONCURRENCY,
     CRAWL_KEYWORDS,
     CRAWL_MAX_PAGES,
+    CRAWL_PAGE_TIMEOUT,
     CRAWL_RETRY_DELAY,
     CRAWL_SECOND_PASS_PAUSE,
+    CRAWL_SITE_BUDGET,
 )
 
 from .db import get_conn
+from .utils import page_key, site
 from .emails import IMAGE_EXTENSIONS, links_on_page, page_marker, split_pages
 
 logger = logging.getLogger(__name__)
 
 _KEYWORD_RE = re.compile("|".join(re.escape(k) for k in CRAWL_KEYWORDS), re.IGNORECASE)
-
-
-# ── URLs ──────────────────────────────────────────────────────────────────────
-
-def _site(url: str) -> str:
-    """Lowercase host without a leading "www.": the unit for "same site"."""
-    return (urlparse(url).hostname or "").removeprefix("www.")
-
-
-def _page_key(url: str) -> str:
-    """Host + path + query: identifies a page whatever the scheme, www,
-    fragment or trailing slash."""
-    parsed = urlparse(url)
-    key = _site(url) + parsed.path.rstrip("/")
-    return f"{key}?{parsed.query}" if parsed.query else key
 
 
 # ── Link extraction ───────────────────────────────────────────────────────────
@@ -81,25 +70,25 @@ def _contact_links(result, base_url: str, limit: int) -> list[str]:
     after redirects.
     """
     internal = result.links.get("internal", [])
-    base_site = _site(base_url)
-    seen = {_page_key(base_url)}
+    base_site = site(base_url)
+    seen = {page_key(base_url)}
     out: list[str] = []
     for link in internal:
         href = link.get("href", "").strip()
         if not href:
             continue
         try:
-            full = urljoin(base_url, href)
+            full = urldefrag(urljoin(base_url, href))[0]  # a "#!/route" is the same page here
             parsed = urlparse(full)
-            same_site = parsed.scheme in ("http", "https") and _site(full) == base_site
+            same_site = parsed.scheme in ("http", "https") and site(full) == base_site
         except ValueError:  # a malformed href must not cost the site its other pages
             continue
-        if not same_site or _page_key(full) in seen:
+        if not same_site or page_key(full) in seen:
             continue
         text = link.get("text", "")
         if _KEYWORD_RE.search(parsed.path) or _KEYWORD_RE.search(text):
-            seen.add(_page_key(full))
-            out.append(parsed._replace(fragment="").geturl())
+            seen.add(page_key(full))
+            out.append(full)
         if len(out) >= limit:
             break
     return out
@@ -157,7 +146,9 @@ def _why_unreachable(error: str) -> str:
         return found.group(0)
     if "timeout" in error.lower():
         return "timeout"
-    return " ".join(error.split())[:100] or "unknown"
+    # crawl4ai wraps the real reason: "...:\nError: <reason>\n\nCode context:..."
+    reason = re.search(r"^Error: (.+)$", error, re.MULTILINE)
+    return " ".join((reason.group(1) if reason else error).split())[:100] or "unknown"
 
 
 async def _fetch_once(crawler, url: str, run_config) -> tuple[object, str | None, str | None]:
@@ -187,6 +178,14 @@ async def _fetch_page(crawler, url: str, run_config) -> tuple[object, str | None
     return result, markdown, f"{problem}: {url}" if problem else None
 
 
+def _logged(start: float, outcome: tuple) -> tuple:
+    """Log one line for a finished site and pass the outcome on."""
+    url, markdown, note = outcome
+    what = f"{len(split_pages(markdown))} page(s) stored" if markdown is not None else "failed"
+    logger.info("%s: %s%s (%.0f s)", url, what, f" [{note}]" if note else "", time.monotonic() - start)
+    return outcome
+
+
 # ── Per-author crawl ──────────────────────────────────────────────────────────
 
 async def _crawl_one(
@@ -202,32 +201,37 @@ async def _crawl_one(
     bad (None if there were none).
     """
     async with semaphore:
+        start = time.monotonic()  # the budget runs from the slot, not from the queue
         try:
             root, markdown, problem = await _fetch_page(crawler, url, run_config)
             if problem:
-                return url, None, problem
+                return _logged(start, (url, None, problem))
 
             root_url = root.redirected_url or url
             pages = [(root_url, markdown)]
-            stored = {_page_key(root_url), _page_key(url)}
+            stored = {page_key(root_url), page_key(url)}
             problems: list[str] = []
 
-            for sub_url in _contact_links(root, root_url, limit=CRAWL_MAX_PAGES - 1):
+            links = _contact_links(root, root_url, limit=CRAWL_MAX_PAGES - 1)
+            for i, sub_url in enumerate(links):
+                if time.monotonic() - start > CRAWL_SITE_BUDGET:
+                    problems += [f"out of time: {u}" for u in links[i:]]
+                    break
                 sub, markdown, problem = await _fetch_page(crawler, sub_url, run_config)
                 if problem:
                     problems.append(problem)
                     continue
                 final = sub.redirected_url or sub_url
                 # A sub-page that redirects home or off-site adds nothing.
-                if _page_key(final) in stored or _site(final) != _site(root_url):
+                if page_key(final) in stored or site(final) != site(root_url):
                     continue
-                stored.add(_page_key(final))
+                stored.add(page_key(final))
                 pages.append((final, markdown))
 
             joined = "\n\n".join(page_marker(u) + md for u, md in pages)
-            return url, joined, "; ".join(problems) or None
+            return _logged(start, (url, joined, "; ".join(problems) or None))
         except Exception as exc:
-            return url, None, str(exc)
+            return _logged(start, (url, None, str(exc)))
 
 
 # ── DB writes (called from main coroutine, no concurrency) ────────────────────
@@ -264,7 +268,7 @@ def _mark_crawl_failed(url: str, error: str) -> None:
 def _without_problems_for(crawl_error: str, link: str) -> str | None:
     """crawl_error minus the entries about `link` (each ends in ": <url>")."""
     keep = [e for e in crawl_error.split("; ")
-            if e and _page_key(e.rsplit(": ", 1)[-1]) != _page_key(link)]
+            if e and page_key(e.rsplit(": ", 1)[-1]) != page_key(link)]
     return "; ".join(keep) or None
 
 
@@ -329,7 +333,7 @@ def _own_identity() -> BrowserConfig:
     That is not the main pass's setting because some other sites refuse any
     browser that says so.
     """
-    config = BrowserConfig()
+    config = BrowserConfig(verbose=False)
     config.user_agent = None
     config.headers.pop("sec-ch-ua", None)  # BrowserConfig derives it from the user agent
     return config
@@ -344,18 +348,21 @@ async def _second_look(crawler, job, run_config, semaphore):
     only the blocked pages. job is a _crawl_one outcome, and so is the result."""
     url, markdown, note = job
     async with semaphore:
+        start = time.monotonic()
         await asyncio.sleep(CRAWL_SECOND_PASS_PAUSE)
         if markdown is None:
             return await _crawl_one(crawler, url, run_config, nullcontext())
         for link in _blocked_links(note):
+            if time.monotonic() - start > CRAWL_SITE_BUDGET:
+                break
             stored = [url, *(u for u, _ in split_pages(markdown))]
-            target = (url, link, {_site(u) for u in stored}, {_page_key(u) for u in stored})
+            target = (url, link, {site(u) for u in stored}, {page_key(u) for u in stored})
             _, page, problem = await _rescan_one(crawler, target, run_config, nullcontext())
             if page:
                 markdown += "\n\n" + page_marker(page[0]) + page[1]
             if not problem:
                 note = _without_problems_for(note or "", link)
-        return url, markdown, note
+        return _logged(start, (url, markdown, note))
 
 
 # ── Stage entry points ────────────────────────────────────────────────────────
@@ -370,11 +377,11 @@ async def _run_browser(
     """Run worker(crawler, item, run_config, semaphore) for every item in one
     browser, calling handle(result) here in the main coroutine as each finishes.
     Workers never touch the DB; handle may."""
-    run_config = CrawlerRunConfig()
+    run_config = CrawlerRunConfig(verbose=False, page_timeout=int(CRAWL_PAGE_TIMEOUT * 1000))
     semaphore = asyncio.Semaphore(concurrency)
 
     try:
-        async with AsyncWebCrawler(config=browser_config or BrowserConfig()) as crawler:
+        async with AsyncWebCrawler(config=browser_config or BrowserConfig(verbose=False)) as crawler:
             tasks = [
                 asyncio.create_task(worker(crawler, item, run_config, semaphore))
                 for item in items
@@ -423,7 +430,7 @@ async def crawl(concurrency: int | None = None) -> int:
         if _blocked_links(note):
             blocked[url] = outcome
         completed = counts["succeeded"] + counts["failed"]
-        if completed % 100 == 0:
+        if completed % 25 == 0:
             print(f"  {completed}/{len(urls)} complete …")
 
     await _run_browser(urls, _crawl_one, handle, concurrency)
@@ -466,11 +473,11 @@ def _rescan_target(url: str, markdown: str, link: str) -> tuple[str, set[str], s
     """
     stored = [u for u, _ in split_pages(markdown)]
     try:
-        sites = {_site(u) for u in [url, *stored]}
-        keys = {_page_key(u) for u in [url, *stored]}
+        sites = {site(u) for u in [url, *stored]}
+        keys = {page_key(u) for u in [url, *stored]}
         if not links_on_page([link], markdown):
             return None
-        if _site(link) not in sites or _page_key(link) in keys:
+        if site(link) not in sites or page_key(link) in keys:
             return None
     except ValueError:  # an unparseable URL, e.g. "http://[x"
         return None
@@ -482,13 +489,16 @@ async def _rescan_one(crawler, job, run_config, semaphore):
     gained a new on-site page, and both are None if it gained nothing."""
     url, link, sites, keys = job
     async with semaphore:
+        start = time.monotonic()
         result, markdown, problem = await _fetch_page(crawler, link, run_config)
+        final = result.redirected_url or link if not problem else None
+        gained = not problem and site(final) in sites and page_key(final) not in keys
+        logger.info("%s: rescan %s (%.0f s)", url,
+                    problem or ("new page stored" if gained else "nothing new"),
+                    time.monotonic() - start)
         if problem:
             return url, None, problem
-        final = result.redirected_url or link
-        if _site(final) not in sites or _page_key(final) in keys:
-            return url, None, None
-        return url, (final, markdown), None
+        return url, ((final, markdown) if gained else None), None
 
 
 async def rescan(concurrency: int | None = None) -> int:
@@ -513,7 +523,7 @@ async def rescan(concurrency: int | None = None) -> int:
         target = _rescan_target(row["url"], row["markdown"] or "", row["contact_page_url"].strip())
         if target:
             link, sites, keys = target
-            if _page_key(link) in map(_page_key, _blocked_links(row["crawl_error"])):
+            if page_key(link) in map(page_key, _blocked_links(row["crawl_error"])):
                 continue  # it refused the second pass too; don't come back under another name
             jobs.append((row["url"], link, sites, keys))
     if not jobs:

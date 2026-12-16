@@ -211,6 +211,20 @@ class TestFailureHandling(_AnalyzeCase):
             code, statuses, create = self._run_three()
         self.assertEqual((code, statuses), (analyze.ABORTED, ["pending"] * 3))
 
+    def test_the_client_is_closed_however_the_stage_ends(self):
+        # Left open, every run leaves "Event loop is closed" tracebacks in the log.
+        for error in (None, status_error(401), KeyboardInterrupt()):
+            with self.subTest(repr(error)):
+                with db.get_conn() as conn:
+                    conn.execute("DELETE FROM authors")
+                self._insert()
+                fake = fake_anthropic(GOOD_REPLY, raises=error)
+                try:
+                    self._run(fake)
+                except KeyboardInterrupt:
+                    pass
+                fake.return_value.close.assert_awaited_once()
+
     def test_rate_limit_gets_six_attempts_per_row(self):
         code, statuses, create = self._run_three(raises=status_error(429))
         self.assertEqual((code, statuses), (1, ["failed"] * 3))
@@ -242,6 +256,12 @@ class TestCheckLlm(_AnalyzeCase):
         self.assertIn("401", self._check(raises=status_error(401))[0])
         for cls in SPEND_LIMITS:
             self.assertIsNotNone(self._check(raises=status_error(429, cls=cls))[0])
+
+    def test_the_client_is_closed(self):
+        fake = fake_anthropic(GOOD_REPLY)
+        with patch.object(analyze, "AsyncAnthropic", fake):
+            asyncio.run(analyze.check_llm())
+        fake.return_value.close.assert_awaited_once()
 
     def test_rate_limit_is_not_a_problem(self):
         self.assertIsNone(self._check(raises=status_error(429))[0])

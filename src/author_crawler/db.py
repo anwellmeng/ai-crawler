@@ -24,6 +24,8 @@ _ADDED_COLUMNS = {
     "contact_page_url": "TEXT",
     "email_pages": "TEXT",
     "rescanned": "INTEGER DEFAULT 0",
+    "source_award": "TEXT",
+    "source_url": "TEXT",
 }
 
 
@@ -71,6 +73,10 @@ def init_db() -> None:
 
                 -- ingestion batch: stamped by ingest, scopes export to a single run
                 batch_id         INTEGER,
+
+                -- provenance: where the input file got the URL (latest file wins)
+                source_award     TEXT,   -- host of source_url, else the CSV file's name
+                source_url       TEXT,   -- page the URL was scraped from (CSV column 2)
 
                 created_at       TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at       TEXT NOT NULL DEFAULT (datetime('now'))

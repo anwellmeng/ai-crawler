@@ -47,6 +47,8 @@ def _configure_logging() -> None:
             logging.FileHandler(LOGS_DIR / "pipeline.log", encoding="utf-8"),
         ],
     )
+    for name in ("httpx", "httpx2", "httpcore"):  # one INFO line per request otherwise
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 # ── Command handlers ──────────────────────────────────────────────────────────
@@ -353,7 +355,10 @@ def cmd_debug_analyze(args: argparse.Namespace) -> int:
         return 1
 
     async def _call():
-        return await client.messages.create(**build_request(markdown))
+        try:
+            return await client.messages.create(**build_request(markdown))
+        finally:
+            await client.close()
 
     try:
         message = asyncio.run(_call())

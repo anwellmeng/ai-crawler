@@ -1,5 +1,6 @@
 import argparse
 import csv
+import logging
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -447,6 +448,18 @@ class TestDebugAnalyze(_TempDbCase):
         self.assertEqual(code, 0)
         self.assertIn("raw reply", out)
         create_of(fake).assert_awaited_once_with(**analyze.build_request("page"))
+
+
+class TestLogging(unittest.TestCase):
+    def test_one_line_per_request_stays_out_of_the_log(self):
+        names = ("httpx", "httpx2", "httpcore")
+        before = {n: logging.getLogger(n).level for n in names}
+        self.addCleanup(lambda: [logging.getLogger(n).setLevel(v) for n, v in before.items()])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pipeline, "LOGS_DIR", Path(tmp)), \
+             patch.object(pipeline.logging, "basicConfig"), patch.object(pipeline.logging, "FileHandler"):
+            pipeline._configure_logging()
+        for name in names:
+            self.assertFalse(logging.getLogger(name).isEnabledFor(logging.INFO), name)
 
 
 class TestMain(_TempDbCase):

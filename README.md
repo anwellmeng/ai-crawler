@@ -40,7 +40,9 @@ ANTHROPIC_API_KEY=your_key_here
 
 **4. Prepare your input CSV:**
 
-Create `data/inputs/authors.csv` with one URL per row in the first column. A header row is optional — the pipeline detects and skips it automatically.
+Create `data/inputs/authors.csv` with one URL per row in the first column. A header row is optional — the pipeline detects and skips it automatically. An optional second column can hold the page you found the author on (an award's winner page); it is carried through to the export.
+
+Before anything is crawled, the list is cleaned: different spellings of one address count once (also against earlier lists), bookstore and social media links are skipped, and cells that aren't exactly one web address are listed on screen. An export file is refused as input.
 
 ```
 https://www.authorname.com/
@@ -88,10 +90,10 @@ The pipeline has four stages that can also be run individually:
 
 | Command | What it does |
 |---|---|
-| `ingest` | Loads `authors.csv` into the database and tags every URL in the file with a new ingestion batch. Safe to re-run — crawl/analyze progress is never touched. |
+| `ingest` | Loads `authors.csv` into the database and tags every URL in the file with a new ingestion batch. Safe to re-run — crawl/analyze progress is never touched. Cleans the list first (see above). |
 | `crawl` | Fetches each homepage and its contact pages, and stores their Markdown in the DB. Bot checks, error pages, parked domains and blank pages are detected; a bot check or blank page gets one more try after 8 seconds. Sites still showing a bot check are tried once more at the end, slowly and one at a time. |
 | `analyze` | Sends each site's Markdown to Claude, then checks every email and link it returns against the page. |
-| `export` | Writes one row per site of the most recent ingestion to `data/outputs/export.csv`, including sites that failed. Add `--all` (`-a`) for all past ingestions. |
+| `export` | Writes one row per site of the most recent ingestion to `data/outputs/export.csv`, including sites that failed. Looks up each email's domain first, so it needs a connection. Add `--all` (`-a`) for all past ingestions. |
 | `retry` | Sets failed crawls, sites without an email whose contact page failed, and failed or skipped analyses back to `pending`. Limit it with `--crawl` or `--analyze`. |
 | `reset` | **Destructive.** Sets every row back to `pending` and wipes the crawled markdown and extracted results. Asks first. |
 | `reset --hard` | **Destructive.** Backs the database up to `data/backups/`, then deletes it. Asks first. |
@@ -126,9 +128,11 @@ python3 -m author_crawler export --all  # every ingestion
 | `status` | `ok` (has an email to send to), `form only`, `nothing found`, or `check by hand` |
 | `author_emails` | Reach the author directly. Safe to bulk-send |
 | `rep_emails` | Agent, publicist or booking contacts. Safe to bulk-send, but not with a "Dear author" template |
-| `check_emails` | **Don't bulk-send.** Not found word for word on the page, or someone else's (a shop, publisher or web designer) |
+| `check_emails` | **Don't bulk-send.** Not found word for word on the page, someone else's (a shop, publisher or web designer), or on a domain that can't take mail (see `note`) |
 | `contact_links` | Contact pages and forms |
 | `note` | Which page the email was on, and what went wrong if something did |
+| `source_award` | Website of the award the author came from, or your input file's name if the file had no second column |
+| `source_url` | The page in your input file's second column |
 
 Multiple values in a cell are separated by `; `. "Safe" means the address is really on the site and
 belongs to the right kind of person. It doesn't mean the mailbox still works.
@@ -174,7 +178,7 @@ python3 -m author_crawler crawl
 python3 -m author_crawler analyze
 ```
 
-The `note` column in the export says why a site failed: `blocked`, `blank`, `parked`, `error_page` or `unreachable`.
+The `note` column in the export says why a site failed: `blocked`, `blank`, `parked`, `error_page` or `unreachable`. `out of time` means a contact page was skipped because the site was too slow.
 
 ---
 
@@ -186,6 +190,8 @@ All tunable settings are in `src/author_crawler/config.py`:
 # Crawl settings
 CRAWL_CONCURRENCY = 10      # simultaneous author sites being crawled
 CRAWL_MAX_PAGES   = 8       # root page + up to 7 same-site "contact"/"email" links
+CRAWL_PAGE_TIMEOUT = 30.0   # seconds a page may take to load
+CRAWL_SITE_BUDGET = 120.0   # seconds per site; after that, its remaining contact pages are skipped
 CRAWL_RETRY_DELAY = 8.0     # seconds to wait when a bot check or blank page is loaded again
 CRAWL_SECOND_PASS_PAUSE = 5.0  # seconds before each site in the second pass over blocked sites
 
@@ -196,8 +202,6 @@ LLM_MAX_TOKENS    = 4_000     # max response tokens (thinking counts toward it)
 LLM_CONCURRENCY   = 10        # simultaneous API calls
 LLM_TOKEN_LIMIT   = 60_000    # longer Markdown is cut at the bottom before sending
 ```
-
-(`CRAWL_MAX_DEPTH` and `CRAWL_KEYWORD_WEIGHT` also appear in `config.py` but are no longer used — the crawler fetches the root page plus one hop of keyword-matched links.)
 
 ---
 
@@ -222,7 +226,8 @@ src/author_crawler/
     config.py                # Paths and tunable parameters
     db.py                    # SQLite connection and schema
     emails.py                # Checks emails and links against the page text
-    utils.py                 # is_blocked_url()
+    mail.py                  # Checks that an email's domain can take mail
+    utils.py                 # URL cleaning and blocklists
     scrapers/                # Standalone award-site scrapers that produce input CSVs
 tests/
     unit/                    # Per-module unit tests
@@ -238,7 +243,7 @@ docs/ROADMAP.md              # What's next
 - Addresses written to dodge spam bots are decoded: `name [at] site [dot] com`, `(at)`, `{dot}`, `name AT site DOT com`, `name at gmail.com` and similar.
 - The crawler waits for bot checks to finish on their own. It does not solve CAPTCHAs. The second pass over blocked sites uses the browser's real identity; the main pass uses crawl4ai's default one, which claims to be an older Chrome on Linux.
 - The crawler does **not** currently rate-limit per domain or read `robots.txt`; each site gets up to 8 page fetches in quick succession.
-- Pipeline logging goes to `logs/pipeline.log`. The crawl stage also prints crawl4ai's own per-page output to the terminal.
+- Pipeline logging goes to `logs/pipeline.log`. It has one line per crawled site.
 - Known issues and planned work are tracked in `docs/ROADMAP.md`.
 
 ---

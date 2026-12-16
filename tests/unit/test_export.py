@@ -11,7 +11,8 @@ from author_crawler import db
 from author_crawler import export
 
 
-COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note"]
+COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
+           "source_award", "source_url"]
 
 
 class TestExport(unittest.TestCase):
@@ -97,6 +98,49 @@ class TestExport(unittest.TestCase):
         row = self._one(author_emails="a@b.test", email_pages="https://a.test/; https://a.test/contact")
         self.assertEqual(row["note"], "from https://a.test/; from https://a.test/contact")
 
+    def _with_dead(self, problems, **columns):
+        """(row, what was printed, domains asked about) when DNS reports `problems`."""
+        self._insert(**columns)
+        out = StringIO()
+        with patch.object(export, "check_domains", return_value=problems) as check, redirect_stdout(out):
+            self.assertEqual(export.export(), 0)
+        with self.csv_path.open() as f:
+            (row,) = csv.DictReader(f)
+        return row, out.getvalue(), check.call_args.args[0]
+
+    def test_address_on_a_dead_domain_is_not_sendable(self):
+        row, printed, asked = self._with_dead(
+            {"gone.test": "domain does not exist"}, author_emails="jane@gone.test",
+            contact_links="https://a.test/contact")
+        self.assertEqual(asked, {"gone.test"})
+        self.assertEqual((row["author_emails"], row["check_emails"]), ("", "jane@gone.test"))
+        self.assertEqual(row["status"], "check by hand")
+        self.assertIn("gone.test: domain does not exist", row["note"])
+        self.assertIn("not for bulk", row["note"])
+        self.assertIn("1 address(es) moved", printed)
+        with db.get_conn() as conn:  # recomputed at every export, never stored
+            self.assertEqual(conn.execute("SELECT author_emails FROM authors").fetchone()[0], "jane@gone.test")
+
+    def test_the_other_addresses_stay_sendable(self):
+        row, _, asked = self._with_dead(
+            {"gone.test": "no mail server"}, author_emails="jane@ok.test; jane@gone.test",
+            rep_emails="sam@gone.test", check_emails="x@y.test; jane@gone.test")
+        self.assertEqual(asked, {"ok.test", "gone.test"})  # check_emails need no lookup
+        self.assertEqual((row["status"], row["author_emails"], row["rep_emails"]), ("ok", "jane@ok.test", ""))
+        self.assertEqual(row["check_emails"], "x@y.test; jane@gone.test; sam@gone.test")
+
+    def test_unanswered_lookup_says_to_export_again(self):
+        row, printed, _ = self._with_dead({"slow.test": "could not be checked"}, author_emails="jane@slow.test")
+        self.assertEqual((row["author_emails"], row["check_emails"]), ("", "jane@slow.test"))
+        self.assertIn("Run export again", printed)
+
+    def test_never_analyzed_still_shows_as_such(self):
+        self.assertIn("before the Haiku switch", self._one(author_emails=None)["note"])
+
+    def test_source_is_exported(self):
+        row = self._one(source_award="award.test", source_url="https://award.test/w")
+        self.assertEqual((row["source_award"], row["source_url"]), ("award.test", "https://award.test/w"))
+
     def test_every_site_gets_a_row(self):
         for n, status in enumerate(("done", "failed", "pending", "skipped")):
             self._insert(f"https://{n}.test/", analyze_status=status)
@@ -123,6 +167,24 @@ class TestExport(unittest.TestCase):
         row = self._one(contact_links="https://a.test/contact; https://www.amazon.com/dp/1; "
                                       "https://a.co/x;https://a.test/form")
         self.assertEqual(row["contact_links"], "https://a.test/contact; https://a.test/form")
+
+
+    def test_links_that_cannot_reach_the_author_are_stripped(self):
+        keep = ["https://a.test/#contact", "https://a.test/?page=contact", "https://docs.google.com/forms/d/1",
+                "https://calendly.com/jane"]
+        keep += ["https://help.b.test/", "http://acontact.blogspot.test/"]  # bare, but not this site's homepage
+        drop = ["https://a.test", "https://www.a.test/", "https://jane.ck.page/abc", "http://eepurl.com/x",
+                "https://bookshop.org/p/1", "http://[x"]
+        self.assertEqual(self._one(contact_links="; ".join(drop + keep))["contact_links"], "; ".join(keep))
+
+
+    def test_an_authors_own_site_may_be_on_a_newsletter_host(self):
+        own = "https://jane.substack.com/p/contact-me"
+        row = self._one(url="https://jane.substack.com/", contact_links=f"{own}; https://sam.substack.com/p/hi")
+        self.assertEqual((row["contact_links"], row["status"]), (own, "form only"))
+
+    def test_malformed_site_url_does_not_stop_the_export(self):
+        self.assertEqual(self._one(url="http://[x", contact_links="https://b.test/contact")["url"], "http://[x")
 
 
 class TestDumpMarkdown(unittest.TestCase):
