@@ -99,5 +99,43 @@ class TestGetConn(unittest.TestCase):
         self.assertEqual(row["crawl_status"], "pending")
 
 
+class TestRuns(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        patcher = patch.object(db, "DB_PATH", Path(self._tmp.name) / "test.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        db.init_db()
+
+    def test_init_db_twice_keeps_runs(self):
+        run_id = db.create_run("authors.csv")
+        db.init_db()
+        self.assertEqual(db.get_run(run_id)["file_name"], "authors.csv")
+
+    def test_a_new_run_is_running_and_can_be_updated(self):
+        run_id = db.create_run("authors.csv")
+        self.assertEqual(db.get_run(run_id)["state"], "running")
+        db.update_run(run_id, state="finished", cost=0.25, input_tokens=5, csv_path="x.csv")
+        row = db.get_run(run_id)
+        self.assertEqual((row["state"], row["cost"], row["input_tokens"], row["csv_path"]),
+                         ("finished", 0.25, 5, "x.csv"))
+        with self.assertRaises(ValueError):
+            db.update_run(run_id, file_name="other")
+
+    def test_list_runs_newest_first(self):
+        first, second = db.create_run("a.csv"), db.create_run("b.csv")
+        self.assertEqual([r["id"] for r in db.list_runs()], [second, first])
+
+    def test_init_db_leaves_a_running_run_alone_but_stop_orphaned_runs_stops_it(self):
+        running, finished = db.create_run("a.csv"), db.create_run("b.csv")
+        db.update_run(finished, state="finished")
+        db.init_db()
+        self.assertEqual(db.get_run(running)["state"], "running")
+        self.assertEqual(db.stop_orphaned_runs(), 1)
+        self.assertEqual((db.get_run(running)["state"], db.get_run(finished)["state"]), ("stopped", "finished"))
+        self.assertIsNotNone(db.get_run(running)["ended_at"])
+
+
 if __name__ == "__main__":
     unittest.main()
