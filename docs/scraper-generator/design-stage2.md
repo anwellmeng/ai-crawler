@@ -74,7 +74,8 @@ async def discover(url: str, fetchers: dict[str, Fetcher], *, name: str | None =
 4. **Outside links directly on the page** (author links on the listing itself, per_page "many"): external links,
    not blocked (`is_blocked_url`), not award site, grouped by signature; a group of ≥ 3 distinct sites outside chrome
    regions, larger than any other external group, means "author links are here". Check this BEFORE item groups —
-   a listing of outside links is a one-layer site.
+   a listing of outside links is a one-layer site. Run pagination detection (step 2) on that page too; a verified
+   result goes in `extract.pagination` (valid only with per_page "many"; verification = page 2 has new author links).
 
 5. **Classify sampled pages.** For a group, sample up to `max_samples` members spread across the group (first, last,
    evenly between). Fetch them. Then:
@@ -96,7 +97,9 @@ async def discover(url: str, fetchers: dict[str, Fetcher], *, name: str | None =
    one, and nothing on samples that have none:
    1. `link_text` exact — all author links share one normalised anchor text that isn't the URL itself
       (e.g. "author's website", "visit website"). confidence high
-   2. `label` — all author links share a preceding label (e.g. "Website", "Author"). confidence high
+   2. `label` — all author links share a preceding label (e.g. "Website", "Author"). The label rule matches only
+      when the label equals the WHOLE last text field before the link (see design.md), so derive the label from that
+      field as rules.py sees it — reuse its helper rather than re-reading the DOM. confidence high
    3. `css` with the shared signature. confidence medium
    4. `first_external` with `exclude_urls` = the chrome external links found in step 5. confidence low
    None passes → Unsettled("extract", ...).
