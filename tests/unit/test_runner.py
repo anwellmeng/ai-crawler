@@ -293,3 +293,84 @@ class RunnerTest(unittest.TestCase):
             statuses = {row["url"]: row["status"] for row in csv.DictReader(f)}
         self.assertEqual(sorted(statuses.values()), ["check by hand", "ok"])
         self.assertEqual(r.snapshot()["csv_path"], str(path))
+
+    def analyzed_with_addresses(self):
+        """Fake stages that leave each site with an address to send to."""
+        self.fake_stages()
+        real = analyze.analyze
+
+        async def with_addresses(concurrency=None, on_progress=None, batch_id=None, usage=None):
+            await real(batch_id=batch_id, usage=usage)
+            with db.get_conn() as c:
+                c.execute("UPDATE authors SET author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
+                c.execute("UPDATE authors SET author_emails='john@b.example.com' WHERE url LIKE '%//b.%'")
+            return 0
+
+        p = patch.object(analyze, "analyze", with_addresses)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def recorded(self):
+        with db.get_conn() as c:
+            return sorted(r["address"] for r in c.execute("SELECT address FROM exported"))
+
+    def mailing_list(self, run_id):
+        with (self.tmp / "runs" / f"run-{run_id}-hypermail.csv").open(newline="") as f:
+            return sorted(row["email"] for row in csv.DictReader(f))
+
+    def test_stop_before_export_records_nothing_until_resumed_and_finished(self):
+        self.analyzed_with_addresses()
+        reached = threading.Event()
+
+        async def hang_in_rescan(concurrency=None, on_progress=None, batch_id=None):
+            reached.set()
+            await asyncio.sleep(60)
+
+        r = runner.Run()
+        with patch.object(crawl, "rescan", hang_in_rescan):
+            run_id = r.start(self.list)
+            self.assertTrue(reached.wait(10))
+            r.stop()
+            r.join(10)
+        both = ["jane@a.example.com", "john@b.example.com"]
+        self.assertEqual(db.get_run(run_id)["state"], "stopped")
+        self.assertEqual(self.mailing_list(run_id), both)
+        self.assertEqual(self.recorded(), [])
+
+        r.resume(run_id)
+        r.join(10)
+        self.assertEqual(db.get_run(run_id)["state"], "finished")
+        self.assertEqual(self.recorded(), both)
+
+    def test_stop_during_export_records_nothing(self):
+        self.analyzed_with_addresses()
+        entered, release, seen = self.hold(export, "export")
+        r = runner.Run()
+        run_id = r.start(self.list)
+        self.assertTrue(entered.wait(10))
+        r.stop()
+        release.set()  # the running export finishes and writes both files
+        r.join(10)
+        self.assertEqual(db.get_run(run_id)["state"], "stopped")
+        self.assertEqual(len(self.mailing_list(run_id)), 2)
+        self.assertEqual(self.recorded(), [])
+
+    def test_stop_during_partial_export_of_a_failed_run_still_records(self):
+        self.analyzed_with_addresses()
+
+        async def abort(concurrency=None, on_progress=None, batch_id=None, usage=None):
+            with db.get_conn() as c:
+                c.execute("UPDATE authors SET crawl_status='crawled', analyze_status='done', "
+                          "author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
+            return analyze.ABORTED
+
+        entered, release, seen = self.hold(export, "export")
+        with patch.object(analyze, "analyze", abort):
+            r = runner.Run()
+            run_id = r.start(self.list)
+            self.assertTrue(entered.wait(10))
+            r.stop()
+            release.set()
+            r.join(10)
+        self.assertEqual(db.get_run(run_id)["state"], "failed")
+        self.assertEqual(self.recorded(), ["jane@a.example.com"])

@@ -5,7 +5,8 @@ The do-not-email list is a file the user keeps: every address anywhere in it
 counts (so an old export.csv works as it is), and "@domain.com" covers a
 domain and its subdomains. It is applied to what export writes, never to the
 database. The exported table remembers which addresses have been written to a
-mailing list, so a later batch can point them out.
+mailing list, so a later batch can point them out. A stopped app run writes its
+list but is not remembered.
 """
 
 from __future__ import annotations
