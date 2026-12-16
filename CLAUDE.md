@@ -8,6 +8,8 @@ A four-stage CLI pipeline: a CSV of author-website URLs → headless-browser cra
 
 **Outreach goes out in bulk, so a wrong email is worse than a missed one.** When a change trades recall against precision, choose precision.
 
+A desktop app around the same code is being built (`app.py`, `packaging/`); the plan and its progress are in `docs/HANDOFF.md`.
+
 Six standalone scraper scripts (`src/author_crawler/scrapers/*_crawl.py`) each scrape one book-award website to *produce* the input CSV. They are not wired into the pipeline.
 
 ## Commands
@@ -38,6 +40,11 @@ python3 -m author_crawler reset --hard [--yes]  # DESTRUCTIVE: backs up to data/
 python3 -m pytest tests/ -q
 python3 -m pytest tests/unit/test_crawl.py::TestCrawl::test_crawl_stores_markdown_in_db
 
+# Desktop app (Mac; build in a clean virtual environment)
+pip install -e ".[app,build]" -c packaging/constraints.txt
+pyinstaller packaging/author_crawler.spec --noconfirm      # → dist/Author Crawler.app
+python3 -m author_crawler.app --self-check URL             # browser, one crawl, one Claude call, as JSON; no database
+
 # Award scrapers — each is standalone; run with --help for its flags
 python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pageturner_authors.csv
 ```
@@ -62,6 +69,8 @@ python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pagetur
 
 **`utils.py`** — `is_blocked_url(url, domains=BLOCKED_DOMAINS)`: true if the host (minus `www.`) is in or under an entry. `clean_url`, `page_key` and `site` are the only URL normalization; `site`/`page_key` raise `ValueError` on malformed URLs.
 
+**Desktop app** — `app.py`, so far a bare window plus `--self-check`. `setup_environment()` points Playwright, crawl4ai and tiktoken at the per-user app folder (`AUTHOR_CRAWLER_HOME` overrides it) and must run before they are imported, so `app.py` imports them, and `crawl`/`analyze`, inside functions only. `install_browser()` runs at every start and downloads only what is missing. `packaging/author_crawler.spec` leaves the browser out and filters out `patchright`, whose own PyInstaller hook adds it back. The API key still comes from the environment.
+
 ## Invariants and gotchas
 
 - **Imports are package-relative** (`from .config import …`). Install with `pip install -e .`; tests work without it (`pythonpath` in `pyproject.toml`). `config.PROJECT_ROOT` is derived from the source path, so a non-editable install would put `data/` in the wrong place.
@@ -77,9 +86,10 @@ python3 -m author_crawler.scrapers.pageturner_crawl --output data/inputs/pagetur
 - **WordPress.com walls**: "Checking your browser" clears after a few seconds, but is often followed by a "Confirm you are human" page. The crawler stops there on purpose: no CAPTCHA solving, no stealth mode.
 - **Two browser identities, in this order on purpose.** crawl4ai's default claims Chrome 116 on Linux while page scripts see version 140 on a Mac; WordPress.com's check reacts to that. The real identity says `HeadlessChrome`, which clears WordPress.com (1 of 27 sites blocked instead of 8 to 12, at any speed; December 2026) but is refused by some sites that load with the default. So: default first, real one only for blocked sites. Never the reverse: falling back to a false identity after an honest refusal is evasion.
 - **`brotli>=1.2` is needed** by the Anthropic SDK; with 1.1 every API call fails as a "Connection error" (after being billed).
-- **`batch_id` means "the last input file that named this URL."** Re-ingesting an old CSV pulls its URLs into the newest batch. There is no record of which award site a URL came from.
+- **`batch_id` means "the last input file that named this URL."** Re-ingesting an old CSV pulls its URLs into the newest batch.
 - **Lists are stored joined with `"; "`** and split on `";"`, so a URL containing `;` would be torn apart.
-- **Dependencies are pinned** in `pyproject.toml`; there is no `requirements.txt`.
+- **Dependencies are pinned** in `pyproject.toml`; there is no `requirements.txt`. `packaging/constraints.txt` fixes every version for app builds only.
+- **`playwright` decides the browser version** (1.55.0 is Chromium 140), and bot checks react to that. All crawl results so far are from 140; compare on real sites before upgrading.
 - The `new-award-scraper` skill (`.claude/skills/`) still has a wrong `arun` example and pagination pattern; see the scraper fixes in the roadmap.
 
 ## Testing

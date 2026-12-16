@@ -11,6 +11,7 @@ dependencies = [
   "anthropic==2.21.0",
   "brotli>=1.2",  # the anthropic SDK can't read replies with the 1.1 that crawl4ai allows
   "crawl4ai==0.7.4",
+  "playwright==1.55.0",  # decides the browser version (Chromium 140), which bot checks react to
   "tiktoken==0.11.0",
   "python-dotenv==1.1.1",
   "beautifulsoup4==4.14.0",
@@ -21,6 +22,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest==9.0.3"]
+app = ["pywebview==6.2.1"]
+build = ["pyinstaller==6.22.3"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
