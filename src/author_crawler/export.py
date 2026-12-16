@@ -33,7 +33,7 @@ import hashlib
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
@@ -250,11 +250,16 @@ def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
                 recipients[key][2] = ""
 
 
-def export(all_batches: bool = False, batch_id: int | None = None, out_path: Path | None = None) -> int:
+def export(all_batches: bool = False, batch_id: int | None = None, out_path: Path | None = None,
+           record: Callable[[list[str], int], None] | None = None) -> int:
     """Write the CSV and the mailing list. Scope: `batch_id` if given, else every
     batch with all_batches, else the latest ingestion. out_path defaults to
     export.csv, with the mailing list in hypermail.csv beside it; with another
-    out_path the list is "<name>-hypermail.csv" beside that file."""
+    out_path the list is "<name>-hypermail.csv" beside that file.
+
+    The listed addresses are recorded as exported. With `record`, they are
+    handed to it (with their batch) instead: the app's run records them only
+    if it is not stopped."""
     if out_path:
         out_path = Path(out_path)
         mail_list = out_path.with_name(f"{out_path.stem}-hypermail.csv")
@@ -355,7 +360,7 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
     _replace_file(mail_list, _MAIL_COLUMNS,
                   [clean([*entry, earlier.get(key, "")]) for key, entry in recipients.items()])
     # Only now: an address counts as exported once both files hold it.
-    record_exported(list(recipients), exported_batch)
+    (record or record_exported)(list(recipients), exported_batch)
 
     print(f"Exported {len(rows)} row(s) to {out_path} ({scope})")
     for status in _STATUSES:

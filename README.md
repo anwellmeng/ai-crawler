@@ -87,7 +87,7 @@ A Mac app around the same pipeline, for use without a terminal.
 1. Open the app. The first time, it downloads the browser it needs (about 300 MB on disk); Start stays off until that is done.
 2. Under **Settings**, paste your Anthropic API key. It is kept in the Mac's keychain, and only its last 4 characters are shown. You can replace or remove it there.
 3. Under **Run**, choose a list (`.csv` or `.xlsx`, same format as above) and press **Start**. The screen shows what it is doing, how far it is, and what Claude has cost. The computer is kept awake while it runs.
-4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. Quitting during a run asks first.
+4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. A stopped run still writes its files, but its addresses aren't remembered as exported; resume it and let it finish, and they are. Quitting during a run asks first.
 5. Under **Results**, pick a run, filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
 
 The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Saving applies the do-not-email list as it is at that moment.
@@ -181,7 +181,7 @@ python3 -m author_crawler export --all  # every ingestion
 | Column | Description |
 |---|---|
 | `url` | The author URL from your input CSV |
-| `status` | `ok` (has an email to send to), `form only`, `nothing found`, or `check by hand` |
+| `status` | `ok` (has an email to send to), `form only`, `check by hand`, `nothing found`, `repeat` (its only email is already listed on an earlier row, which `note` names) or `do not email` (nothing left to send, and an email found here is on your do-not-email list) |
 | `author_emails` | Reach the author directly. Safe to bulk-send |
 | `rep_emails` | Agent, publicist or booking contacts. Safe to bulk-send, but not with a "Dear author" template |
 | `check_emails` | **Don't bulk-send.** Not found word for word on the page, someone else's (a shop, publisher or web designer), or on a domain that can't take mail (see `note`) |
@@ -189,6 +189,8 @@ python3 -m author_crawler export --all  # every ingestion
 | `note` | Which page the email was on, and what went wrong if something did |
 | `source_award` | Website of the award the author came from, or your input file's name if the file had no second column |
 | `source_url` | The page in your input file's second column |
+
+An email found on several sites stays only on the first row that lists it, so nobody is mailed twice.
 
 Multiple values in a cell are separated by `; `. "Safe" means the address is really on the site and
 belongs to the right kind of person. It doesn't mean the mailbox still works.
@@ -284,6 +286,8 @@ src/author_crawler/
     crawl.py                 # Stage 2: crawl sites, store Markdown
     analyze.py               # Stage 3: LLM extraction
     export.py                # Stage 4: DB -> CSV
+    suppress.py              # Do-not-email list and export history
+    runner.py                # Runs the stages in order; the app's start, stop and resume
     config.py                # Paths and tunable parameters
     db.py                    # SQLite connection and schema
     emails.py                # Checks emails and links against the page text

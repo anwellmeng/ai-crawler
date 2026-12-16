@@ -83,15 +83,16 @@ callbacks, `runs` table, and `runner.py`. The terminal `run` command now shares
 `runner.run_pipeline`; its printed output and exit codes are unchanged. `runner.Run` has
 `start/stop/resume/snapshot/join` and writes a CSV per run in `data/outputs/runs/`. Ingest and
 export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` describes it.
-262 tests pass.
-**Left in step 2:** the PR (into main) is waiting to be merged.
+659 tests pass (all branches, after the merges).
+**Step 2 is merged** (PR #12).
 
-**Settled:** a stopped app run does not count as exported. The fix is PR #14, which may still be
-open; it is not on the step 3 branch until it is merged into `main` and `main` is merged in.
+**Settled (owner's decision): stopped runs don't count.** A stopped app run still writes its CSV
+and mailing list, but records none of those addresses in `exported`, so later lists don't mark them
+`exported before`. A run that is resumed and finishes records them; finished and failed runs and the
+terminal `run` and `export` commands record as before.
 
 ## Step 3: in progress, branch `feature/app-window` (off main)
-Steps 1 and 2 are merged. PR #14 (stopped runs are not recorded as exported) may still be open:
-merge `main` into this branch once it lands. Design, decided:
+Steps 1 and 2 and PR #14 are merged, and `main` is merged into this branch. Design, decided:
 
 - **Two parts, each pushed when reviewed:** (A) the Python behind the window, testable without a
   window; (B) the page itself, the window wiring and the packaging changes.
@@ -115,7 +116,7 @@ Checked in the real window on a Mac, with a fake keychain, a fake pipeline and m
 
 **Do-not-email list (settled: it has a screen).** Settings imports a file or takes typed entries,
 add-only; the results table marks listed addresses; no exported file holds one, not even in the
-note. 692 tests pass. Checked in the real window, light and dark, with made-up data: the card, the
+note. Checked in the real window, light and dark, with made-up data: the card, the
 marked table, the unreadable-list warnings, adding during a fake run, the saved files. The real
 import dialog opened and was cancelled; a chosen file was fed in from code.
 
@@ -129,7 +130,7 @@ permitted); a second computer; Windows.
 
 ## Next
 1. Try the built app by hand with a real key and a short list.
-2. Open the step 3 PR into main.
+2. The owner merges the step 3 PR (#15).
 
 A cloud session has no `data/`, no `.env` and no Mac. It can write step 2 and its tests (they use
 fakes, no network or key), but can't build the Mac app or run real lists.
