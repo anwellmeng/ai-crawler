@@ -187,6 +187,40 @@ class TestExport(unittest.TestCase):
         self.assertEqual(self._one(url="http://[x", contact_links="https://b.test/contact")["url"], "http://[x")
 
 
+class TestMailList(unittest.TestCase):
+    setUp = TestExport.setUp
+    _insert = TestExport._insert
+    _export = TestExport._export
+
+    def _mail(self):
+        with self.csv_path.with_name("hypermail.csv").open(newline="", encoding="utf-8") as f:
+            return list(csv.reader(f))
+
+    def test_one_row_per_sendable_address_author_wins(self):
+        self._insert("https://a.test/", rep_emails="Jane@jane.test; agent@rep.test",
+                     check_emails="doubt@x.test", source_award="award.test")
+        self._insert("https://b.test/", author_emails="jane@jane.test", source_url="https://award.test/w")
+        self._export()
+        self.assertEqual(self._mail(), [
+            ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"],
+            ["jane@jane.test", "author", "", "https://b.test/", "", "https://award.test/w", ""],
+            ["agent@rep.test", "rep", "", "https://a.test/", "award.test", "", ""],
+        ])
+
+    def test_dead_domain_is_left_out(self):
+        self._insert(author_emails="a@dead.test")
+        with patch.object(export, "check_domains", return_value={"dead.test": "no such domain"}), \
+             redirect_stdout(StringIO()):
+            export.export()
+        self.assertEqual(len(self._mail()), 1)
+
+    def test_old_list_never_survives(self):
+        self.csv_path.with_name("hypermail.csv").write_text("email\nold@x.test\n")
+        with redirect_stdout(StringIO()):
+            export.export()  # empty database
+        self.assertEqual(len(self._mail()), 1)
+
+
 class TestDumpMarkdown(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
