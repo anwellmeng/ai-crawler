@@ -80,6 +80,7 @@ class Extract:
     rules: tuple[Rule, ...]
     pagination: Pagination = field(default_factory=Pagination)  # only with per_page "many"
     max_pages: int = DEFAULT_MAX_PAGES
+    skip_publishers_authors: str | None = None  # CSS for author names; only with per_page "one"
 
 
 @dataclass(frozen=True)
@@ -335,7 +336,7 @@ def _parse_layer(data: Any, where: str) -> Layer:
 
 
 def _parse_extract(data: Any) -> Extract:
-    _object(data, "extract", {"per_page", "rule", "pagination", "max_pages"}, {"per_page", "rule"})
+    _object(data, "extract", {"per_page", "rule", "pagination", "max_pages", "skip_publishers"}, {"per_page", "rule"})
     per_page = data["per_page"]
     if per_page not in ("one", "many"):
         raise _fail("extract.per_page", f"must be 'one' or 'many', got {per_page!r}")
@@ -343,11 +344,18 @@ def _parse_extract(data: Any) -> Extract:
         for key in ("pagination", "max_pages"):
             if key in data:
                 raise _fail(f"extract.{key}", "only goes with per_page 'many' (a one-author page is not a list to page through)")
+    authors = None
+    if "skip_publishers" in data:
+        if per_page != "one":
+            raise _fail("extract.skip_publishers", "only goes with per_page 'one' (it needs each page's author names)")
+        block = _object(data["skip_publishers"], "extract.skip_publishers", {"authors"}, {"authors"})
+        authors = _css(block["authors"], "extract.skip_publishers.authors")
     return Extract(
         per_page=per_page,
         rules=_parse_rules(data["rule"], "extract.rule", allow_first_external=True),
         pagination=_parse_pagination(data["pagination"], "extract.pagination") if "pagination" in data else Pagination(),
         max_pages=_int(data.get("max_pages", DEFAULT_MAX_PAGES), "extract.max_pages", 1),
+        skip_publishers_authors=authors,
     )
 
 
@@ -472,6 +480,8 @@ def _extract_to_dict(extract: Extract) -> dict:
     if extract.pagination.type != "none":
         out["pagination"] = _pagination_to_dict(extract.pagination)
         out["max_pages"] = extract.max_pages
+    if extract.skip_publishers_authors is not None:
+        out["skip_publishers"] = {"authors": extract.skip_publishers_authors}
     return out
 
 

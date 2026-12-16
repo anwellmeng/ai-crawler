@@ -250,6 +250,27 @@ class TestInvalid(unittest.TestCase):
         self.assertIn("extract.max_pages: must be at least 1",
                       _bad(extract={"per_page": "many", "rule": rule, "max_pages": 0}))
 
+    def test_skip_publishers_round_trips(self):
+        data = _recipe(extract={"per_page": "one", "rule": {"type": "url"},
+                                "skip_publishers": {"authors": "a.author"}})
+        recipe = load_recipe(data)
+        self.assertEqual(recipe.extract.skip_publishers_authors, "a.author")
+        self.assertEqual(recipe_to_dict(recipe)["extract"]["skip_publishers"], {"authors": "a.author"})
+        self.assertEqual(load_recipe(recipe_to_dict(recipe)), recipe)
+        self.assertNotIn("skip_publishers", recipe_to_dict(load_recipe(_recipe()))["extract"])
+
+    def test_skip_publishers_is_validated(self):
+        def bad(block, per_page="one"):
+            return _bad(extract={"per_page": per_page, "rule": {"type": "url"}, "skip_publishers": block})
+
+        self.assertIn("extract.skip_publishers: only goes with per_page 'one'", bad({"authors": "a"}, "many"))
+        self.assertIn("extract.skip_publishers: must be an object", bad(True))
+        self.assertIn("extract.skip_publishers: must be an object", bad(None))
+        self.assertIn("extract.skip_publishers.authors: is required", bad({}))
+        self.assertIn("extract.skip_publishers.author: unknown key", bad({"author": "a"}))
+        self.assertIn("extract.skip_publishers.authors: bad CSS selector", bad({"authors": "a[["}))
+        self.assertIn("extract.skip_publishers.authors: must be a non-empty string", bad({"authors": ""}))
+
     def test_query_pagination_needs_param(self):
         msg = _bad(layers=[{"follow": {"type": "url"}, "pagination": {"type": "query"}}])
         self.assertIn("layers[0].pagination.param: is required", msg)

@@ -106,6 +106,27 @@ or the award host ends with "." + url's site (store.momschoiceawards.com vs moms
 - `one`: if surviving links span more than one distinct `utils.site()`, the page is **ambiguous**: no row, counted
   and listed in the report. Exactly one → one row. (Several links on the same site → first one.)
 
+### extract.skip_publishers (optional; only with `per_page: "one"`)
+`"skip_publishers": {"authors": "<CSS selector>"}` for sites whose "Website" field is often the publisher's page.
+The selector picks the elements of an extract page whose text is an author name (several may match). No extra fetches
+and no Claude calls; a recipe without the key behaves as before. After all extract pages are fetched and before
+de-duplication, each (link, page) is judged in this order (`scrapers/publishers.py`):
+1. **Keep** if an author name is in the link's hostname (minus `www.` and the last label). Names are NFKD/ASCII,
+   lowercase, degrees and titles removed; a match is a word of 4+ characters that is not generic (book, press,
+   publishing, story, ...), or first+last name joined (initials left out; not if both are generic).
+2. **Drop** if that hostname is linked from pages with two or more different sets of author names in this run
+   (pages with no name don't count as a set).
+3. **Drop** if a whole path segment is `product`, `products`, `shop`, `store`, `bookstore`, `listing`,
+   `bookdetails` or `p`.
+4. Otherwise keep.
+
+Drops are listed in `RunResult.publishers` (url, page, reason), in the summary and in the log.
+
+**This is a heuristic.** It cannot prove that an author is self-published. It misses a publisher that is seen for
+only one author and has a plain URL, and it drops authors' own shop pages on a domain without their name. It also
+drops a shared host such as a link-in-bio service, and an author's own domain without their name if it appears both
+on solo and co-authored books. A `--sample` run sees few pages, so rule 2 drops less than in a full run.
+
 ## Engine
 `async def run_recipe(recipe, fetcher, *, input_urls=None, sample=None, year_range=None, progress=print) -> RunResult`
 - `RunResult`: rows `[(author_url, source_page_url)]` deduped by page_key of author_url (first wins), and stats:

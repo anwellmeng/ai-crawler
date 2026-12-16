@@ -34,6 +34,9 @@
       "type": "label",
       "label": "Website",
       "scope": ".pro-details-sku"
+    },
+    "skip_publishers": {
+      "authors": "a[href*='author/search']"
     }
   },
   "discovery": {

@@ -574,5 +574,68 @@ class TestFiles(unittest.TestCase):
         self.assertIn("5 more", lines[-1])
 
 
+class TestSkipPublishers(unittest.TestCase):
+    REC = dict(
+        layers=[{"follow": {"type": "url", "url_regex": "/product/"}}],
+        extract={"per_page": "one", "rule": {"type": "link_text", "text": "website"},
+                 "skip_publishers": {"authors": "a[href*='author/search']"}},
+    )
+
+    @staticmethod
+    def product(author, link):
+        names = a("/author/search?author=x", author) if author else ""
+        return html(names, a(link, "Website"))
+
+    def pages(self, *books):
+        pages = {"https://award.test/start": html(*(a(f"/product/{i}", "Book") for i in range(len(books))))}
+        for i, (author, link) in enumerate(books):
+            pages[f"https://award.test/product/{i}"] = self.product(author, link)
+        return pages
+
+    def test_publisher_links_are_dropped_and_reported(self):
+        pages = self.pages(
+            ("Jane Doe", "https://janedoe.test/"),
+            ("Sam Roe", "https://bigpublisher.test/sam"),
+            ("Ann Poe", "https://bigpublisher.test/ann"),
+            ("Max Low", "https://indie.test/shop/my-book"),
+            ("Kim Fox", "https://kimfox.test/"),
+        )
+        with self.assertLogs("author_crawler.scrapers.engine", level="INFO") as logs:
+            result, fetcher, lines = run(recipe(**self.REC), pages)
+        self.assertEqual([url for url, _ in result.rows], ["https://janedoe.test/", "https://kimfox.test/"])
+        self.assertEqual(
+            [(url, reason) for url, _, reason in result.publishers],
+            [("https://bigpublisher.test/sam", "same site serves several authors"),
+             ("https://bigpublisher.test/ann", "same site serves several authors"),
+             ("https://indie.test/shop/my-book", "shop or catalog page")])
+        self.assertEqual(result.publishers[0][1], "https://award.test/product/1")
+        self.assertEqual(result.no_match, [])
+        self.assertEqual(len(fetcher.fetched), 6)
+        self.assertIn("Extract: 5 pages -> 2 author URLs", lines)
+        self.assertEqual(len(logs.output), 3)
+        summary = engine.summary_lines(result, limit=2)
+        self.assertIn(", 3 publisher links dropped", summary[0])
+        self.assertEqual(sum(line.startswith("  dropped (") for line in summary), 2)
+        self.assertIn("1 more", summary[-1])
+
+    def test_counted_before_deduplication(self):
+        pages = self.pages(("Sam Roe", "https://bigpublisher.test/"), ("Ann Poe", "https://bigpublisher.test/"))
+        result, _, _ = run(recipe(**self.REC), pages)
+        self.assertEqual(result.rows, [])
+        self.assertEqual(len(result.publishers), 2)
+
+    def test_recipe_without_the_check_keeps_them_and_says_nothing(self):
+        rec = dict(self.REC, extract={"per_page": "one", "rule": {"type": "link_text", "text": "website"}})
+        pages = self.pages(("Sam Roe", "https://indie.test/shop/a"), ("Ann Poe", "https://indie.test/shop/b"))
+        result, _, _ = run(recipe(**rec), pages)
+        self.assertEqual(len(result.rows), 2)
+        self.assertEqual(result.publishers, [])
+        self.assertNotIn("publisher", engine.summary_lines(result)[0])
+
+    def test_shipped_mca_recipe_has_the_check(self):
+        rec = load_recipe(RECIPES_DIR / "mca_store.json")
+        self.assertEqual(rec.extract.skip_publishers_authors, "a[href*='author/search']")
+
+
 if __name__ == "__main__":
     unittest.main()

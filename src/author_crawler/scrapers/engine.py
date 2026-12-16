@@ -21,6 +21,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..utils import page_key, site
 from .fetch import FetchError, Fetcher, Page, make_fetcher
+from .publishers import author_names, split_publisher_links
 from .recipe import Layer, Pagination, Recipe, Seeds, Var
 from .rules import on_site, select_links
 
@@ -43,6 +44,7 @@ class RunResult:
     no_match: list[str] = field(default_factory=list)            # extract pages with no link
     ambiguous: list[tuple[str, list[str]]] = field(default_factory=list)  # (page, sites)
     layer_counts: list[tuple[int, int]] = field(default_factory=list)     # per layer: (pages, links)
+    publishers: list[tuple[str, str, str]] = field(default_factory=list)  # dropped: (url, page, reason)
 
 
 # ── Seeds ─────────────────────────────────────────────────────────────────────
@@ -161,6 +163,7 @@ class _Run:
         self.sample = sample
         self.progress = progress
         self.result = RunResult()
+        self.authors: dict[str, list[str]] = {}  # extract page -> names, for skip_publishers
         self.award_site = site(recipe.site)
         self._slots = asyncio.Semaphore(recipe.concurrency)
 
@@ -259,6 +262,8 @@ async def _extract_page(run: _Run, url: str) -> list[tuple[str, str]]:
         logger.info("ambiguous page %s: %s", url, ", ".join(sites))
         run.result.ambiguous.append((url, sites))
         return []
+    if extract.skip_publishers_authors:
+        run.authors[url] = author_names(page.html, extract.skip_publishers_authors)
     return [(links[0], url)]
 
 
@@ -278,13 +283,17 @@ async def _run_extract(run: _Run, pages: list[str]) -> None:
     if run.sample:
         pages = pages[: run.sample]
     per_page = await asyncio.gather(*(_extract_page(run, url) for url in pages))
+    rows = [row for page_rows in per_page for row in page_rows]
+    if run.recipe.extract.skip_publishers_authors:  # needs the whole run, so before de-duplication
+        rows, run.result.publishers = split_publisher_links(rows, run.authors)
+        for link, source, reason in run.result.publishers:
+            logger.info("publisher link dropped on %s: %s (%s)", source, link, reason)
     seen: set[str] = set()
-    for rows in per_page:
-        for author, source in rows:
-            key = page_key(author)
-            if key not in seen:               # the same author on several pages: first wins
-                seen.add(key)
-                run.result.rows.append((author, source))
+    for author, source in rows:
+        key = page_key(author)
+        if key not in seen:                   # the same author on several pages: first wins
+            seen.add(key)
+            run.result.rows.append((author, source))
     run.progress(f"Extract: {len(pages)} pages -> {len(run.result.rows)} author URLs")
 
 
@@ -327,10 +336,12 @@ def summary_lines(result: RunResult, limit: int = 10) -> list[str]:
     lines = [
         f"{len(result.rows)} author URLs from {result.pages_fetched} pages fetched; "
         f"{len(result.failed)} failed, {len(result.no_match)} had no match, {len(result.ambiguous)} ambiguous"
+        + (f", {len(result.publishers)} publisher links dropped" if result.publishers else "")
     ]
     lines += [f"  failed: {url} ({reason})" for url, reason in result.failed[:limit]]
     lines += [f"  ambiguous (skipped): {url} -> {', '.join(sites)}" for url, sites in result.ambiguous[:limit]]
-    hidden = max(len(result.failed) - limit, 0) + max(len(result.ambiguous) - limit, 0)
+    lines += [f"  dropped ({reason}): {page} -> {url}" for url, page, reason in result.publishers[:limit]]
+    hidden = sum(max(len(found) - limit, 0) for found in (result.failed, result.ambiguous, result.publishers))
     if hidden:
         lines.append(f"  ... and {hidden} more (see logs/pipeline.log)")
     return lines

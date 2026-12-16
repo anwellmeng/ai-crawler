@@ -68,3 +68,7 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   of the products. Fixed: menu-like groups deferred, duplicate outside links keep the author-worded one, recipe
   name skips `store.`/`news.`. Second run: products and pagination found, label "website", no Claude call.
 - Open: MCA's "Website" field is often a publisher's product page (also true of the hand-written recipe).
+
+- Added `extract.skip_publishers` (on for `mca_store`): live `--sample 200` gave 117 author URLs and dropped 25
+  publisher or shop links. The "Publisher/Creator" link is not a usable signal (it matches many authors' own sites).
+  Known misses: a publisher seen for one author with a plain URL (e.g. boystownpress.org, apa.org).
