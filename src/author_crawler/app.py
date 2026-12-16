@@ -50,6 +50,7 @@ def setup_environment() -> Path:
     """Create the app folder and point the libraries' folders into it."""
     home = app_home()
     home.mkdir(parents=True, exist_ok=True)
+    os.environ["AUTHOR_CRAWLER_HOME"] = str(home)  # config reads it at import: data/ and logs/ go here
     # Set, not defaulted: a variable from the user's shell must not move the browser.
     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(home / "browsers")
     os.environ["CRAWL4_AI_BASE_DIRECTORY"] = str(home)  # crawl4ai adds ".crawl4ai" itself

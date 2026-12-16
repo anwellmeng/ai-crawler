@@ -60,11 +60,39 @@ Build, on a Mac, in a clean virtual environment:
 - A windowed Windows build has no stdout, so `--self-check` needs another way to report there (step 5).
 - `tiktoken` downloads a 1.7 MB file on first use and silently guesses token counts without it.
 
+## Step 2: in progress, branch `feature/app-engine` (based on step 1's branch)
+Work is pushed there after each milestone, unreviewed until this note says otherwise. Check
+`git log` for how far it got. Design, decided:
+
+- **Folders:** `config.py` puts `data/` and `logs/` under `AUTHOR_CRAWLER_HOME` when it is set (the
+  app sets it), otherwise in the repo as today.
+- **One address, one send:** within an export, an address stays sendable only on the first site that
+  lists it. Later sites drop it, the note names the first site, and a site left with no other
+  address gets the status `repeat`. Compared without regard to upper or lower case.
+- **Progress:** stages take an optional callback `(stage, done, total)`. Printed output is unchanged.
+- **Scope:** stages take an optional `batch_id`, so an app run never works on another list's leftovers.
+- **Cost:** `analyze` adds up the tokens Claude reports; prices live in `config.py`.
+- **Runs:** a `runs` table (file name, start, end, state, counts, tokens, cost, CSV path), and a CSV
+  per run in `data/outputs/runs/`.
+- **`runner.py`:** runs the whole pipeline in a background thread with `stop()` and `resume()`.
+  Stopping cancels the work safely; finished sites are already saved. The `run` command uses the
+  same code.
+
+**Done on this branch (2026-12-16):** folders, one-send-per-address export, progress/batch/token
+callbacks, `runs` table, and `runner.py`. The terminal `run` command now shares
+`runner.run_pipeline`; its printed output and exit codes are unchanged. `runner.Run` has
+`start/stop/resume/snapshot/join` and writes a CSV per run in `data/outputs/runs/`. Ingest and
+export run on a worker thread; a stop waits for them to finish. `CLAUDE.md` describes it.
+262 tests pass.
+**Left in step 2:** the PR (into main) is waiting to be merged.
+
+**Open question, decide before step 3:** an app run that is stopped still writes a mailing list, and
+those addresses are recorded in `exported` even if nothing is sent. A later batch then marks them
+`exported before` (a note only; nobody is removed). Should a stopped run count? Behaviour unchanged.
+
 ## Next
-1. Step 1 has an open PR. The owner merges it; fix anything the review turns up.
-2. Start step 2 on a new branch from this one. `config.py` derives its paths from `PROJECT_ROOT`;
-   `cmd_run` calls `asyncio.run` once per stage and reports with `print()`; `export` always
-   overwrites one file. Those are what the app needs changed, with the terminal commands unaffected.
+1. Step 1 is PR #5. The owner merges it; fix anything the review turns up.
+2. Finish, review and test step 2, then open its PR. Then step 3.
 
 A cloud session has no `data/`, no `.env` and no Mac. It can write step 2 and its tests (they use
 fakes, no network or key), but can't build the Mac app or run real lists.

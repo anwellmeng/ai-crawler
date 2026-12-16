@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 # Paths 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DATA_DIR = PROJECT_ROOT / "data"
+# The app sets AUTHOR_CRAWLER_HOME; the terminal commands leave it unset and use the repo.
+_HOME = os.environ.get("AUTHOR_CRAWLER_HOME", "").strip()
+_BASE = Path(_HOME).expanduser() if _HOME else PROJECT_ROOT
+DATA_DIR = _BASE / "data"
 INPUTS_DIR = DATA_DIR / "inputs"
 OUTPUTS_DIR = DATA_DIR / "outputs"
-LOGS_DIR = PROJECT_ROOT / "logs"
+LOGS_DIR = _BASE / "logs"
 RECIPES_DIR = PROJECT_ROOT / "recipes"  # scraper recipes (committed), run by `scrape`
 
 AUTHORS_CSV = INPUTS_DIR / "authors.csv"
@@ -81,6 +85,8 @@ LLM_MODEL       = "claude-haiku-5-5"
 LLM_EFFORT      = "medium" # "low" saves ~10% but lists carts and homepages as contact links
 LLM_MAX_TOKENS  = 4_000    # thinking tokens count toward this
 LLM_CONCURRENCY = 10       # simultaneous API calls
+LLM_PRICE_INPUT  = 0.10    # US dollars per million input tokens (Haiku 5.5, prompts up to 100K tokens)
+LLM_PRICE_OUTPUT = 0.50    # US dollars per million output tokens; thinking counts as output
 LLM_TOKEN_LIMIT = 60_000   # tiktoken tokens. Truncation cuts the bottom, where contact pages are appended, so keep it high; Claude counts ~30% more than tiktoken, and the price step is at 100K Claude tokens.
 
 # Scraper discovery (stage 3): Claude labels links where the DOM cannot decide; at most 2 calls per `discover` run

@@ -65,6 +65,56 @@ class _AnalyzeCase(unittest.TestCase):
             return asyncio.run(analyze.analyze(**kwargs))
 
 
+class TestProgressScopeAndCost(_AnalyzeCase):
+    def _insert_batch(self, url, batch_id):
+        self._insert(url)
+        with db.get_conn() as conn:
+            conn.execute("UPDATE authors SET batch_id = ? WHERE url = ?", (batch_id, url))
+
+    def test_progress_and_batch_scope(self):
+        self._insert_batch("https://a.test/", 1)
+        self._insert_batch("https://b.test/", 1)
+        self._insert_batch("https://c.test/", 2)
+        calls = []
+        self.assertEqual(self._run(fake_anthropic(GOOD_REPLY), on_progress=lambda *a: calls.append(a), batch_id=1), 0)
+        self.assertEqual(calls, [("analyze", 0, 2), ("analyze", 1, 2), ("analyze", 2, 2)])
+        self.assertEqual(self._row("https://c.test/")["analyze_status"], "pending")
+
+    def test_no_arguments_prints_exactly_what_it_did(self):
+        self._insert()
+        import io
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self._run(fake_anthropic(GOOD_REPLY))
+        self.assertEqual(out.getvalue().splitlines(), [
+            "Analyzing 1 author(s) (concurrency=10)...", "Analyze complete: 1 done, 0 failed, 0 skipped."])
+
+    def test_tokens_of_every_reply_are_counted_including_refused_ones(self):
+        from types import SimpleNamespace
+        usage_of = lambda i, o: SimpleNamespace(input_tokens=i, output_tokens=o)
+        good = message(GOOD_REPLY)
+        good.usage = usage_of(1_000, 200)
+        refused = message(None, stop_reason="refusal", category="cyber")
+        refused.usage = usage_of(500, 0)
+        cut = message('{"page_status": "ok"', stop_reason="max_tokens")
+        cut.usage = usage_of(700, 4_000)
+        replies = iter([good, refused, cut])
+        for n in range(3):
+            self._insert(f"https://{n}.test/")
+        used = analyze.Usage()
+        fake = fake_anthropic(side_effect=lambda **_: next(replies))
+        self._run(fake, usage=used)
+        self.assertEqual((used.input_tokens, used.output_tokens), (2_200, 4_200))
+        self.assertAlmostEqual(used.cost, 2_200 * 0.10 / 1e6 + 4_200 * 0.50 / 1e6)
+
+    def test_a_reply_without_usage_counts_nothing(self):
+        self._insert()
+        used = analyze.Usage()
+        self._run(fake_anthropic(GOOD_REPLY), usage=used)
+        self.assertEqual((used.input_tokens, used.output_tokens), (0, 0))
+
+
 class TestTokenHelpers(unittest.TestCase):
     def test_truncate_shortens_long_text(self):
         self.assertLessEqual(analyze._token_count(analyze._truncate(LONG_PAGE, 10)), 10)

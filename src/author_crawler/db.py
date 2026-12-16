@@ -111,3 +111,64 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_batch_id
             ON authors (batch_id)
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS runs (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                file_name     TEXT,              -- the input file's name
+                batch_id      INTEGER,           -- set once ingest has stamped the rows
+                state         TEXT NOT NULL DEFAULT 'running',  -- running, finished, stopped, failed
+                started_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                ended_at      TEXT,
+                sites         INTEGER,
+                counts        TEXT,              -- JSON: export status -> number of rows
+                input_tokens  INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost          REAL NOT NULL DEFAULT 0,   -- US dollars
+                csv_path      TEXT,
+                error         TEXT
+            )
+        """)
+
+
+# ── Runs ──────────────────────────────────────────────────────────────────────
+
+_RUN_COLUMNS = {"batch_id", "state", "ended_at", "sites", "counts", "input_tokens",
+                "output_tokens", "cost", "csv_path", "error"}
+
+
+def create_run(file_name: str | None) -> int:
+    with get_conn() as conn:
+        return conn.execute("INSERT INTO runs (file_name) VALUES (?)", (file_name,)).lastrowid
+
+
+def update_run(run_id: int, **fields) -> None:
+    unknown = set(fields) - _RUN_COLUMNS
+    if unknown:
+        raise ValueError(f"unknown run column(s): {', '.join(sorted(unknown))}")
+    if fields:
+        with get_conn() as conn:
+            conn.execute(
+                f"UPDATE runs SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
+                (*fields.values(), run_id),
+            )
+
+
+def get_run(run_id: int) -> sqlite3.Row | None:
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+
+
+def list_runs() -> list[sqlite3.Row]:
+    """Newest first."""
+    with get_conn() as conn:
+        return conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
+
+
+def stop_orphaned_runs() -> int:
+    """Mark runs still 'running' as 'stopped' so they can be resumed. Call it when
+    the app starts, after a crash. Not part of init_db: a terminal command may be
+    running right now and init_db runs at the start of each one."""
+    with get_conn() as conn:
+        return conn.execute(
+            "UPDATE runs SET state = 'stopped', ended_at = datetime('now') WHERE state = 'running'"
+        ).rowcount

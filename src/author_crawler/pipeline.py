@@ -107,62 +107,16 @@ def _stage_header(name: str) -> None:
 def cmd_run(args: argparse.Namespace) -> int:
     """Run ingest, crawl, analyze, rescan, (analyze again), export.
 
-    Stops early if ingest fails or analyze aborts (bad key, spend limit). A
-    crawl or analyze where nothing succeeded does not stop the run: export
-    still writes the reason for every site, and the run returns 1 at the end.
+    The order and the stopping rules are in runner.run_pipeline. Unlike the
+    app's run, this one is not limited to the new list's batch: every pending
+    row is worked on, as it always was.
     """
-    from .ingest  import ingest
-    from .crawl   import crawl, rescan
-    from .analyze import ABORTED, analyze
-    from .export  import export
+    from .runner import run_pipeline
 
     if not _preflight(llm=True, browser=True):
         return 1
-
-    nothing_succeeded = False
-
-    def run_stage(name: str, fn, is_async: bool = True) -> int:
-        _stage_header(name)
-        return asyncio.run(fn()) if is_async else fn()
-
-    def run_analyze(label: str) -> bool:
-        """False if analyze aborted. Notes a stage where nothing succeeded."""
-        nonlocal nothing_succeeded
-        rc = run_stage(label, lambda: analyze(concurrency=args.concurrency))
-        if rc == ABORTED:
-            print("\nAnalyze stopped early. Pipeline aborted.")
-            return False
-        nothing_succeeded |= rc != 0
-        return True
-
-    rc = run_stage("ingest", lambda: ingest(args.input), is_async=False)
-    if rc != 0:
-        print(f"\nStage 'ingest' exited with code {rc}. Pipeline aborted.")
-        return rc
-
-    nothing_succeeded |= run_stage("crawl", lambda: crawl(concurrency=args.concurrency)) != 0
-    if not run_analyze("analyze"):
-        return 1
-
-    try:
-        found = run_stage("rescan", lambda: rescan(concurrency=args.concurrency))
-    except Exception as exc:  # a failed bonus step must not cost the export
-        print(f"Rescan failed ({exc}); continuing.")
-        logging.getLogger(__name__).exception("Rescan failed")
-        found = 0
-    if found > 0 and not run_analyze("analyze (rescanned pages)"):
-        return 1
-
-    rc = run_stage("export", lambda: export(all_batches=args.all), is_async=False)
-    if rc != 0:
-        print(f"\nStage 'export' exited with code {rc}. Pipeline aborted.")
-        return rc
-
-    if nothing_succeeded:
-        print("\nPipeline finished, but a stage had work and none of it succeeded. See the export notes.")
-        return 1
-    print("\nPipeline complete.")
-    return 0
+    return asyncio.run(run_pipeline(
+        args.input, concurrency=args.concurrency, all_batches=args.all, on_stage=_stage_header))
 
 
 def cmd_status(_args: argparse.Namespace) -> int:

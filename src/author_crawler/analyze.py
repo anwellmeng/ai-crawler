@@ -51,6 +51,8 @@ from .config import (
     LLM_EFFORT,
     LLM_MAX_TOKENS,
     LLM_MODEL,
+    LLM_PRICE_INPUT,
+    LLM_PRICE_OUTPUT,
     LLM_TOKEN_LIMIT,
 )
 from .db import get_conn
@@ -294,6 +296,26 @@ def _mark_skipped(url: str, reason: str) -> None:
 # ── Per-author analysis ───────────────────────────────────────────────────────
 
 @dataclass
+class Usage:
+    """Tokens the API billed. Pass one to analyze() to read them afterwards."""
+    input_tokens: int = 0
+    output_tokens: int = 0
+
+    @property
+    def cost(self) -> float:
+        """US dollars."""
+        return (self.input_tokens * LLM_PRICE_INPUT + self.output_tokens * LLM_PRICE_OUTPUT) / 1_000_000
+
+    def add(self, message) -> None:
+        """Count a reply, whatever became of it: refused and cut-off replies are billed too."""
+        used = getattr(message, "usage", None)
+        for name in ("input_tokens", "output_tokens"):
+            n = getattr(used, name, 0)
+            if isinstance(n, int):
+                setattr(self, name, getattr(self, name) + n)
+
+
+@dataclass
 class Outcome:
     """What a worker hands back; the main coroutine writes it to the DB."""
     url: str
@@ -330,6 +352,7 @@ async def _analyze_one(
     url: str,
     markdown: str,
     aborted: asyncio.Event,
+    usage: Usage | None = None,
 ) -> Outcome:
     async with semaphore:
         # A queued worker can get the slot before the main coroutine cancels it.
@@ -347,6 +370,8 @@ async def _analyze_one(
 
         try:
             message = await _create_with_retry(client, url, text)
+            if usage is not None:
+                usage.add(message)
             found = _parse_response(_reply_text(message))
             # Verify against the FULL markdown: truncation only limits what the
             # model saw, and an address in the cut part is still on the page.
@@ -456,11 +481,18 @@ async def check_llm() -> str | None:
 
 # ── Stage entry point ─────────────────────────────────────────────────────────
 
-async def analyze(concurrency: int | None = None) -> int:
+async def analyze(
+    concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
+    usage: Usage | None = None,
+) -> int:
+    """on_progress("analyze", done, total) follows every row; batch_id limits
+    the work to that ingestion's rows; `usage` is filled in as replies arrive."""
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT url, markdown FROM authors
                WHERE crawl_status = 'crawled' AND analyze_status = 'pending'"""
+            + ("" if batch_id is None else " AND batch_id = ?"),
+            () if batch_id is None else (batch_id,),
         ).fetchall()
 
     if not rows:
@@ -479,9 +511,11 @@ async def analyze(concurrency: int | None = None) -> int:
     done = failed = skipped = 0
     aborted = asyncio.Event()
 
+    if on_progress:
+        on_progress("analyze", 0, len(rows))
     tasks = [
         asyncio.create_task(
-            _analyze_one(client, semaphore, row["url"], row["markdown"] or "", aborted)
+            _analyze_one(client, semaphore, row["url"], row["markdown"] or "", aborted, usage)
         )
         for row in rows
     ]
@@ -505,6 +539,8 @@ async def analyze(concurrency: int | None = None) -> int:
             completed = done + failed + skipped
             if completed % 100 == 0:
                 print(f"  {completed}/{len(rows)} complete …")
+            if on_progress:
+                on_progress("analyze", completed, len(rows))
     except StageAbort as abort:
         left = len(rows) - done - failed - skipped
         print(f"Analyze aborted: {abort}")
