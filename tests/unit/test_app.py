@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,3 +198,49 @@ class TestMain(unittest.TestCase):
         self.assertEqual(code, 2)
         window.assert_not_called()
         check.assert_not_called()
+
+
+class TestQuit(unittest.TestCase):
+    """The close handler must not ask on the window's own thread (it would deadlock)."""
+
+    def closing(self, busy, answers):
+        log, asked, done = [], [], threading.Semaphore(0)
+
+        def confirm(title, message):
+            asked.append(threading.current_thread())
+            answer = answers.pop(0)
+            if not answer:
+                done.release()
+            return answer
+
+        window = SimpleNamespace(create_confirmation_dialog=confirm,
+                                 destroy=lambda: (log.append("destroy"), done.release()))
+        api = SimpleNamespace(_is_busy=lambda: busy, _shutdown=lambda: log.append("shutdown"))
+        return app._closing(api, window), log, asked, done
+
+    def test_without_a_run_the_window_just_closes(self):
+        handler, log, asked, _ = self.closing(busy=False, answers=[])
+        self.assertIsNone(handler())
+        self.assertEqual((log, asked), ([], []))
+
+    def test_during_a_run_it_asks_elsewhere_and_quits_only_on_yes(self):
+        handler, log, asked, done = self.closing(busy=True, answers=[False, True])
+        self.assertIs(handler(), False)
+        self.assertTrue(done.acquire(timeout=5))
+        asked[0].join(5)
+        self.assertEqual(log, [])
+        self.assertIsNot(asked[0], threading.current_thread())
+        self.assertIs(handler(), False)  # asks again after "keep running"
+        self.assertTrue(done.acquire(timeout=5))
+        self.assertEqual(log, ["shutdown", "destroy"])
+
+
+class TestPage(unittest.TestCase):
+    def test_page_ships_with_a_policy_and_never_writes_html(self):
+        page = app.UI.read_text(encoding="utf-8")
+        self.assertIn("default-src 'none'", page)
+        self.assertNotIn("unsafe-inline", page)
+        self.assertNotIn("://", page)
+        script = app.UI.with_name("app.js").read_text(encoding="utf-8")
+        for unsafe in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "href"):
+            self.assertNotIn(unsafe, script)

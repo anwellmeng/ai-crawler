@@ -41,6 +41,7 @@ python3 -m pytest tests/ -q
 python3 -m pytest tests/unit/test_crawl.py::TestCrawl::test_crawl_stores_markdown_in_db
 
 # Desktop app (Mac; build in a clean virtual environment)
+python3 -m author_crawler.app                              # the window; needs the app extra
 pip install -e ".[app,build]" -c packaging/constraints.txt
 pyinstaller packaging/author_crawler.spec --noconfirm      # → dist/Author Crawler.app
 python3 -m author_crawler.app --self-check URL             # browser, one crawl, one Claude call, as JSON; no database
@@ -80,7 +81,12 @@ python3 -m author_crawler scrape NAME [--output CSV]         # default: data/inp
 
 **`utils.py`** — `is_blocked_url(url, domains=BLOCKED_DOMAINS)`: true if the host (minus `www.`) is in or under an entry. `clean_url`, `page_key` and `site` are the only URL normalization; `site`/`page_key` raise `ValueError` on malformed URLs.
 
-**Desktop app** — `app.py`, so far a bare window plus `--self-check`. `setup_environment()` points Playwright, crawl4ai and tiktoken at the per-user app folder (`AUTHOR_CRAWLER_HOME` overrides it) and must run before they are imported, so `app.py` imports them, and `crawl`/`analyze`, inside functions only. `install_browser()` runs at every start and downloads only what is missing. `packaging/author_crawler.spec` leaves the browser out and filters out `patchright`, whose own PyInstaller hook adds it back. The API key still comes from the environment.
+**Desktop app** — `app.py` (window and `--self-check`), `window_api.py` (what the page can call), `ui/` (the page: Run, Results, Settings; package data), `keychain.py` (the API key, via `keyring`), `awake.py` (`caffeinate` during a run). `setup_environment()` points Playwright, crawl4ai and tiktoken at the per-user app folder (`AUTHOR_CRAWLER_HOME` overrides it) and must run before they are imported, so `app.py` imports them, and `window_api`/`crawl`/`analyze`, inside functions only. `install_browser()` runs at every start and downloads only what is missing. `Api` methods return a dict and never raise; every public attribute is exposed to the page, so state has underscore names. `save_results` applies today's do-not-email list to both saved files and saves nothing if it can't be read. The key in the keychain is put into the environment before a run (`.env` or the shell is the fallback). `packaging/author_crawler.spec` adds `ui/` and keyring's backends and metadata, leaves the browser out and filters out `patchright`, whose own PyInstaller hook adds it back.
+
+Page and window rules:
+- **Scraped text goes on the page with `textContent` only**, never `innerHTML`; links stay plain text.
+- **The CSP needs `'unsafe-eval'`**: pywebview builds its bridge with `new Function` and `eval`, and without it the page can't call Python. Nothing else is loosened; no inline or outside scripts.
+- **Quit mid-run**: the `closing` handler runs on the UI thread, where `create_confirmation_dialog` would deadlock. So it returns False, asks from another thread, then `api._shutdown()` and `window.destroy()` (which calls no handler). This covers the close button and Cmd+Q. Don't call `_shutdown()` after `webview.start()` only: Cmd+Q ends the process without returning.
 
 ## Invariants and gotchas
 

@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import threading
 from collections import Counter
 from pathlib import Path
@@ -26,6 +25,7 @@ from . import db, keychain
 from .app import install_browser
 from .awake import keep_awake
 from .runner import Run
+from .suppress import is_listed, load_do_not_email
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,44 @@ def _first(chosen) -> str | None:
 def _mail_list(path: Path) -> Path:
     """The mailing list export writes beside a CSV."""
     return path.with_name(f"{path.stem}-hypermail.csv")
+
+
+def _copy_allowed(source: Path, dest: Path, columns: tuple, entries: set[str]) -> None:
+    """Copy one of a run's CSVs without the addresses on the do-not-email list.
+    A run's files keep the list as it was when the run ended."""
+    from .export import _remove_listed, _replace_file
+
+    with source.open(newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        header = list(reader.fieldnames or [])
+        rows = list(reader)
+    lines = []
+    for row in rows:
+        if "email" in columns:  # the mailing list: one address a row
+            if is_listed(row["email"], entries):
+                continue
+        else:
+            row, listed = _remove_listed(row, entries)
+            if listed:
+                _unmention(row, listed)
+        lines.append([row[name] for name in header])
+    _replace_file(dest, header, lines)
+
+
+def _unmention(row: dict, listed: list[str]) -> None:
+    """Keep the status and note of a row that lost addresses truthful."""
+    gone = {a.lower() for a in listed}
+    notes = []
+    for note in row["note"].split("; "):
+        if note.startswith("exported before: "):  # one note, addresses joined with ", "
+            addresses = note.removeprefix("exported before: ").split(", ")
+            kept = [a for a in addresses if a.lower() not in gone]
+            note = f"exported before: {', '.join(kept)}" if kept else ""
+        if note:
+            notes.append(note)
+    row["note"] = "; ".join([*notes, "removed: now on your do-not-email list"])
+    if row["status"] == "ok" and not (row["author_emails"] or row["rep_emails"]):
+        row["status"] = "check by hand" if row["check_emails"] else "do not email"
 
 
 def _load_env_file() -> None:
@@ -326,15 +364,14 @@ class Api:
         if dest.parent.resolve() == source.parent.resolve():
             raise _Refused("Choose a folder outside the app's own data.")
         try:
-            # First, so a failed copy can't leave an older list to be sent.
+            entries = load_do_not_email() or set()  # as it is now, not as at the run
+        except ValueError as exc:
+            raise _Refused(f"Nothing was saved. {exc}") from None
+        try:
+            # First, so a failed save can't leave an older list to be sent.
             mail.unlink(missing_ok=True)
-            shutil.copyfile(source, dest)
-            temp = mail.with_name(mail.name + ".tmp")
-            try:
-                shutil.copyfile(_mail_list(source), temp)
-                os.replace(temp, mail)
-            finally:
-                temp.unlink(missing_ok=True)
+            _copy_allowed(source, dest, ("author_emails", "rep_emails", "check_emails"), entries)
+            _copy_allowed(_mail_list(source), mail, ("email",), entries)
         except OSError:
             logger.exception("Could not save results to %s", dest)
             raise _Refused("The files could not be saved there. Close them if they are open, "

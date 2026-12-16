@@ -78,16 +78,28 @@ python3 -m author_crawler run --all
 
 ---
 
-## Desktop app (in progress)
+## Desktop app
 
-A Mac app around the same pipeline is being built; for now it only opens a test window. To build it, on a Mac and in a clean virtual environment:
+A Mac app around the same pipeline, for use without a terminal.
+
+**Using it**
+
+1. Open the app. The first time, it downloads the browser it needs (about 300 MB on disk); Start stays off until that is done.
+2. Under **Settings**, paste your Anthropic API key. It is kept in the Mac's keychain, and only its last 4 characters are shown. You can replace or remove it there.
+3. Under **Run**, choose a list (`.csv` or `.xlsx`, same format as above) and press **Start**. The screen shows what it is doing, how far it is, and what Claude has cost. The computer is kept awake while it runs.
+4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. Quitting during a run asks first.
+5. Under **Results**, pick a run, filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list.
+
+The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Its do-not-email list is `data/inputs/do_not_email.csv` in that folder; there is no screen for it yet. Saving applies the list as it is at that moment.
+
+**Building it**, on a Mac and in a clean virtual environment:
 
 ```bash
 pip install -e ".[app,build]" -c packaging/constraints.txt
 pyinstaller packaging/author_crawler.spec --noconfirm
 ```
 
-The app lands in `dist/`. On first launch it downloads its browser (about 300 MB on disk).
+The app lands in `dist/`. It is not signed or notarized, so a second Mac will warn before opening it.
 
 ---
 

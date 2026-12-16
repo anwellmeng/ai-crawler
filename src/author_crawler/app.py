@@ -1,8 +1,8 @@
 """Desktop app shell: a pywebview window around the pipeline code.
 
-Step 1 of the app: prove that the packaged program can open a window, install
-its browser, crawl one page and ask Claude about it. `--self-check URL` does
-the same without a window and prints JSON.
+The window shows the page in ui/, which calls window_api.Api. `--self-check URL`
+instead installs the browser, crawls one page and asks Claude about it, without
+a window, and prints JSON.
 
 The environment must be set up before crawl4ai, Playwright, tiktoken or the
 crawl/analyze modules are imported, because they read their folders at import.
@@ -17,25 +17,14 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 APP_NAME = "Author Crawler"
 
-_PAGE = """<!doctype html><meta charset="utf-8"><title>Author Crawler</title>
-<body style="font: 15px system-ui; margin: 24px">
-<input id="url" size="40" placeholder="https://example.com"> <button id="go">Check</button>
-<pre id="out" style="white-space: pre-wrap"></pre>
-<script>
-document.getElementById("go").onclick = async () => {
-  const out = document.getElementById("out");
-  out.textContent = "Working...";
-  const result = await window.pywebview.api.check(document.getElementById("url").value);
-  out.textContent = JSON.stringify(result, null, 2);
-};
-</script>"""
-
+UI = Path(__file__).resolve().parent / "ui" / "index.html"
 
 def app_home() -> Path:
     override = os.environ.get("AUTHOR_CRAWLER_HOME")
@@ -165,19 +154,71 @@ def self_check(url: str, progress: Callable[[str], None] = lambda line: None) ->
     return result
 
 
-class _Api:
-    """What the page's JavaScript can call. pywebview runs each call on its own
-    thread, so a slow crawl does not freeze the window."""
+def _closing(api, window):
+    """The handler for the window's close button and Quit.
 
-    def check(self, url: str) -> dict:
-        return self_check(url.strip())
+    pywebview runs it on the thread that draws the window, where asking a
+    question through pywebview would wait for itself forever. So during a run it
+    refuses the close and asks from another thread, which then stops the run,
+    waits for its CSV and destroys the window (destroying asks no handler).
+    """
+    asking = threading.Lock()
+
+    def ask():
+        quitting = False
+        try:
+            if window.create_confirmation_dialog(
+                    APP_NAME, "A run is in progress. Stop it and quit? Finished websites are kept, "
+                              "and you can resume the run later."):
+                quitting = True
+                try:
+                    api._shutdown()
+                finally:
+                    window.destroy()
+        finally:
+            if not quitting:
+                asking.release()
+
+    def closing():
+        if not api._is_busy():
+            return None
+        if asking.acquire(blocking=False):
+            threading.Thread(target=ask, name="quit", daemon=True).start()
+        return False
+
+    return closing
+
+
+def _create_window():
+    """The window and its api, ready for webview.start()."""
+    import webview
+
+    from .window_api import Api  # imports config: setup_environment() has run
+
+    def pick_file():
+        return window.create_file_dialog(
+            webview.FileDialog.OPEN, file_types=("CSV or Excel files (*.csv;*.xlsx)",))
+
+    def pick_save(name):
+        return window.create_file_dialog(webview.FileDialog.SAVE, save_filename=name)
+
+    api = Api(pick_file, pick_save)
+    window = webview.create_window(
+        APP_NAME, url=str(UI), js_api=api, width=1000, height=700, min_size=(720, 520), text_select=True,
+        # The only question pywebview asks for us is the one in _closing.
+        localization={"global.ok": "Stop and quit", "global.cancel": "Keep running"},
+    )
+    window.events.closing += _closing(api, window)
+    api._startup()
+    return window, api
 
 
 def _window() -> None:
     import webview
 
-    webview.create_window(APP_NAME, html=_PAGE, js_api=_Api(), width=720, height=520)
+    _, api = _create_window()
     webview.start()
+    api._shutdown()  # nothing to do unless the window went away some other way
 
 
 def main(argv: list[str] | None = None) -> int:

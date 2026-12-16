@@ -102,8 +102,28 @@ merge `main` into this branch once it lands. Design, decided:
   so its CSV is written.
 - **At start:** `init_db()`, `stop_orphaned_runs()`, and the browser check/download.
 
+**Part A and part B are written (2026-12-16).** The page is in `src/author_crawler/ui/`, wired in
+`app.py`. 679 tests pass. Choices made in part B: the CSP allows `'unsafe-eval'` (pywebview's bridge
+needs it); quitting mid-run asks from a background thread (asking inside the close handler would
+deadlock); saving results applies today's do-not-email list.
+
+Checked in the real window on a Mac, with a fake keychain, a fake pipeline and made-up results:
+- All three screens in light and dark; browser progress with Start off; saving and removing a key.
+- Start, progress, Stop, Resume, finished counts, results table and filter, HTML in a note shown as text.
+- The real open and save dialogs appear and cancel; saving leaves out a do-not-email address.
+- Close button and Quit during a run: asks, "Keep running" keeps it, "Stop and quit" leaves the run
+  `stopped` with its CSV. Dialog buttons were pressed from code, not with a mouse.
+
+Checked in a packaged build (239 MB): launches; a probe build of the same spec showed the page calling
+Python and keyring's macOS backend reading the real keychain; `--self-check` with no key passes the
+browser and crawl steps.
+
+Not checked: a real run with Claude from the window; writing to the real keychain (and whether macOS
+prompts for the unsigned app); how the window looks in the packaged build (screen capture was not
+permitted); a second computer; Windows.
+
 ## Next
-1. Part A, then part B, then check the real window and a packaged build on a Mac.
+1. Try the built app by hand with a real key and a short list.
 2. Open the step 3 PR into main.
 
 A cloud session has no `data/`, no `.env` and no Mac. It can write step 2 and its tests (they use

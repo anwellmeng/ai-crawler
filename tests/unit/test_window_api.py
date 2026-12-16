@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from author_crawler import analyze, awake, crawl, db, keychain, pipeline, runner, window_api
+from author_crawler import analyze, awake, crawl, db, keychain, pipeline, runner, suppress, window_api
 
 KEY = "sk-ant-made-up-0000000000-WXYZ"
 
@@ -46,6 +46,7 @@ class Base(unittest.TestCase):
                   patch.object(keychain, "_applied", False),
                   patch.object(db, "DB_PATH", self.tmp / "data" / "x.db"),
                   patch.object(runner, "OUTPUTS_DIR", self.tmp / "outputs"),
+                  patch.object(suppress, "DO_NOT_EMAIL", self.tmp / "do_not_email.csv"),
                   patch.object(pipeline, "_configure_logging", lambda: None)):
             p.start()
             self.addCleanup(p.stop)
@@ -160,8 +161,13 @@ class TestRuns(Base):
                 await runner.asyncio.sleep(0.01)
             on_stage("export")
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text("url,status\nhttps://a.example.com,ok\nhttps://b.example.com,form only\n")
-            out_path.with_name(f"{out_path.stem}-hypermail.csv").write_text("email\nj@a.example.com\n")
+            out_path.write_text(
+                "url,status,author_emails,rep_emails,check_emails,note\n"
+                "https://a.example.com,ok,j@a.example.com,,old@a.example.com,"
+                "\"exported before: j@a.example.com\"\n"
+                "https://b.example.com,form only,,,,\n")
+            out_path.with_name(f"{out_path.stem}-hypermail.csv").write_text(
+                "email,type\nj@a.example.com,author\nk@c.example.com,rep\n")
             return 0
 
         for p in (patch.object(analyze, "check_llm", check_llm), patch.object(crawl, "check_browser", check_browser),
@@ -196,6 +202,30 @@ class TestRuns(Base):
         self.assertIn("j@a.example.com", Path(reply["mail_list_path"]).read_text())
         self.assertIn("form only", Path(reply["csv_path"]).read_text())
         json.dumps([api.get_status(), api.list_runs()])
+
+    def test_save_leaves_out_addresses_put_on_the_do_not_email_list_since_the_run(self):
+        api = self.api()
+        run_id = self.finished(api)
+        suppress.DO_NOT_EMAIL.write_text("J@A.example.com\n")
+        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
+        saved = Path(reply["csv_path"]).read_text()
+        mail = Path(reply["mail_list_path"]).read_text()
+        self.assertNotIn("j@a.example.com", saved + mail)
+        self.assertIn("k@c.example.com", mail)
+        self.assertIn("https://a.example.com,check by hand,,,old@a.example.com", saved)
+
+        suppress.DO_NOT_EMAIL.write_text("@a.example.com\n")
+        saved = Path(api.save_results(run_id, str(self.tmp / "out.csv"))["csv_path"]).read_text()
+        self.assertNotIn("@a.example.com", saved)
+        self.assertIn("https://a.example.com,do not email", saved)
+
+    def test_a_do_not_email_list_that_cannot_be_read_saves_nothing(self):
+        api = self.api()
+        run_id = self.finished(api)
+        suppress.DO_NOT_EMAIL.write_text("no addresses in here\n")
+        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
+        self.assertIn("Nothing was saved", reply["error"])
+        self.assertEqual(list(self.tmp.glob("out*.csv")), [])
 
     def test_cancelled_dialog_and_saving_over_the_source_write_nothing(self):
         api = self.api()

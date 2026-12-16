@@ -1,0 +1,39 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f4f4f6; --card: #fff; --text: #1d1d1f; --muted: #6b6b70;
+  --line: #d9d9de; --accent: #0a66d6; --error: #b3261e; --banner: #fff4d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e; --card: #2a2a2d; --text: #f2f2f4; --muted: #a1a1a8;
+    --line: #404046; --accent: #4a9bff; --error: #ff8a80; --banner: #4a3d12;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+nav { display: flex; gap: 4px; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+main { padding: 16px 20px; }
+h2 { font-size: 16px; margin: 0 0 8px; }
+p { margin: 6px 0; }
+p:empty { display: none; }
+button, select, input { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; }
+button:disabled { opacity: .45; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.tab { border-color: transparent; background: none; }
+.tab[aria-current] { background: var(--card); border-color: var(--line); font-weight: 600; }
+input[type="password"] { flex: 1; min-width: 200px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+.card button:not(.primary) { background: var(--bg); }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 8px 0; }
+.muted { color: var(--muted); }
+.error { color: var(--error); }
+.banner { background: var(--banner); padding: 8px 20px; }
+progress { width: 100%; accent-color: var(--accent); }
+ul { list-style: none; margin: 0; padding: 0; }
+.counts { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.runs > li { border-top: 1px solid var(--line); padding: 10px 0; }
+.table-wrap { overflow: auto; max-height: calc(100vh - 170px); }
+table { border-collapse: collapse; background: var(--card); width: 100%; }
+th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top; overflow-wrap: anywhere; min-width: 90px; max-width: 280px; }
+th { position: sticky; top: 0; background: var(--card); }

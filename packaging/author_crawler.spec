@@ -4,7 +4,7 @@
 # bundled; app.install_browser() downloads it on first launch.
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).parent
 
@@ -20,11 +20,15 @@ for package in (
     "certifi",     # the CA bundle for the Anthropic API calls
 ):
     datas += collect_data_files(package, include_py_files=False)
+datas += [(str(ROOT / "src" / "author_crawler" / "ui"), "author_crawler/ui")]  # the window's page
+datas += copy_metadata("keyring")  # keyring finds its backends through its installed metadata
 
 hiddenimports = (
     collect_submodules("tiktoken_ext")  # tiktoken finds encodings by scanning this namespace, so no import names them
     + collect_submodules("litellm.litellm_core_utils.tokenizers")
-    + ["author_crawler.crawl", "author_crawler.analyze", "author_crawler.emails"]
+    + collect_submodules("keyring.backends")  # the system keychain, loaded by name
+    + ["author_crawler." + name for name in
+       ("crawl", "analyze", "emails", "window_api", "runner", "pipeline", "keychain", "awake")]
 )
 
 a = Analysis(
