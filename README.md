@@ -74,6 +74,19 @@ python3 -m author_crawler run --all
 
 ---
 
+## Desktop app (in progress)
+
+A Mac app around the same pipeline is being built; for now it only opens a test window. To build it, on a Mac and in a clean virtual environment:
+
+```bash
+pip install -e ".[app,build]" -c packaging/constraints.txt
+pyinstaller packaging/author_crawler.spec --noconfirm
+```
+
+The app lands in `dist/`. On first launch it downloads its browser (about 300 MB on disk).
+
+---
+
 ## Collecting author URLs
 
 Each scraper in `scrapers/` writes a CSV you can pass to `ingest --input`. Run one with `--help` for its flags:

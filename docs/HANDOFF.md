@@ -27,7 +27,7 @@ goes in the per-user app folder. Each person enters their own API key; no key sh
 Not in the first version: award scrapers, sending email, automatic updates, OpenRouter, shared data.
 
 ## Step 1: status
-Code and tests are written. `python3 -m pytest tests/ -q`: 233 passed.
+Done, waiting for the owner to merge. `python3 -m pytest tests/ -q`: 233 passed.
 
 - `src/author_crawler/app.py`: app folder, browser download, `--self-check URL`, bare window.
 - `packaging/`: PyInstaller spec, entry script, `constraints.txt` (exact versions for builds).
@@ -40,11 +40,10 @@ Checked with the packaged Mac app (237 MB), started outside the repo with an emp
 - Opened like a double-click: the window appears. In a test build that pressed its own button, the
   page called Python, the crawl ran in the background and the window kept answering.
 
-Not finished:
-- The last rebuild was still running when this was written. It is a clean install from
-  `constraints.txt`, plus the shorter "no internet" message. Both are unconfirmed in a packaged app.
-- `README.md`, `CLAUDE.md` and `docs/ROADMAP.md` don't mention the app yet.
-- No PR is open for step 1.
+- A clean install from `constraints.txt` builds and passes the same self-check. With no internet on
+  first launch it says it could not download the browser, and why.
+
+Not checked: a second computer, Windows, an Intel Mac.
 
 Build, on a Mac, in a clean virtual environment:
 `pip install -e ".[app,build]" -c packaging/constraints.txt`, then
@@ -62,7 +61,7 @@ Build, on a Mac, in a clean virtual environment:
 - `tiktoken` downloads a 1.7 MB file on first use and silently guesses token counts without it.
 
 ## Next
-1. Confirm the rebuild (needs a Mac). Update the three docs. Open the step 1 PR; don't merge it.
+1. Step 1 has an open PR. The owner merges it; fix anything the review turns up.
 2. Start step 2 on a new branch from this one. `config.py` derives its paths from `PROJECT_ROOT`;
    `cmd_run` calls `asyncio.run` once per stage and reports with `print()`; `export` always
    overwrites one file. Those are what the app needs changed, with the terminal commands unaffected.
