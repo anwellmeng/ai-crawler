@@ -42,6 +42,7 @@ scraper for it — a generator for the award-site crawlers in `src/author_crawle
 - [x] Stage 2 — discovery — done, reviewed (2 rounds), 512 tests pass
 - [x] Stage 3 — Claude fallback — done, reviewed, 566 tests pass
 - [x] Stage 4 — docs (CLAUDE.md, README, ROADMAP, new-award-scraper skill) — done, reviewed
+- [ ] Retire the six old scrapers (user decision) — **in progress** (subagent; then review, commit, push)
 - [x] Final review, push (566 tests; no data/, .env or old-scraper changes). No PR unless the user asks.
 
 Baseline before this work: 218 tests passing (`python3 -m pytest tests/ -q`).
@@ -50,7 +51,8 @@ Branch: `claude/optimistic-brahmagupta-bivbgu`.
 ## Open questions for the user (non-blocking)
 
 1. Discovery fallback model: Opus 5.5 (current) or Sonnet 5.5?
-2. Should the six old `*_crawl.py` scripts be retired once their recipes are confirmed against the live sites?
+2. ~~Retire the six old `*_crawl.py` scripts?~~ **Answered 2026-12-16: retire them.** Done on this branch;
+   restore any from git with `git show be5a71d:src/author_crawler/scrapers/<name>_crawl.py`.
 3. Allow a few award hosts in the cloud environment for a live end-to-end check, or run it locally?
 
 ## Worklog

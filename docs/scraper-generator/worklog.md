@@ -47,3 +47,6 @@ Newest last. One entry per milestone: what was done, by whom, review findings, t
   Orchestrator checked README diff, the skill, and claims (budget 80, six hand-written notes). 566 tests pass.
   Committed.
 - Final branch check: 34 files vs main, no data/.env/old-scraper changes, help runs without creating files, all six recipes load, 566 tests pass. Work complete pending the user's open questions.
+- 19:48 UTC: user answered open question 2 — retire the six old scrapers. Subagent removing them and fixing
+  references; last commit containing them is be5a71d. The live `scrape bookfest --sample 5` check is left for the
+  user's Mac (cloud can't reach award sites).
