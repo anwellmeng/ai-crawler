@@ -640,6 +640,32 @@ class TestRescan(_CrawlCase):
         self.assertEqual(self._rescan()[0], 1)
 
 
+class TestProgressAndScope(_CrawlCase):
+    def test_crawl_reports_progress_and_only_takes_its_batch(self):
+        self._insert("https://a.test/", batch_id=1)
+        self._insert("https://b.test/", batch_id=1)
+        self._insert("https://other.test/", batch_id=2)
+        calls = []
+        site = FakeSite()
+        with patch.object(crawl, "AsyncWebCrawler", _make_crawler_ctx(site)):
+            asyncio.run(crawl.crawl(on_progress=lambda *a: calls.append(a), batch_id=1))
+        self.assertEqual(calls, [("crawl", 0, 2), ("crawl", 1, 2), ("crawl", 2, 2)])
+        self.assertEqual(self._row("https://other.test/")["crawl_status"], "pending")
+        self.assertEqual(self._row("https://a.test/")["crawl_status"], "crawled")
+
+    def test_rescan_reports_progress_and_only_takes_its_batch(self):
+        home = TestRescan.HOME
+        for url, batch in (("https://a.test/", 1), ("https://b.test/", 2)):
+            self._insert(url, crawl_status="crawled", analyze_status="done", markdown=home, batch_id=batch,
+                         author_emails="", rep_emails="", check_emails="", contact_links="",
+                         page_status="contact_page_missing", contact_page_url=TestRescan.HELLO)
+        calls = []
+        with patch.object(crawl, "AsyncWebCrawler", _make_crawler_ctx(FakeSite())):
+            asyncio.run(crawl.rescan(on_progress=lambda *a: calls.append(a), batch_id=1))
+        self.assertEqual(calls, [("rescan", 0, 1), ("rescan", 1, 1)])
+        self.assertEqual(self._row("https://b.test/")["rescanned"], 0)
+
+
 class TestCheckBrowser(unittest.TestCase):
     def _check(self, error=None):
         class Ctx:
