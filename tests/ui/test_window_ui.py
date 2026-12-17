@@ -339,3 +339,28 @@ def test_the_settings_card_saves_the_reuse_age(ui):
     page.click(".tab[data-screen=run]")
     page.click(".tab[data-screen=settings]")
     ui.wait("document.getElementById('reuse-days').value === '30'")
+
+
+def test_results_show_the_effective_status_after_a_list_change(ui):
+    from author_crawler import db, export, runner
+    from tests.unit.runfix import make_run
+
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    # A finished run with a stored list, as the real pipeline leaves it (the harness's fake pipeline has none).
+    run_id = make_run([{"url": "https://a.example.com", "author": ["jo@example.com"]}])
+    out = runner.OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
+    db.update_run(run_id, csv_path=str(out))
+    assert export.export(run_id=run_id, out_path=out) == 0
+    page.reload()
+    page.wait_for_selector("#setup", state="hidden")
+    page.click(".tab[data-screen=results]")
+    page.wait_for_selector("#table", state="visible")
+    assert "Ready to email" in text(ui, "#table tbody")
+
+    assert "error" not in ui.api.add_do_not_email("jo@example.com")
+    page.click(".tab[data-screen=run]")
+    page.click(".tab[data-screen=results]")
+    ui.wait("document.querySelector('#table tbody').textContent.includes('Do not email') "
+            "&& !document.querySelector('#table tbody').textContent.includes('Ready to email')")
+    assert "Ready to email" not in text(ui, "#table tbody")
