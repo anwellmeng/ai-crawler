@@ -15,3 +15,10 @@
 
 ## Tests
 Full suite: 895 passed. Existing tests removed: see report.
+
+## Review fixes (second commit)
+1. `os.chmod(temp, 0o644)` before `os.replace` (test: both files 0644; fails without the chmod).
+2. `block_addresses`: each element must be one plain address, and `typed_entries` must return exactly that many, no `@domain`; else "Nothing was added. Give email addresses." (file unchanged).
+3. `review()` recipients carry `free_mail`; `askDomain` refuses a shared domain before the confirmation.
+4. The preview-equals-written test now mirrors the page (defaults, one more unticked, excluded not written); fails with the `total` mutation.
+Full suite: 899 passed.

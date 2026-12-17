@@ -51,6 +51,7 @@ BUSY = "A run is in progress. Stop it or wait for it to finish first."
 # Sentences from runner.py and export.py that are already fit to show.
 _EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
 _NAME_BAD = re.compile(r"[^A-Za-z0-9 _.\-]")
+_ADDRESS = re.compile(r"[^\s@]+@[^\s@]+")
 _DOMAIN = re.compile(r"(?:[a-z0-9\-]+\.)+[a-z0-9\-]+")
 _PLAIN_STARTS = {"Claude refused the request": "claude_refused", "The file has no usable": "list_unreadable",
                  "Some steps had work": "nothing_succeeded", "The run stopped early": "run_incomplete"}
@@ -768,6 +769,7 @@ class Api:
                     logger.exception("Could not record the export of run %s", run_id)
                     raise _Refused("Nothing was saved: the app could not record which addresses were exported. "
                                    "The details are in the log file.") from None
+            os.chmod(temp, 0o644)  # mkstemp makes it private; every other file the app writes is not
             os.replace(temp, dest)
             replaced = True
             if event is None:
@@ -835,10 +837,18 @@ class Api:
         """Put exact addresses on the do-not-email list. Writes nothing if the list can't be read."""
         if not isinstance(addresses, (list, tuple)):
             raise _Refused("No addresses were given.")
-        chosen = [a.strip() for a in addresses if isinstance(a, str) and a.strip()]
-        if not chosen or any(a.startswith("@") for a in chosen):
-            raise _Refused("Nothing was added. Give email addresses.")
-        return self._add_to_list(lambda: suppress.typed_entries(" ".join(chosen)))
+        chosen = [a for a in addresses if isinstance(a, str) and a.strip()]
+        refusal = _Refused("Nothing was added. Give email addresses.")
+        # each element is exactly one plain address: no spaces, no @domain
+        if not chosen or any(a != a.strip() or not _ADDRESS.fullmatch(a) for a in chosen):
+            raise refusal
+
+        def read():
+            entries = suppress.typed_entries(" ".join(chosen))
+            if len(entries) != len({a.lower() for a in chosen}) or any(e.startswith("@") for e in entries):
+                raise ValueError("Nothing was added. Give email addresses.")
+            return entries
+        return self._add_to_list(read)
 
     @_safe
     def block_domain(self, domain: str) -> dict:

@@ -1035,6 +1035,16 @@ async function finishAction(kind, chosen, reply, scope) {
 }
 
 function askDomain(chosen) {
+  const shared = [...new Set(mailEntries.filter((e) => e.rec.free_mail && chosen.includes(e.rec.address))
+    .map((e) => domainOf(e.rec.address)))];
+  if (shared.length) {  // refused before asking: a shared mail service can't be blocked as a whole
+    $("domain-confirm").hidden = true;
+    blocking = null;
+    $("action-message").className = "error";
+    $("action-message").textContent = shared.map(
+      (d) => `${d} is shared by many people. Block single addresses instead.`).join(" ");
+    return;
+  }
   blocking = [...new Set(chosen.map(domainOf))];
   const counts = blocking.map((d) => mailEntries.filter((e) => domainOf(e.rec.address) === d).length);
   const total = counts.reduce((a, b) => a + b, 0);

@@ -258,8 +258,8 @@ def test_block_domain_asks_first_and_free_mail_is_refused(ui):
     ui.page.click("#domain-no")
     assert ui.api.get_do_not_email()["count"] == 0
     mail_row(ui, "x@gmail.com").locator("button:has-text('Block domain')").click()
-    ui.page.click("#domain-yes")
     ui.wait("document.getElementById('action-message').textContent.includes('shared by many people')")
+    assert ui.page.locator("#domain-confirm").is_hidden()          # refused before asking
     assert text(ui, "#action-message") == "gmail.com is shared by many people. Block single addresses instead."
     assert ui.api.get_do_not_email()["count"] == 0
     mail_row(ui, "one@a.test").locator("button:has-text('Block domain')").click()
@@ -332,3 +332,13 @@ def test_sorting_reorders_without_rebuilding(ui):
     first = ui.page.evaluate("document.querySelector('#table tbody tr td').textContent")
     assert first == "https://s02.test/"
     assert ui.page.evaluate("document.contains(window.__row)")  # the same row elements, only moved
+
+
+def test_blocking_a_domain_with_a_ticked_free_mail_address_is_refused_before_asking(ui):
+    ui.pinned_run([{"url": A, "author": ["one@a.test"]}, {"url": B, "author": ["x@gmail.com"]}])
+    ui.open_results()
+    view_mail(ui)
+    ui.page.click("#act-domain")                                  # both are ticked
+    assert text(ui, "#action-message") == "gmail.com is shared by many people. Block single addresses instead."
+    assert ui.page.locator("#domain-confirm").is_hidden()
+    assert ui.api.get_do_not_email()["count"] == 0

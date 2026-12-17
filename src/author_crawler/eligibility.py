@@ -29,6 +29,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass, field
 
+from .config import FREE_MAIL_DOMAINS
 from .db import get_conn
 from .export import (_add_recipients, _domain, _drop_repeats, _filter_links, _move_dead,
                      _note, _remove_listed, _split, _status)
@@ -211,6 +212,7 @@ def evaluate(run_id: int, *, entries, problems, history, exclusions, rows=None) 
             "previously_exported": previous, "excluded": excluded,
             "selected_by_default": not excluded and not previous,
             "website": first_url, "award": award, "award_page": award_page,
+            "free_mail": _domain(address) in FREE_MAIL_DOMAINS,
         })
     return Evaluation(run_id, websites, people, _counts(websites, people, where))
 

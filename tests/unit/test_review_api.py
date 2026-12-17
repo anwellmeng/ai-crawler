@@ -94,14 +94,20 @@ class TestTheReportedBug(ApiBase):
         self.api.exclude(run_id, ["a1@a.test"])
         self.api.block_addresses(["a2@a.test"])
         self.api.block_domain("bad.test")
-        wanted = [p["address"] for p in self.api.review(run_id)["recipients"]]
+        recipients = self.api.review(run_id)["recipients"]
+        wanted = [p["address"] for p in recipients if p["selected_by_default"]]   # as the page starts
+        wanted.remove("b1@b.test")                                                # then one more unticked
         preview = self.api.export_preview(run_id, wanted)
         saved = self.api.export_mailing_list(preview["token"], self.dest())
         rows = self.read(saved["path"])
+        self.assertLess(preview["total"], len(recipients))
         self.assertEqual(preview["total"], len(rows))
         self.assertEqual(saved["written"], len(rows))
-        self.assertEqual(sorted(r["email"] for r in rows), ["a1@a.test", "a3@a.test", "agent@a.test", "b1@b.test"])
-        self.assertEqual((preview["authors"], preview["reps"]), (3, 1))
+        self.assertEqual(sorted(r["email"] for r in rows), ["a3@a.test", "agent@a.test"])
+        self.assertNotIn("a1@a.test", [r["email"] for r in rows])
+        self.assertEqual(sorted(r["email"] for r in rows), sorted(wanted))
+        self.assertEqual((preview["authors"], preview["reps"]), (1, 1))
+        self.assertEqual(preview["not_included"], {"excluded": 1, "exported_before": 0, "unticked": 1})
         self.assertEqual(preview["blocked"]["listed"], 2)
 
 
@@ -423,6 +429,26 @@ class TestExportRules(ApiBase):
         for run in (self.run_id, run2):
             self.assertNotIn("a.test", " ".join(p["address"] for p in self.api.review(run)["recipients"]))
         self.assertEqual(self.api.get_do_not_email()["entries"], ["@a.test"])
+
+    def test_review_flags_free_mail_recipients(self):
+        run_id = make_run([{"url": A, "author": ["x@gmail.com", "y@a.test"]}])
+        self.assertEqual({p["address"]: p["free_mail"] for p in self.api.review(run_id)["recipients"]},
+                         {"x@gmail.com": True, "y@a.test": False})
+
+    def test_exported_files_are_readable_like_every_other_file(self):
+        import stat
+        preview = self.api.export_preview(self.run_id, ["jane@a.test"])
+        mail = self.api.export_mailing_list(preview["token"], self.dest("m.csv"))
+        report = self.api.export_report(self.run_id, self.dest("r.csv"))
+        for path in (mail["path"], report["path"]):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o644)
+
+    def test_block_addresses_takes_one_address_per_element_only(self):
+        suppress.DO_NOT_EMAIL.with_suffix(".txt").write_text("old@a.test\n")
+        before = suppress.DO_NOT_EMAIL.with_suffix(".txt").read_text()
+        for bad in (["x@example.com @gmail.com"], ["x@example.com y@example.com"], ["@gmail.com"], [" x@example.com"], ["nonsense"]):
+            self.assertEqual(self.api.block_addresses(bad), {"error": "Nothing was added. Give email addresses."}, bad)
+        self.assertEqual(suppress.DO_NOT_EMAIL.with_suffix(".txt").read_text(), before)
 
     def test_block_addresses_takes_addresses_only(self):
         self.assertIn("error", self.api.block_addresses(["@a.test"]))
