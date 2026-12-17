@@ -55,7 +55,7 @@ from .config import (
     LLM_PRICE_OUTPUT,
     LLM_TOKEN_LIMIT,
 )
-from .db import get_conn
+from .db import get_conn, scope
 from .emails import links_on_page, sort_emails, source_pages
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
@@ -243,8 +243,18 @@ def _mark_done(
     page_status: str,
     contact_page_url: str,
     email_pages: list[str] | None = None,
+    email_sources: dict[str, str] | None = None,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
 ) -> None:
-    """Empty lists are stored as '' (never NULL): NULL means "not analyzed by Haiku"."""
+    """Empty lists are stored as '' (never NULL): NULL means "not analyzed by Haiku".
+    Also keeps a snapshot of the same verified lists in site_results, in the same
+    transaction: runs pin it, so a later analysis of the site doesn't change them."""
+    lists = (
+        "; ".join(author), "; ".join(rep), "; ".join(check),
+        "; ".join(contact_links), page_status, contact_page_url,
+        "; ".join(email_pages or []),
+    )
     with get_conn() as conn:
         conn.execute(
             """UPDATE authors
@@ -259,12 +269,19 @@ def _mark_done(
                    analyze_error    = NULL,
                    updated_at       = datetime('now')
                WHERE url = ?""",
-            (
-                "; ".join(author), "; ".join(rep), "; ".join(check),
-                "; ".join(contact_links), page_status, contact_page_url,
-                "; ".join(email_pages or []), url,
-            ),
+            (*lists, url),
         )
+        row = conn.execute("SELECT crawled_at, crawl_error FROM authors WHERE url = ?", (url,)).fetchone()
+        if row is not None:
+            conn.execute(
+                """INSERT INTO site_results
+                       (url, crawled_at, analyzed_at, legacy, author_emails, rep_emails, check_emails,
+                        contact_links, page_status, contact_page_url, email_pages,
+                        email_sources, crawl_note, input_tokens, output_tokens)
+                   VALUES (?, ?, datetime('now'), 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (url, row["crawled_at"], *lists, json.dumps(email_sources or {}),
+                 row["crawl_error"], input_tokens, output_tokens),
+            )
 
 
 def _mark_failed(url: str, error: str) -> None:
@@ -328,6 +345,19 @@ class Outcome:
     check: list[str] = field(default_factory=list)
     contact_links: list[str] = field(default_factory=list)
     email_pages: list[str] = field(default_factory=list)
+    email_sources: dict[str, str] = field(default_factory=dict)  # address -> first page it is on
+    input_tokens: int = 0            # this site's replies only
+    output_tokens: int = 0
+
+
+def _email_sources(addresses: list[str], markdown: str) -> dict[str, str]:
+    """Each address with the first marked page it appears on; one on no marked page is left out."""
+    sources = {}
+    for address in addresses:
+        found = source_pages([address], markdown)
+        if found:
+            sources[address] = found[0]
+    return sources
 
 
 def _is_transient(exc: APIError) -> bool:
@@ -370,6 +400,8 @@ async def _analyze_one(
 
         try:
             message = await _create_with_retry(client, url, text)
+            mine = Usage()
+            mine.add(message)
             if usage is not None:
                 usage.add(message)
             found = _parse_response(_reply_text(message))
@@ -381,6 +413,8 @@ async def _analyze_one(
             return Outcome(
                 url, "done", None, found.page_status, found.contact_page_url,
                 author, rep, check, links, pages,
+                _email_sources(author + rep + check, markdown),
+                mine.input_tokens, mine.output_tokens,
             )
         except (json.JSONDecodeError, ValueError) as exc:
             return Outcome(url, "failed", f"invalid response: {exc}")
@@ -483,16 +517,17 @@ async def check_llm() -> str | None:
 
 async def analyze(
     concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
-    usage: Usage | None = None,
+    usage: Usage | None = None, run_id: int | None = None,
 ) -> int:
     """on_progress("analyze", done, total) follows every row; batch_id limits
-    the work to that ingestion's rows; `usage` is filled in as replies arrive."""
+    the work to that ingestion's rows, run_id to a run's sites (it wins);
+    `usage` is filled in as replies arrive."""
+    where, params = scope(run_id, batch_id)
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT url, markdown FROM authors
-               WHERE crawl_status = 'crawled' AND analyze_status = 'pending'"""
-            + ("" if batch_id is None else " AND batch_id = ?"),
-            () if batch_id is None else (batch_id,),
+               WHERE crawl_status = 'crawled' AND analyze_status = 'pending'""" + where,
+            params,
         ).fetchall()
 
     if not rows:
@@ -527,6 +562,7 @@ async def analyze(
                 _mark_done(
                     out.url, out.author, out.rep, out.check, out.contact_links,
                     out.page_status, out.contact_page_url, out.email_pages,
+                    out.email_sources, out.input_tokens, out.output_tokens,
                 )
                 done += 1
             elif out.status == "skipped":

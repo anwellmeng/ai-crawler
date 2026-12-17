@@ -52,7 +52,7 @@ from .config import (
     CRAWL_SITE_BUDGET,
 )
 
-from .db import get_conn
+from .db import get_conn, scope
 from .utils import page_key, site
 from .emails import IMAGE_EXTENSIONS, links_on_page, page_marker, split_pages
 
@@ -247,6 +247,7 @@ def _mark_crawled(url: str, markdown: str, note: str | None = None) -> None:
                    analyze_status = 'pending',
                    analyze_error  = NULL,
                    rescanned      = 0,
+                   crawled_at     = datetime('now'),
                    updated_at     = datetime('now')
                WHERE url = ?""",
             (markdown, note, url),
@@ -402,14 +403,15 @@ async def _run_browser(
         raise
 
 
-async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int | None = None) -> int:
+async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
+                run_id: int | None = None) -> int:
     """on_progress("crawl", done, total) is called after every site of the first
-    pass; batch_id limits the work to that ingestion's rows."""
+    pass; batch_id limits the work to that ingestion's rows, run_id to a run's
+    sites (it wins)."""
+    where, params = scope(run_id, batch_id)
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT url FROM authors WHERE crawl_status = 'pending'"
-            + ("" if batch_id is None else " AND batch_id = ?"),
-            () if batch_id is None else (batch_id,),
+            "SELECT url FROM authors WHERE crawl_status = 'pending'" + where, params,
         ).fetchall()
 
     urls = [r["url"] for r in rows]
@@ -509,12 +511,14 @@ async def _rescan_one(crawler, job, run_config, semaphore):
         return url, ((final, markdown) if gained else None), None
 
 
-async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int | None = None) -> int:
+async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
+                 run_id: int | None = None) -> int:
     """Fetch, once, the contact page the model said it could not see.
 
     Returns how many sites got a new page. Those go back to 'pending' for
     analysis. Every candidate is marked rescanned, so none is tried twice.
     """
+    where, params = scope(run_id, batch_id)
     with get_conn() as conn:
         rows = conn.execute(
             """SELECT url, markdown, contact_page_url, crawl_error FROM authors
@@ -523,9 +527,8 @@ async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int
                  AND COALESCE(contact_page_url, '') != ''
                  AND COALESCE(author_emails, '') = ''
                  AND COALESCE(rep_emails, '') = ''
-                 AND COALESCE(check_emails, '') = ''"""
-            + ("" if batch_id is None else " AND batch_id = ?"),
-            () if batch_id is None else (batch_id,),
+                 AND COALESCE(check_emails, '') = ''""" + where,
+            params,
         ).fetchall()
 
     jobs = []
