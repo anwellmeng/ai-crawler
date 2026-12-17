@@ -101,4 +101,11 @@ LLM_TOKEN_LIMIT = 60_000   # tiktoken tokens. Truncation cuts the bottom, where 
 
 # Scraper discovery (stage 3): Claude labels links where the DOM cannot decide; at most 2 calls per `discover` run
 DISCOVER_LLM_MODEL  = "claude-sonnet-5-5" # a few calls per award site; the user's choice (Dec 2026), cheaper than Opus 5.5
+# TODO(orchestrator): these two are PLACEHOLDERS, not checked against the current price list. They only
+# feed the cost shown for adding an award (discovery's own Claude cost, apart from analysis cost).
+DISCOVER_LLM_PRICE_INPUT  = 3.00   # US dollars per million input tokens for DISCOVER_LLM_MODEL (placeholder)
+DISCOVER_LLM_PRICE_OUTPUT = 15.00  # US dollars per million output tokens, thinking included (placeholder)
+DISCOVER_QUESTIONS = 2             # discovery asks Claude at most one "extract" and one "structure" question
+DISCOVER_ESTIMATE_INPUT_TOKENS = 20_000    # a fixed guess per question, for the cost shown before starting
+DISCOVER_ESTIMATE_OUTPUT_TOKENS = 4_000
 DISCOVER_LLM_EFFORT = "high"              # always adaptive thinking on this model; effort is the only dial

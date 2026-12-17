@@ -45,7 +45,7 @@ class V2Base(unittest.TestCase):
 class SnapshotTest(V2Base):
     def test_fresh_database_is_v2_without_backup(self):
         with db.get_conn() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertFalse((self.tmp / "backups").exists())
 
     def test_mark_done_stores_the_snapshot_beside_authors(self):

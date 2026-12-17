@@ -19,8 +19,9 @@ from .config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 _V3 = 3
+_V4 = 4
 _V2 = 2   # below this a database is migrated by rebuild_runs and backed up first
 
 
@@ -152,7 +153,7 @@ def init_db() -> None:
 
 # ── Schema versions ───────────────────────────────────────────────────────────
 # PRAGMA user_version: 0 for a database made before schema v2 (or a new file),
-# 2 after the v2 step of _migrate, 3 after the v3 step and 4 after the v4 step (only new, empty tables). Older code ignores the version and keeps working on a
+# 2 after the v2 step of _migrate, 3 after the v3 step 4 after the v4 step and 5 after the v5 step (only new, empty tables). Older code ignores the version and keeps working on a
 # v2 database: nothing it uses was renamed or dropped.
 
 _V2_TABLES = (
@@ -245,6 +246,19 @@ _V4_TABLES = (
     )""",
 )
 
+# Schema v5: additive. What the app knows about an award it made itself (PR 3.3), kept out of the award
+# file, which is shared as it is.
+_V5_TABLES = (
+    """CREATE TABLE IF NOT EXISTS award_meta (
+        award_id             TEXT PRIMARY KEY,
+        created_at           TEXT,
+        discovered_from      TEXT,                 -- the page the user gave
+        discovery_cost       REAL,                 -- US dollars, Claude's part of finding the rule
+        discovery_tokens_in  INTEGER,
+        discovery_tokens_out INTEGER
+    )""",
+)
+
 
 def backup_db(suffix: str = "") -> Path:
     """Copy the database with SQLite's backup API, which includes WAL contents.
@@ -316,7 +330,10 @@ def _migrate() -> None:
             if version < _V3:
                 for statement in _V3_TABLES:
                     conn.execute(statement)
-            for statement in _V4_TABLES:
+            if version < _V4:
+                for statement in _V4_TABLES:
+                    conn.execute(statement)
+            for statement in _V5_TABLES:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
