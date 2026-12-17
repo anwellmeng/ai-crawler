@@ -216,10 +216,8 @@ class TestRuns(Base):
         api._run.join(10)
         return run_id
 
-    def test_run_results_and_save(self):
-        saved = self.tmp / "desk" / "mine"
-        saved.parent.mkdir()
-        api = self.api(pick_save=lambda name: str(saved))
+    def test_run_results(self):
+        api = self.api()
         run_id = self.finished(api)
         self.assertTrue(self.released.wait(5))
         self.assertEqual(self.awake_log, ["on", "off"])
@@ -233,64 +231,7 @@ class TestRuns(Base):
         db.update_run(run_id, history_note="Rebuilt from older records.")
         self.assertEqual(api.list_runs()["runs"][0]["history_note"], "Rebuilt from older records.")
 
-        reply = api.save_results(run_id)
-        self.assertEqual(reply["mail_list_path"], str(saved.parent / "mine-hypermail.csv"))
-        self.assertIn("j@a.example.com", Path(reply["mail_list_path"]).read_text())
-        self.assertIn("form only", Path(reply["csv_path"]).read_text())
         json.dumps([api.get_status(), api.list_runs()])
-
-    def test_save_leaves_out_addresses_put_on_the_do_not_email_list_since_the_run(self):
-        api = self.api()
-        run_id = self.finished(api)
-        suppress.DO_NOT_EMAIL.write_text("J@A.example.com\n")
-        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
-        saved = Path(reply["csv_path"]).read_text()
-        mail = Path(reply["mail_list_path"]).read_text()
-        self.assertNotIn("j@a.example.com", saved + mail)
-        self.assertIn("k@c.example.com", mail)
-        self.assertIn("https://a.example.com,check by hand,,,old@a.example.com", saved)
-
-        suppress.DO_NOT_EMAIL.write_text("@a.example.com\n")
-        saved = Path(api.save_results(run_id, str(self.tmp / "out.csv"))["csv_path"]).read_text()
-        self.assertNotIn("@a.example.com", saved)
-        self.assertIn("https://a.example.com,do not email", saved)
-
-    def old_run(self, api):
-        """A finished run whose files were written before these people said no,
-        one of them with the old note that named addresses."""
-        run_id = self.finished(api)
-        source = Path(db.get_run(run_id)["csv_path"])
-        source.write_text(
-            "url,status,author_emails,rep_emails,check_emails,contact_links,note\n"
-            "https://a.example.com,ok,j@a.example.com; k@a.example.com,,,mailto:j@a.example.com,"
-            "\"on your do-not-email list: old@b.example.com, older@b.example.com; "
-            "from https://a.example.com/?e=j%40a.example.com; exported before: j@a.example.com\"\n"
-            "https://b.example.com,do not email,,,,,1 address removed: on your do-not-email list\n")
-        source.with_name(f"{source.stem}-hypermail.csv").write_text(
-            "email,type,website\nj@a.example.com,author,https://a.example.com\n"
-            "k@a.example.com,author,https://a.example.com/j@a.example.com\n")
-        return run_id
-
-    def test_saved_files_never_hold_a_listed_address(self):
-        api = self.api()
-        run_id = self.old_run(api)
-        suppress.DO_NOT_EMAIL.write_text("j@a.example.com\n@b.example.com\n")
-        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
-        for path in (reply["csv_path"], reply["mail_list_path"]):
-            text = Path(path).read_text().lower()
-            for hidden in ("j@a.example.com", "j%40a.example.com", "@b.example.com"):
-                self.assertNotIn(hidden, text, path)
-        saved = Path(reply["csv_path"]).read_text()
-        self.assertIn("3 addresses removed: on your do-not-email list", saved)
-        self.assertIn("1 address removed: on your do-not-email list", saved)
-        self.assertNotIn("exported before", saved)
-
-    def test_old_notes_that_name_addresses_are_cleaned_even_with_no_list(self):
-        api = self.api()
-        run_id = self.old_run(api)
-        saved = Path(api.save_results(run_id, str(self.tmp / "out.csv"))["csv_path"]).read_text()
-        self.assertNotIn("old@b.example.com", saved)
-        self.assertIn("2 addresses removed", saved)
 
     def test_results_mark_listed_addresses_and_put_back_those_left_out_of_the_run(self):
         api = self.api()
@@ -345,21 +286,12 @@ class TestRuns(Base):
         self.gate.set()
         api._run.join(10)
 
-    def test_a_do_not_email_list_that_cannot_be_read_saves_nothing(self):
+    def test_a_run_with_no_stored_list_cannot_be_exported(self):
         api = self.api()
         run_id = self.finished(api)
-        suppress.DO_NOT_EMAIL.write_text("no addresses in here\n")
-        reply = api.save_results(run_id, str(self.tmp / "out.csv"))
-        self.assertIn("Nothing was saved", reply["error"])
+        for reply in (api.export_report(run_id, str(self.tmp / "out.csv")), api.export_preview(run_id, [])):
+            self.assertEqual(reply, {"error": "This run has no list of websites to export."})
         self.assertEqual(list(self.tmp.glob("out*.csv")), [])
-
-    def test_cancelled_dialog_and_saving_over_the_source_write_nothing(self):
-        api = self.api()
-        run_id = self.finished(api)
-        self.assertEqual(api.save_results(run_id), {"saved": False})
-        source = Path(db.get_run(run_id)["csv_path"])
-        self.assertIn("error", api.save_results(run_id, str(source)))
-        self.assertTrue(source.with_name(f"{source.stem}-hypermail.csv").is_file())
 
     def test_a_running_run_blocks_results_keys_and_a_second_start_and_quitting_stops_it(self):
         self.gate.clear()

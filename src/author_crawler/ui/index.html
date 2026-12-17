@@ -89,7 +89,6 @@
     <div class="row">
       <label>Run <select id="pick-run"></select></label>
       <button type="button" id="rename" disabled>Rename…</button>
-      <button type="button" id="save" class="primary" disabled>Save…</button>
     </div>
     <form id="rename-form" hidden>
       <div class="row">
@@ -115,6 +114,7 @@
           <label>Show <select id="pick-status"></select></label>
           <input type="search" id="site-search" autocomplete="off" spellcheck="false"
                  placeholder="Search websites, addresses, sources" aria-label="Search websites">
+          <button type="button" id="export-report">Export website report…</button>
           <span id="site-line" class="muted"></span>
         </div>
         <p id="site-note" class="muted" role="status"></p>
@@ -151,6 +151,31 @@
           <button type="button" id="mail-none">Clear shown</button>
           <span id="mail-line" class="muted"></span>
         </div>
+        <div class="row" role="group" aria-label="Actions on the ticked addresses">
+          <button type="button" id="act-exclude">Exclude from this run</button>
+          <button type="button" id="act-include">Undo exclude</button>
+          <button type="button" id="act-block">Add to do-not-email list</button>
+          <button type="button" id="act-domain">Block entire domain…</button>
+          <button type="button" id="export-mail" class="primary">Export mailing list…</button>
+        </div>
+        <div id="domain-confirm" class="confirm" hidden>
+          <p id="domain-question"></p>
+          <div class="row">
+            <button type="button" id="domain-yes">Yes, block it</button>
+            <button type="button" id="domain-no">Cancel</button>
+          </div>
+        </div>
+        <div id="export-card" class="confirm" hidden>
+          <p id="export-changed" class="warn"></p>
+          <p id="export-total"></p>
+          <p id="export-left" class="muted"></p>
+          <p id="export-blocked" class="muted"></p>
+          <div class="row">
+            <button type="button" id="export-go" class="primary">Export</button>
+            <button type="button" id="export-cancel">Cancel</button>
+          </div>
+        </div>
+        <p id="action-message" role="status"></p>
         <p id="mail-note" class="muted" role="status"></p>
         <div class="table-wrap" id="mail-wrap">
           <table id="mail-table">
@@ -160,6 +185,7 @@
               <th aria-sort="none"><button type="button" class="sort" data-key="type">Type</button></th>
               <th>Warnings</th>
               <th aria-sort="none"><button type="button" class="sort" data-key="count">Websites</button></th>
+              <th>Only this one</th>
             </tr></thead>
             <tbody></tbody>
           </table>

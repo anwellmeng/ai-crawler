@@ -195,7 +195,12 @@ def test_the_starting_selection(ui):
     assert shown(ui, "mail-table") == 1
 
 
-def test_save_sends_exactly_the_ticked_addresses(ui, tmp_path):
+def export_card(ui):
+    ui.page.click("#export-mail")
+    ui.wait("!document.getElementById('export-card').hidden")
+
+
+def test_export_sends_exactly_the_ticked_addresses(ui, tmp_path):
     from author_crawler import db
     ui.pinned_run([{"url": A, "author": ["one@a.test"]}, {"url": B, "author": ["two@b.test"]},
                    {"url": C, "author": ["three@c.test"]}])
@@ -203,18 +208,95 @@ def test_save_sends_exactly_the_ticked_addresses(ui, tmp_path):
     view_mail(ui)
     mail_row(ui, "two@b.test").locator("input").uncheck()
     ui.save_to = tmp_path / "out.csv"
-    ui.page.click("#save")
-    ui.wait("document.getElementById('results-message').textContent.includes('Saved')")
-    with (tmp_path / "out-hypermail.csv").open(newline="") as f:
+    export_card(ui)
+    assert text(ui, "#export-total") == "2 addresses: 2 authors, 0 agents/publicists (0 possible publishers)"
+    assert text(ui, "#export-left") == "Not included: 1 not ticked."
+    assert not (tmp_path / "out.csv").exists()                    # a preview writes nothing
+    ui.page.click("#export-go")
+    ui.wait("document.getElementById('action-message').textContent.includes('Saved')")
+    with (tmp_path / "out.csv").open(newline="") as f:
         assert sorted(r["email"] for r in csv.DictReader(f)) == ["one@a.test", "three@c.test"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.csv"]
     with db.get_conn() as conn:
         recorded = sorted(r["address"] for r in conn.execute("SELECT address FROM export_recipients"))
     assert recorded == ["one@a.test", "three@c.test"]
-    assert "(2 addresses)" in text(ui, "#results-message")
-    # the page reloaded the review: the saved ones now say so, and the selection is kept
+    assert "(2 addresses)" in text(ui, "#action-message")
     ui.wait("document.querySelectorAll('#mail-table .badge').length >= 2")
     assert "Exported before" in mail_row(ui, "one@a.test").inner_text()
     assert not mail_row(ui, "two@b.test").locator("input").is_checked()
+    assert ui.page.locator("#export-card").is_hidden()
+
+
+def test_a_change_since_the_preview_shows_the_new_numbers_and_asks_again(ui, tmp_path):
+    ui.pinned_run([{"url": A, "author": ["one@a.test"]}, {"url": B, "author": ["two@b.test"]}])
+    ui.open_results()
+    view_mail(ui)
+    ui.save_to = tmp_path / "out.csv"
+    export_card(ui)
+    assert text(ui, "#export-total").startswith("2 addresses")
+    assert "error" not in ui.api.block_addresses(["two@b.test"])      # while the card is open
+    ui.page.click("#export-go")
+    ui.wait("document.getElementById('export-changed').textContent !== ''")
+    assert text(ui, "#export-changed") == "Something changed since the preview: here are the new numbers."
+    assert text(ui, "#export-total").startswith("1 address:")
+    assert text(ui, "#export-blocked") == "Can't be emailed: 1 on your do-not-email list."
+    assert not (tmp_path / "out.csv").exists()
+    ui.page.click("#export-go")
+    ui.wait("document.getElementById('action-message').textContent.includes('Saved')")
+    with (tmp_path / "out.csv").open(newline="") as f:
+        assert [r["email"] for r in csv.DictReader(f)] == ["one@a.test"]
+
+
+def test_block_domain_asks_first_and_free_mail_is_refused(ui):
+    ui.pinned_run([{"url": A, "author": ["one@a.test", "two@a.test"]}, {"url": B, "author": ["x@gmail.com"]}])
+    ui.open_results()
+    view_mail(ui)
+    mail_row(ui, "one@a.test").locator("button:has-text('Block domain')").click()
+    assert text(ui, "#domain-question") == ("Block every address at a.test? That's 2 addresses in this run, "
+                                            "and it applies to every run and every future export.")
+    assert ui.api.get_do_not_email()["count"] == 0
+    ui.page.click("#domain-no")
+    assert ui.api.get_do_not_email()["count"] == 0
+    mail_row(ui, "x@gmail.com").locator("button:has-text('Block domain')").click()
+    ui.wait("document.getElementById('action-message').textContent.includes('shared by many people')")
+    assert ui.page.locator("#domain-confirm").is_hidden()          # refused before asking
+    assert text(ui, "#action-message") == "gmail.com is shared by many people. Block single addresses instead."
+    assert ui.api.get_do_not_email()["count"] == 0
+    mail_row(ui, "one@a.test").locator("button:has-text('Block domain')").click()
+    ui.page.click("#domain-yes")
+    ui.wait("document.querySelectorAll('#mail-table tbody tr').length === 1")
+    assert text(ui, "#action-message").startswith("Blocked for every run")
+    assert ui.api.get_do_not_email()["entries"] == ["@a.test"]
+
+
+def test_every_action_says_what_it_reaches_and_exclusion_keeps_the_row_unticked(ui):
+    ui.pinned_run([{"url": A, "author": ["one@a.test", "two@a.test"]}])
+    ui.open_results()
+    view_mail(ui)
+    mail_row(ui, "one@a.test").locator("button:has-text('Exclude')").click()
+    ui.wait("document.getElementById('action-message').textContent.startsWith('Left out')")
+    assert text(ui, "#action-message") == ("Left out of this run's mailing list only. "
+                                           "Other runs and the do-not-email list are unchanged.")
+    assert not mail_row(ui, "one@a.test").locator("input").is_checked()
+    assert "Excluded from this run" in mail_row(ui, "one@a.test").inner_text()
+    mail_row(ui, "one@a.test").locator("button:has-text('Undo exclude')").click()
+    ui.wait("document.getElementById('action-message').textContent.startsWith('Back in')")
+    assert mail_row(ui, "one@a.test").locator("input").is_checked()
+    mail_row(ui, "one@a.test").locator("input").uncheck()
+    ui.page.click("#act-block")
+    ui.wait("document.querySelectorAll('#mail-table tbody tr').length === 1")
+    assert text(ui, "#action-message") == "Never exported again, from any run. Undo it in Settings."
+    assert ui.api.get_do_not_email()["entries"] == ["two@a.test"]
+
+
+def test_the_report_export_writes_one_file_and_says_so(ui, tmp_path):
+    ui.pinned_run([{"url": A, "author": ["one@a.test"]}])
+    ui.open_results()
+    ui.save_to = tmp_path / "report.csv"
+    ui.page.click("#export-report")
+    ui.wait("document.getElementById('action-message').textContent.includes('Saved')")
+    assert [p.name for p in tmp_path.iterdir()] == ["report.csv"]
+    assert ui.api.review(1)["recipients"][0]["previously_exported"] is None
 
 
 def test_the_selection_survives_a_reload_of_the_results(ui):
@@ -234,6 +316,8 @@ def test_html_in_data_is_shown_as_text(ui):
     ui.open_results()
     assert html in text(ui, "#table tbody")
     view_mail(ui)
+    export_card(ui)
+    assert ui.page.locator("#export-card img").count() == 0
     ui.page.fill("#mail-search", html)
     ui.page.wait_for_timeout(300)
     assert ui.page.locator("#screen-results img").count() == 0
@@ -248,3 +332,13 @@ def test_sorting_reorders_without_rebuilding(ui):
     first = ui.page.evaluate("document.querySelector('#table tbody tr td').textContent")
     assert first == "https://s02.test/"
     assert ui.page.evaluate("document.contains(window.__row)")  # the same row elements, only moved
+
+
+def test_blocking_a_domain_with_a_ticked_free_mail_address_is_refused_before_asking(ui):
+    ui.pinned_run([{"url": A, "author": ["one@a.test"]}, {"url": B, "author": ["x@gmail.com"]}])
+    ui.open_results()
+    view_mail(ui)
+    ui.page.click("#act-domain")                                  # both are ticked
+    assert text(ui, "#action-message") == "gmail.com is shared by many people. Block single addresses instead."
+    assert ui.page.locator("#domain-confirm").is_hidden()
+    assert ui.api.get_do_not_email()["count"] == 0
