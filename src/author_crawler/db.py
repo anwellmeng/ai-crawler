@@ -301,6 +301,20 @@ def scope(run_id: int | None = None, batch_id: int | None = None) -> tuple[str, 
     return "", ()
 
 
+# ── Settings ──────────────────────────────────────────────────────────────────
+
+def get_setting(key: str, default: str | None = None) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value) -> None:
+    with get_conn() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
 # ── Runs ──────────────────────────────────────────────────────────────────────
 
 _RUN_COLUMNS = {"batch_id", "history_note", "state", "ended_at", "sites", "counts", "input_tokens",

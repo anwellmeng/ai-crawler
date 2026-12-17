@@ -604,6 +604,26 @@ class Api:
     # ── Settings ──────────────────────────────────────────────────────────────
 
     @_safe
+    def get_settings(self) -> dict:
+        from .planning import reuse_days
+        return {"reuse_days": reuse_days()}
+
+    @_safe
+    def save_settings(self, reuse_days) -> dict:
+        from .planning import MAX_REUSE_DAYS, MIN_REUSE_DAYS
+        text = f"Use a whole number of days from {MIN_REUSE_DAYS} to {MAX_REUSE_DAYS}."
+        if isinstance(reuse_days, bool) or not isinstance(reuse_days, (int, str)):
+            raise _Refused(text)
+        try:
+            days = int(str(reuse_days).strip())
+        except ValueError:
+            raise _Refused(text) from None
+        if not MIN_REUSE_DAYS <= days <= MAX_REUSE_DAYS:
+            raise _Refused(text)
+        db.set_setting("reuse_days", days)
+        return {"reuse_days": days}
+
+    @_safe
     def get_key(self) -> dict:
         _load_env_file()
         stored = keychain.get_key()
