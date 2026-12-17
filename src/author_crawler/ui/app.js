@@ -691,8 +691,17 @@ function buildMailRow(rec, ticked) {
   go.setAttribute("aria-label", `View website of ${rec.address}`);
   go.addEventListener("click", () => jumpToSites(rec));
   count.append(" ", go);
+  const only = el("td");
+  for (const [label, kind] of [[rec.excluded ? "Undo exclude" : "Exclude", rec.excluded ? "include" : "exclude"],
+                               ["Do not email", "block"], ["Block domain…", "domain"]]) {
+    const button = el("button", label);
+    button.type = "button";
+    button.setAttribute("aria-label", `${label} ${rec.address}`);
+    button.addEventListener("click", () => act(kind, [rec.address]));
+    only.append(button, " ");
+  }
   tr.append(boxCell, el("td", rec.address), el("td", rec.type === "author" ? "Author" : "Agent or publicist"),
-            warnings, count);
+            warnings, count, only);
   const text = lower([rec.address, ...rec.sites].join("\n"));
   return { key: lower(rec.address), rec, tr, box, text };
 }
@@ -933,7 +942,6 @@ let asked = 0;
 async function openResults(runId, keepPlace) {
   const mine = ++asked;
   $("views").hidden = true;
-  $("save").disabled = true;
   $("results-message").className = "muted";
   $("results-list-error").textContent = "";
   if (!runId) {
@@ -941,7 +949,8 @@ async function openResults(runId, keepPlace) {
     return;
   }
   const same = String(loadedRun) === String(runId);
-  if (!keepPlace || !same) clearState();
+  closeExport();
+  if (!keepPlace || !same) { clearState(); $("action-message").textContent = ""; }
   else { backStack = []; marked = { sites: new Set(), mail: new Set() }; explain = { sites: "", mail: "" }; }
   loadedRun = String(runId);
   if (!picks.has(loadedRun)) picks.set(loadedRun, new Map());
@@ -959,9 +968,9 @@ async function openResults(runId, keepPlace) {
     buildViews(rev.websites, []);
     renderViews(old.counts, old.total);
     $("results-message").className = "muted";
-    $("results-message").textContent = "This run is from an older version: only its saved list can be shown, and Save writes it as it was.";
+    $("results-message").textContent = "This run is from an older version: only its saved list can be shown.";
     $("results-list-error").textContent = old.list_error || "";
-    $("save").disabled = false;
+    setExportable(false);
     return;
   }
   olderRun = false;
@@ -970,36 +979,162 @@ async function openResults(runId, keepPlace) {
   buildViews(reply.websites, reply.recipients);
   const counts = reply.counts && reply.counts.websites ? reply.counts.websites : {};
   renderViews(counts, reply.websites.length);
-  $("save").disabled = Boolean(reply.list_error);
-  $("results-message").textContent = reply.list_error ? "" : "Save writes the ticked addresses to a mailing list, and every website to a report.";
+  setExportable(!reply.list_error);
+  $("results-message").textContent = "";
 }
 
-function savedMessage(reply) {
-  let text = `Saved ${reply.csv_path} and the mailing list ${reply.mail_list_path}`;
-  if (!olderRun && reply.written !== undefined) text += ` (${reply.written} ${reply.written === 1 ? "address" : "addresses"}).`;
-  const dropped = reply.dropped || {};
-  const parts = [];
-  if (dropped.listed) parts.push(`${dropped.listed} on your do-not-email list`);
-  if (dropped.dead) parts.push(`${dropped.dead} because their mail domain can't take mail`);
-  if (parts.length) text += ` ${(dropped.listed || 0) + (dropped.dead || 0)} left out at the last check: ${parts.join(", ")}.`;
-  if (reply.history_pending) text += " The export will be recorded when the app next starts.";
-  return text;
-}
-
-async function save() {
-  $("save").disabled = true;
-  const runId = Number($("pick-run").value);
-  const selection = olderRun ? null : mailEntries.filter((e) => e.box.checked).map((e) => e.rec.address);
-  const reply = await call("save_results", runId, null, selection);
-  $("save").disabled = false;
-  $("results-message").className = reply.error ? "error" : "muted";
-  if (reply.error) $("results-message").textContent = reply.error;
-  else if (reply.saved) {
-    const message = savedMessage(reply);
-    if (!olderRun) await openResults(runId, true);  // "Exported before" shows at once
-    $("results-message").className = "muted";
-    $("results-message").textContent = message;
+function setExportable(on) {
+  for (const id of ["export-report", "export-mail", "act-exclude", "act-include", "act-block", "act-domain"]) {
+    $(id).hidden = !on;
   }
+  $("view-mail").hidden = !on;
+  if (!on) showView("sites");
+}
+
+const ticked = () => mailEntries.filter((e) => e.box.checked).map((e) => e.rec.address);
+const runNumber = () => Number($("pick-run").value);
+
+// ── Actions on addresses ──
+
+const SCOPE = {
+  exclude: "Left out of this run's mailing list only. Other runs and the do-not-email list are unchanged.",
+  include: "Back in this run's mailing list, at its starting selection.",
+  block: "Never exported again, from any run. Undo it in Settings.",
+};
+
+const domainOf = (address) => address.slice(address.lastIndexOf("@") + 1).toLowerCase();
+let blocking = null;  // the domains whose block is being confirmed
+
+async function act(kind, addresses) {
+  const chosen = addresses || ticked();
+  const message = $("action-message");
+  message.className = "muted";
+  if (!chosen.length) { message.textContent = "Tick at least one address first."; return; }
+  if (kind === "domain") { askDomain(chosen); return; }
+  $("domain-confirm").hidden = true;
+  const reply = kind === "block" ? await call("block_addresses", chosen)
+    : await call(kind, runNumber(), chosen);
+  await finishAction(kind, chosen, reply, SCOPE[kind]);
+}
+
+async function finishAction(kind, chosen, reply, scope) {
+  const message = $("action-message");
+  if (reply.error) {
+    message.className = "error";
+    message.textContent = reply.error;
+    return;
+  }
+  const map = pickMap();
+  for (const address of chosen) {
+    if (kind === "exclude") map.set(lower(address), false);
+    else if (kind === "include") map.delete(lower(address));
+  }
+  await openResults($("pick-run").value, true);
+  $("action-message").className = "muted";
+  $("action-message").textContent = scope;
+}
+
+function askDomain(chosen) {
+  const shared = [...new Set(mailEntries.filter((e) => e.rec.free_mail && chosen.includes(e.rec.address))
+    .map((e) => domainOf(e.rec.address)))];
+  if (shared.length) {  // refused before asking: a shared mail service can't be blocked as a whole
+    $("domain-confirm").hidden = true;
+    blocking = null;
+    $("action-message").className = "error";
+    $("action-message").textContent = shared.map(
+      (d) => `${d} is shared by many people. Block single addresses instead.`).join(" ");
+    return;
+  }
+  blocking = [...new Set(chosen.map(domainOf))];
+  const counts = blocking.map((d) => mailEntries.filter((e) => domainOf(e.rec.address) === d).length);
+  const total = counts.reduce((a, b) => a + b, 0);
+  $("domain-question").textContent = `Block every address at ${blocking.join(", ")}? That's ${total} ` +
+    `${total === 1 ? "address" : "addresses"} in this run, and it applies to every run and every future export.`;
+  $("domain-confirm").hidden = false;
+}
+
+async function blockDomains() {
+  const domains = blocking || [];
+  $("domain-confirm").hidden = true;
+  blocking = null;
+  const errors = [];
+  for (const domain of domains) {
+    const reply = await call("block_domain", domain);
+    if (reply.error) errors.push(reply.error);
+  }
+  if (errors.length === domains.length) {
+    $("action-message").className = "error";
+    $("action-message").textContent = errors.join(" ");
+    return;
+  }
+  await finishAction("domain", [], {}, "Blocked for every run and every future export. Undo it in Settings.");
+  if (errors.length) {
+    $("action-message").className = "error";
+    $("action-message").textContent += " " + errors.join(" ");
+  }
+}
+
+// ── Exports ──
+
+let exportToken = null;
+
+function closeExport() {
+  $("export-card").hidden = true;
+  exportToken = null;
+}
+
+function showPreview(preview, changed) {
+  exportToken = preview.token;
+  $("export-changed").textContent = changed ? "Something changed since the preview: here are the new numbers." : "";
+  $("export-total").textContent = `${preview.total} ${preview.total === 1 ? "address" : "addresses"}: ` +
+    `${preview.authors} authors, ${preview.reps} agents/publicists (${preview.publisher_possible} possible publishers)`;
+  const left = preview.not_included, blocked = preview.blocked;
+  const part = (n, text) => (n ? [`${n} ${text}`] : []);
+  const out = [...part(left.excluded, "excluded from this run"), ...part(left.exported_before, "exported before"),
+               ...part(left.unticked, "not ticked")];
+  const stopped = [...part(blocked.listed, "on your do-not-email list"),
+                   ...part(blocked.dead, "with a mail domain that can't take mail"),
+                   ...part(blocked.unverified, "to check by hand"), ...part(blocked.repeat, "listed on another site")];
+  $("export-left").textContent = out.length ? "Not included: " + out.join(", ") + "." : "";
+  $("export-blocked").textContent = stopped.length ? "Can't be emailed: " + stopped.join(", ") + "." : "";
+  $("export-go").disabled = !preview.total;
+  $("export-card").hidden = false;
+}
+
+async function openExport() {
+  $("action-message").className = "muted";
+  $("action-message").textContent = "";
+  const reply = await call("export_preview", runNumber(), ticked());
+  if (reply.error) {
+    $("action-message").className = "error";
+    $("action-message").textContent = reply.error;
+    return;
+  }
+  showPreview(reply, false);
+}
+
+async function runExport() {
+  const token = exportToken;
+  $("export-go").disabled = true;
+  const reply = await call("export_mailing_list", token);
+  const message = $("action-message");
+  if (reply.changed) { showPreview(reply.preview, true); return; }
+  closeExport();
+  if (reply.error) { message.className = "error"; message.textContent = reply.error; return; }
+  if (!reply.saved) return;
+  let text = `Saved ${reply.path} (${reply.written} ${reply.written === 1 ? "address" : "addresses"}).`;
+  if (reply.history_pending) text += " The export will be recorded when the app next starts.";
+  await openResults($("pick-run").value, true);  // "Exported before" shows at once
+  $("action-message").className = "muted";
+  $("action-message").textContent = text;
+}
+
+async function exportReport() {
+  const message = $("action-message");
+  const reply = await call("export_report", runNumber());
+  message.className = reply.error ? "error" : "muted";
+  if (reply.error) message.textContent = reply.error;
+  else if (reply.saved) message.textContent = `Saved ${reply.path} (${reply.written} websites).`;
 }
 
 // ── Settings ──
@@ -1230,7 +1365,16 @@ $("mail-none").addEventListener("click", () => setShown(false));
 for (const button of document.querySelectorAll("th .sort")) {
   button.addEventListener("click", () => clickSort(button.closest("table").id === "table" ? "sites" : "mail", button.dataset.key));
 }
-$("save").addEventListener("click", save);
+$("act-exclude").addEventListener("click", () => act("exclude"));
+$("act-include").addEventListener("click", () => act("include"));
+$("act-block").addEventListener("click", () => act("block"));
+$("act-domain").addEventListener("click", () => act("domain"));
+$("domain-yes").addEventListener("click", blockDomains);
+$("domain-no").addEventListener("click", () => { $("domain-confirm").hidden = true; blocking = null; });
+$("export-mail").addEventListener("click", openExport);
+$("export-go").addEventListener("click", runExport);
+$("export-cancel").addEventListener("click", closeExport);
+$("export-report").addEventListener("click", exportReport);
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
   changeKey("save_key", "Key saved.", $("key-input").value);
