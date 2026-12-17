@@ -39,8 +39,27 @@
         <button type="button" id="choose">Choose list…</button>
         <span id="file-name" class="muted">No list chosen</span>
       </div>
+      <div id="review" class="review" hidden>
+        <p id="review-summary"></p>
+        <div id="review-problems" hidden>
+          <p id="review-unusable" class="warn"></p>
+          <ul id="review-lines" class="problems"></ul>
+          <p id="review-more" class="muted"></p>
+        </div>
+        <p id="review-skipped" class="muted"></p>
+        <div id="review-older" hidden>
+          <p id="review-older-line"></p>
+          <div class="row" role="group" aria-label="What to do with the older results">
+            <button type="button" id="older-all" class="choice" aria-pressed="false">Refresh all older</button>
+            <button type="button" id="older-some" class="choice" aria-pressed="false">Choose websites</button>
+            <button type="button" id="older-none" class="choice" aria-pressed="false">Reuse all</button>
+          </div>
+          <ul id="older-list" class="entries" hidden></ul>
+        </div>
+      </div>
       <div class="row">
         <button type="button" id="start" class="primary" disabled>Start</button>
+        <button type="button" id="cancel-review" hidden>Cancel</button>
         <span id="start-why" class="muted"></span>
       </div>
       <p id="run-error" class="error" role="alert"></p>
@@ -118,6 +137,19 @@
         </span>
       </div>
       <p id="key-message" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Reuse results</h2>
+      <p>A website whose result is this many days old or less is reused instead of visited again. For
+         older results you choose before a run starts.</p>
+      <form id="reuse-form" novalidate>
+        <div class="row">
+          <label>Days <input type="number" id="reuse-days" min="1" max="3650" step="1" aria-label="Days to reuse a result"></label>
+          <button type="submit" id="reuse-save" class="primary">Save</button>
+        </div>
+      </form>
+      <p id="reuse-message" role="status"></p>
     </div>
 
     <div class="card">

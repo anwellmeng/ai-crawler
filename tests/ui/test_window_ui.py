@@ -216,3 +216,126 @@ def test_results_show_when_each_site_was_checked_and_refresh_one(ui):
     ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
     assert ui.count("refresh") == 1
     assert page.locator("#screen-run").is_visible()
+
+
+# ── The review before a run, and the reuse age ──
+
+SITE_A, SITE_B = "https://a.example.com", "https://b.example.com"
+
+
+def use_list(ui, *cells):
+    ui.list_path.write_text("url\n" + "".join(f"{c}\n" for c in cells))
+
+
+def aged_results(ui, *cells):
+    """Run once on `cells`, then make every stored result 200 days old."""
+    from datetime import datetime, timedelta, timezone
+    from author_crawler import db
+    ui.sites = "ok"
+    use_list(ui, *cells)
+    ui.page.wait_for_selector("#setup", state="hidden")
+    ui.choose_list()
+    ui.wait("!document.getElementById('start').disabled")
+    ui.page.click("#start")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    old = (datetime.now(timezone.utc) - timedelta(days=200)).strftime("%Y-%m-%d %H:%M:%S")
+    with db.get_conn() as c:
+        c.execute("UPDATE site_results SET crawled_at = ?", (old,))
+    ui.page.click("#choose")
+    ui.wait("document.getElementById('review-older').hidden === false")
+
+
+def test_the_review_shows_the_summary_and_the_problems_as_text(ui):
+    page = ui.page
+    html = "<img src=x onerror=alert(1)>"
+    use_list(ui, SITE_A, html, *[f"bad {i}" for i in range(11)])
+    page.wait_for_selector("#setup", state="hidden")
+    ui.choose_list()
+    ui.wait("!document.getElementById('review').hidden")
+    assert text(ui, "#review-summary") == "1 website: 1 new"
+    assert text(ui, "#review-unusable") == "12 lines could not be used"
+    assert page.locator("#review-lines li").count() == 10
+    assert f"Line 3: {html}" in text(ui, "#review-lines")
+    assert page.locator("#review img").count() == 0
+    assert text(ui, "#review-more") == "and 2 more"
+    assert page.locator("#review-older").is_hidden()
+    assert not page.locator("#start").is_disabled()          # nothing older: no choice needed
+    assert ui.dialogs == []
+
+
+def test_start_waits_for_a_choice_about_older_results(ui):
+    page = ui.page
+    aged_results(ui, SITE_A, SITE_B)
+    assert text(ui, "#review-summary") == "2 websites: 2 older than 180 days"
+    assert text(ui, "#review-older-line") == "2 websites have a result older than 180 days."
+    assert page.locator("#start").is_disabled()
+    assert text(ui, "#start-why") == "Choose what to do with the older results."
+    page.click("#older-none")
+    assert not page.locator("#start").is_disabled()
+    assert page.get_attribute("#older-none", "aria-pressed") == "true"
+    page.click("#older-some")
+    assert page.locator("#older-list li").count() == 2
+    assert "200 days" in text(ui, "#older-list")
+    assert page.locator("#older-list input:checked").count() == 0
+    assert page.locator("#start").is_disabled()
+    assert text(ui, "#start-why") == "Tick the websites to refresh, or choose Reuse all."
+    page.locator("#older-list input").first.check()
+    assert not page.locator("#start").is_disabled()
+    page.locator("#older-list input").first.uncheck()
+    assert page.locator("#start").is_disabled()
+    page.click("#older-all")
+    assert page.locator("#older-list").is_hidden()
+    assert ui.dialogs == []
+
+
+def test_choose_websites_refreshes_only_the_ticked_one(ui):
+    from author_crawler import db
+    page = ui.page
+    aged_results(ui, SITE_A, SITE_B)
+    with db.get_conn() as c:
+        before = {r["url"]: r["id"] for r in c.execute("SELECT url, id FROM site_results")}
+    page.click("#older-some")
+    page.locator("#older-list li", has_text=SITE_B).locator("input").check()
+    page.click("#start")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    with db.get_conn() as c:
+        run_id = c.execute("SELECT MAX(id) FROM runs").fetchone()[0]
+        pins = {r["url"]: r["result_id"] for r in c.execute(
+            "SELECT url, result_id FROM run_sites WHERE run_id = ?", (run_id,))}
+    assert pins[SITE_A] == before[SITE_A]          # reused: the old result
+    assert pins[SITE_B] > before[SITE_B]           # refreshed: a newer one
+    assert ui.count("start_reviewed") == 2 and ui.dialogs == []
+
+
+def test_cancel_clears_the_review_and_the_chosen_list(ui):
+    page = ui.page
+    use_list(ui, SITE_A)
+    page.wait_for_selector("#setup", state="hidden")
+    assert page.locator("#cancel-review").is_hidden()
+    ui.choose_list()
+    ui.wait("!document.getElementById('review').hidden")
+    page.click("#cancel-review")
+    ui.wait("document.getElementById('review').hidden")
+    assert text(ui, "#file-name") == "No list chosen"
+    assert page.locator("#start").is_disabled() and text(ui, "#start-why") == "Choose a list first."
+    assert page.locator("#cancel-review").is_hidden()
+    assert ui.count("cancel_preview") == 1 and ui.count("start_reviewed") == 0
+
+
+def test_the_settings_card_saves_the_reuse_age(ui):
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    page.click(".tab[data-screen=settings]")
+    ui.wait("document.getElementById('reuse-days').value === '180'")
+    page.fill("#reuse-days", "30")
+    page.click("#reuse-save")
+    ui.wait("document.getElementById('reuse-message').textContent === 'Saved.'")
+    assert ui.api.get_settings() == {"reuse_days": 30}
+    page.fill("#reuse-days", "0")
+    page.click("#reuse-save")
+    ui.wait("document.getElementById('reuse-message').className === 'error'")
+    assert "whole number" in text(ui, "#reuse-message")
+    assert ui.api.get_settings() == {"reuse_days": 30}
+    page.click(".tab[data-screen=run]")
+    page.click(".tab[data-screen=settings]")
+    ui.wait("document.getElementById('reuse-days').value === '30'")

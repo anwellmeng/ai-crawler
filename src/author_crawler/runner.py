@@ -28,7 +28,7 @@ from typing import Callable
 from . import db
 from .config import OUTPUTS_DIR
 from .ingest import ListPlan
-from .runstate import counts, has_list, has_work, prepare, retryable_urls, site_status
+from .runstate import apply_review, counts, has_list, has_work, prepare, retryable_urls, site_status
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +161,7 @@ async def run_pipeline(
     keep = {"record": record} if record else {}
     if run_id is not None:
         from .runstate import bind_results
-        await _in_thread(bind_results, run_id)
+        await _in_thread(bind_results, run_id, final=True)
         rc = await _in_thread(export, batch_id=batch_id, run_id=run_id, out_path=out_path, **keep)
     elif batch_id is not None:
         rc = await _in_thread(export, batch_id=batch_id, out_path=out_path, **keep)
@@ -216,10 +216,13 @@ class Run:
     def busy(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self, source, file_name: str | None = None) -> int:
+    def start(self, source, file_name: str | None = None, *, kinds: dict[str, str] | None = None,
+              refresh=()) -> int:
         """Begin a run on a list: a ListPlan the caller has read (with the file's
         name), or the path of a file, which the run reads itself. Returns the
-        run's id."""
+        run's id. `kinds` (page_key -> kind, from planning.classify) and
+        `refresh` (the outdated sites to fetch again) are a reviewed list's
+        choices; they are applied in the same worker step as storing the list."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
         if isinstance(source, ListPlan):
@@ -228,7 +231,8 @@ class Run:
             source = Path(source)
             name = file_name or source.name
         run_id = db.create_run(name)
-        self._launch(run_id, source, None, name, 0, 0)
+        review = None if kinds is None else (dict(kinds), list(refresh))
+        self._launch(run_id, source, None, name, 0, 0, review=review)
         return run_id
 
     def resume(self, run_id: int) -> None:
@@ -296,7 +300,7 @@ class Run:
             thread.join(timeout)
 
     def _launch(self, run_id, source, batch_id, file_name, input_tokens, output_tokens,
-                action=None, urls=None) -> None:
+                action=None, urls=None, review=None) -> None:
         from .analyze import Usage
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -304,7 +308,7 @@ class Run:
             usage = Usage(input_tokens, output_tokens)
             self._state = dict(self._blank(), run_id=run_id, file_name=file_name, state="running")
             loop = asyncio.new_event_loop()
-            task = loop.create_task(self._execute(run_id, source, batch_id, usage, action, urls))
+            task = loop.create_task(self._execute(run_id, source, batch_id, usage, action, urls, review))
             self._loop, self._task = loop, task
             self._thread = threading.Thread(
                 target=self._work, args=(loop, task), name=f"run-{run_id}", daemon=True)
@@ -325,10 +329,11 @@ class Run:
         db.update_run(run_id, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                       cost=usage.cost)
 
-    async def _execute(self, run_id: int, source, batch_id, usage, action=None, urls=None) -> None:
+    async def _execute(self, run_id: int, source, batch_id, usage, action=None, urls=None,
+                       review=None) -> None:
         """`source` is the list a new run reads (a ListPlan or a path); None when
         a run is continued, whose list is stored already. `action` and `urls` say
-        how: see continue_run."""
+        how: see continue_run. `review` is (kinds, refresh) of a reviewed list."""
         out_path = OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
         known = {"batch_id": batch_id, "stage": ""}
         db.update_run(run_id, csv_path=str(out_path))
@@ -363,10 +368,18 @@ class Run:
                 from . import ingest as ingest_module
                 on_stage("ingest")
                 path = None if isinstance(source, ListPlan) else source
-                rc = await _in_thread(
-                    ingest_module.ingest, path or Path(source.file_name),
-                    plan=source if isinstance(source, ListPlan) else None,
-                    run_id=run_id, on_batch=on_batch)
+                def store() -> int:
+                    # One worker step: a stop can't fall between the list and the review.
+                    code = ingest_module.ingest(
+                        path or Path(source.file_name),
+                        plan=source if isinstance(source, ListPlan) else None,
+                        run_id=run_id, on_batch=on_batch)
+                    if code == 0 and review is not None:
+                        applied = apply_review(run_id, *review)
+                        logger.info("Run %s: review applied %s", run_id, applied)
+                    return code
+
+                rc = await _in_thread(store)
                 if rc != 0:
                     state, error = "failed", self._explain(rc, "ingest")
             if action:
@@ -397,7 +410,8 @@ class Run:
             try:
                 from .export import export
                 from .runstate import bind_results
-                await _in_thread(bind_results, run_id)  # a stopped run shows pinned results too
+                # A stopped run shows pinned results too; a site whose rescan is still to try stays unpinned.
+                await _in_thread(bind_results, run_id, final=False)
                 if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
                                     out_path=out_path, record=record) != 0:
                     # No CSV, also after a stop or another failure: say why.

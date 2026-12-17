@@ -236,6 +236,18 @@ def read_list(csv_path: Path | str | None = None) -> ListPlan:
     return plan
 
 
+def stored_urls(conn, keys) -> dict[str, str]:
+    """page_key -> the stored URL (the oldest row with that key), for the keys
+    asked about. The one way a list's sites are matched to stored rows."""
+    wanted = set(keys)
+    found: dict[str, str] = {}
+    for r in conn.execute("SELECT url FROM authors ORDER BY rowid"):
+        k = _key(r["url"])
+        if k in wanted and k not in found:
+            found[k] = r["url"]
+    return found
+
+
 def _store(plan: ListPlan, run_id: int | None = None) -> tuple[int, int, int]:
     """store_list's work: (batch id, rows inserted, rows already there)."""
     inserted = 0
@@ -247,11 +259,7 @@ def _store(plan: ListPlan, run_id: int | None = None) -> tuple[int, int, int]:
             "SELECT COALESCE(MAX(batch_id), 0) + 1 FROM authors"
         ).fetchone()[0]
 
-        stored: dict[str, list[str]] = {}  # page key -> stored URLs, oldest first
-        for r in conn.execute("SELECT url FROM authors ORDER BY rowid"):
-            k = _key(r["url"])
-            if k is not None:
-                stored.setdefault(k, []).append(r["url"])
+        stored = stored_urls(conn, [p.key for p in plan.sites])
 
         for position, planned in enumerate(plan.sites):
             source_url, award = planned.sources[0]
@@ -267,10 +275,10 @@ def _store(plan: ListPlan, run_id: int | None = None) -> tuple[int, int, int]:
                            source_url   = COALESCE(:src, source_url),
                            updated_at   = datetime('now')
                        WHERE url = :url""",
-                    {"batch": batch_id, "src": source_url, "award": award, "url": stored[planned.key][0]},
+                    {"batch": batch_id, "src": source_url, "award": award, "url": stored[planned.key]},
                 )
                 existing += 1
-                url = stored[planned.key][0]
+                url = stored[planned.key]
             else:
                 conn.execute(
                     """INSERT INTO authors (url, batch_id, source_award, source_url)

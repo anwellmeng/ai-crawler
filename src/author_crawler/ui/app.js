@@ -30,6 +30,10 @@ const COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails",
 let setup = null;      // get_state()
 let key = null;        // get_key()
 let file = null;       // the chosen list
+let review = null;     // preview_list() of the chosen list
+let older = null;      // what to do with the older results: "all", "some" or "none"
+let picked = new Set(); // the websites chosen under "Choose websites"
+let previewing = 0;    // counts previews, so a late answer for an earlier list is ignored
 let status = null;     // get_status()
 let runs = [];         // list_runs()
 let rows = [];         // the results on screen
@@ -134,6 +138,7 @@ function show(screen) {
   }
   if (screen === "settings") {
     refreshKey();
+    refreshSettings();
     $("list-message").textContent = "";
     $("list-filter").value = "";
     selected.clear();
@@ -168,7 +173,12 @@ function renderStart() {
   else if (!setup || !setup.ready) why = "Waiting for the app to finish getting ready.";
   else if (!key || !key.set) why = "Add your API key in Settings first.";
   else if (!file) why = "Choose a list first.";
+  else if (!review) why = "Reading the list…";
+  else if (review.outdated.length && !older) why = "Choose what to do with the older results.";
+  else if (older === "some" && picked.size === 0) why = "Tick the websites to refresh, or choose Reuse all.";
   $("start").disabled = Boolean(why) || pending;
+  $("cancel-review").hidden = !file;
+  $("cancel-review").disabled = pending;
   $("start-why").textContent = why;
   $("choose").disabled = isBusy();
 }
@@ -330,10 +340,11 @@ async function poll() {
   }, (reply) => !reply.busy);
   polling = false;
   if (ended) await refreshRuns();
+  if (ended && file && !review && !isBusy()) await previewFile(file);
 }
 
 async function launch(name, ...args) {
-  if (pending) return;
+  if (pending) return false;
   pending = true;
   $("run-error").textContent = "";
   renderRun();
@@ -343,7 +354,7 @@ async function launch(name, ...args) {
     $("run-error").textContent = reply.error;
     renderRun();
     show("run");  // the message is on the Run screen
-    return;
+    return false;
   }
   show("run");
   status = { run_id: reply.run_id, state: "running", busy: true, stage: "", done: 0, total: 0, counts: {}, cost: 0 };
@@ -351,9 +362,107 @@ async function launch(name, ...args) {
   window.scrollTo(0, 0);
   await refreshRuns();
   poll();
+  return true;
 }
 
 const resumeRun = (id) => launch("resume", id);
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function clearReview() {
+  file = null;
+  review = null;
+  older = null;
+  picked = new Set();
+  previewing++;
+  $("file-name").textContent = "No list chosen";
+  renderReview();
+  renderStart();
+}
+
+function summaryLine(r) {
+  const c = r.counts;
+  const parts = [];
+  if (c.new) parts.push(`${c.new} new`);
+  if (c.reuse) parts.push(`${c.reuse} reused`);
+  if (c.outdated) parts.push(`${c.outdated} older than ${plural(r.reuse_days, "day", "days")}`);
+  if (c.retry) parts.push(`${c.retry} failed or unfinished before`);
+  return `${plural(r.total, "website", "websites")}: ${parts.join(", ")}`;
+}
+
+function renderOlder() {
+  const list = $("older-list");
+  $("older-all").setAttribute("aria-pressed", String(older === "all"));
+  $("older-some").setAttribute("aria-pressed", String(older === "some"));
+  $("older-none").setAttribute("aria-pressed", String(older === "none"));
+  list.hidden = older !== "some";
+  if (list.dataset.token === review.token) return;  // built already; keep the ticks
+  list.dataset.token = review.token;
+  list.replaceChildren();
+  for (const site of review.outdated) {
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = false;
+    box.addEventListener("change", () => {
+      if (box.checked) picked.add(site.url);
+      else picked.delete(site.url);
+      renderStart();
+    });
+    const label = el("label");
+    label.append(box, el("span", `${site.url} · ${site.age_days === null ? "age unknown" : plural(site.age_days, "day", "days")}`));
+    const item = el("li");
+    item.append(label);
+    list.append(item);
+  }
+}
+
+function renderReview() {
+  $("review").hidden = !review;
+  if (!review) return;
+  $("review-summary").textContent = summaryLine(review);
+  const lines = $("review-lines");
+  lines.replaceChildren();
+  $("review-problems").hidden = review.unusable_total === 0;
+  if (review.unusable_total) {
+    $("review-unusable").textContent = `${plural(review.unusable_total, "line", "lines")} could not be used`;
+    for (const item of review.unusable) lines.append(el("li", `Line ${item.line}: ${item.text}`));
+    const more = review.unusable_total - review.unusable.length;
+    $("review-more").textContent = more > 0 ? `and ${more} more` : "";
+  }
+  const skipped = [];
+  if (review.blocked) skipped.push(`${plural(review.blocked, "website", "websites")} left out (shops, social media, bookstores)`);
+  if (review.repeated) skipped.push(`${review.repeated} repeated in the file`);
+  $("review-skipped").textContent = skipped.join("; ");
+  $("review-older").hidden = review.outdated.length === 0;
+  if (review.outdated.length) {
+    $("review-older-line").textContent =
+      `${plural(review.outdated.length, "website has", "websites have")} a result older than ${plural(review.reuse_days, "day", "days")}.`;
+    renderOlder();
+  }
+}
+
+async function previewFile(path) {
+  const mine = ++previewing;
+  review = null;
+  older = null;
+  picked = new Set();
+  $("older-list").dataset.token = "";
+  renderReview();
+  renderStart();
+  const reply = await call("preview_list", path);
+  if (mine !== previewing) return;  // another list was chosen meanwhile
+  if (reply.error) {
+    $("run-error").textContent = reply.error;
+    file = null;
+    $("file-name").textContent = "No list chosen";
+  } else {
+    review = reply;
+  }
+  renderReview();
+  renderStart();
+}
 
 async function chooseFile() {
   $("run-error").textContent = "";
@@ -362,8 +471,36 @@ async function chooseFile() {
   else if (reply.path) {
     file = reply.path;
     $("file-name").textContent = reply.name;
+    await previewFile(file);
+    return;
   }
   renderStart();
+}
+
+function chooseOlder(what) {
+  older = what;
+  renderOlder();
+  renderStart();
+}
+
+async function startReviewed() {
+  const refresh = older === "all" ? "all" : older === "some" ? [...picked] : "none";
+  const token = review.token;
+  if (await launch("start_reviewed", token, refresh)) {
+    // The list is spent; the same file is read again when the run ends.
+    review = null;
+    older = null;
+    picked = new Set();
+    previewing++;
+    renderReview();
+    renderStart();
+  } else if ($("run-error").textContent === "Choose the list again.") clearReview();
+}
+
+async function cancelReview() {
+  await call("cancel_preview");
+  $("run-error").textContent = "";
+  clearReview();
 }
 
 async function watchSetup() {
@@ -578,6 +715,29 @@ async function changeKey(name, done, ...args) {
   renderRun();
 }
 
+// ── Reuse age ──
+
+async function refreshSettings() {
+  $("reuse-message").textContent = "";
+  const reply = await call("get_settings");
+  if (reply.error) {
+    $("reuse-message").className = "error";
+    $("reuse-message").textContent = reply.error;
+    return;
+  }
+  $("reuse-days").value = reply.reuse_days;
+}
+
+async function saveSettings(event) {
+  event.preventDefault();
+  const reply = await call("save_settings", $("reuse-days").value);
+  $("reuse-message").className = reply.error ? "error" : "muted";
+  $("reuse-message").textContent = reply.error || "Saved.";
+  if (reply.error) return;
+  $("reuse-days").value = reply.reuse_days;
+  if (file && !isBusy()) await previewFile(file);  // the review follows the new age
+}
+
 // ── Do-not-email list ──
 
 const entries = (n) => `${n} ${n === 1 ? "entry" : "entries"}`;
@@ -694,7 +854,11 @@ for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => show(tab.dataset.screen));
 }
 $("choose").addEventListener("click", chooseFile);
-$("start").addEventListener("click", () => launch("start", file));
+$("start").addEventListener("click", startReviewed);
+$("cancel-review").addEventListener("click", cancelReview);
+$("older-all").addEventListener("click", () => chooseOlder("all"));
+$("older-some").addEventListener("click", () => chooseOlder("some"));
+$("older-none").addEventListener("click", () => chooseOlder("none"));
 $("stop").addEventListener("click", async () => {
   $("stop").disabled = true;
   const reply = await call("stop");
@@ -723,6 +887,7 @@ $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
   changeKey("save_key", "Key saved.", $("key-input").value);
 });
+$("reuse-form").addEventListener("submit", saveSettings);
 $("key-remove").addEventListener("click", () => { $("key-confirm").hidden = false; renderKey(); });
 $("key-no").addEventListener("click", () => { $("key-confirm").hidden = true; renderKey(); });
 $("key-yes").addEventListener("click", () => changeKey("delete_key", "Key removed."));
