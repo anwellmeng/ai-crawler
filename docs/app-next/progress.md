@@ -1,0 +1,52 @@
+# App phases 1–3: progress checkpoint
+
+Durable notes for whoever continues this work (a later session or a restarted one). Updated at each
+milestone. The approved plan is in `plan.md` beside this file; the product handoff is
+`docs/HANDOFF-app-next.md`. Delete this folder when phase 3 is merged.
+
+**Last updated:** 2026-12-17 · session `session_01HfYrNykSD9yvexMsFc7Lr2` · branch `claude/clever-wozniak-1s2tvz`
+
+## Working rules (owner's choices)
+- Opus session: plans, orchestrates, integrates, writes tests, reviews, verifies, does docs and git.
+- Implementer: a subagent on Sonnet 5.5 at **medium effort** writes all code and fixes. It gets these
+  rules in its prompt and keeps its own checkpoint in `checkpoints/`.
+- One PR at a time from `claude/clever-wozniak-1s2tvz`; after the owner merges, restart the branch
+  from `main`. No PR is merged by us.
+- No extra charges without the owner's approval (no paid API trials, no live runs).
+- External research, if any: write a standalone prompt for the owner to run in Gemini; keep working
+  on independent parts meanwhile.
+- Public repo: no keys, real addresses or personal details. Never touch `data/pipeline.db`.
+
+## Environment facts (this container)
+- `pip install -e ".[dev]" keyring==25.7.0` works; the `app` extra's `pywebview` does not build here
+  (`proxy_tools` wheel fails). The tests don't need pywebview.
+- Python Playwright 1.55 can't find its own Chromium here; launch with
+  `executable_path="/opt/pw-browsers/chromium"` (Chromium 158). The UI harness falls back to that path.
+- Baseline before phase 1: `python3 -m pytest tests/ -q` → 702 passed.
+- GitHub: push access to `anwellmeng/ai-crawler` confirmed.
+
+## Decisions taken in planning
+See `plan.md` §1 and §7. Open for the owner: when to run the live trials (recipe check, small
+paid run from the window, second-Mac trial); confirm "unknown-age results count as outdated".
+
+## Status
+| PR | State | Notes |
+|---|---|---|
+| 1.1 Window recovery | in progress | Implementer restarted at medium effort (first launch had no effort set; it had changed nothing). |
+| 1.2 Schema v2, run membership | not started | |
+| 1.3 Resume / Retry / Refresh | not started | |
+| 1.4 Pre-run review, reuse age | not started | |
+| Phases 2–3 | not started | |
+
+## Changed files (PR 1.1, so far)
+- `docs/app-next/plan.md`, `docs/app-next/progress.md` (this file)
+
+## Test results
+- Baseline 702 passed (2026-12-17).
+
+## Blockers
+- None. Owner-only checks later: real pywebview window on a Mac, any paid run.
+
+## Next steps
+1. Implementer builds PR 1.1 (spec: `plan.md` §4 PR 1.1).
+2. Review, add tests that fail without the fix, update `CLAUDE.md`/README, push, open the PR.
