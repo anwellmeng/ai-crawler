@@ -35,13 +35,17 @@ let runs = [];         // list_runs()
 let rows = [];         // the results on screen
 let pending = false;   // a start, resume or stop is being sent
 let polling = false;
+let watchingSetup = false;
 
+// A top-level "error" in a reply means only that the call failed. State
+// (status, setup, runs) carries a "problem" instead. `bridge` marks a call that
+// never reached Python.
 async function call(name, ...args) {
   try {
     const reply = await window.pywebview.api[name](...args);
-    return reply || { error: "Something went wrong." };
+    return reply || { error: "Lost contact with the app.", bridge: true };
   } catch (e) {
-    return { error: "Something went wrong." };
+    return { error: "Lost contact with the app.", bridge: true };
   }
 }
 
@@ -53,6 +57,46 @@ function el(tag, text, className) {
 }
 
 const isBusy = () => Boolean(status && (status.busy || status.state === "running" || status.state === "stopping"));
+
+// A failure the app understood: its sentence, the button that fixes it, and the
+// technical text (already cleaned of keys and addresses) behind "Show details".
+function renderProblem(container, problem) {
+  const signature = JSON.stringify(problem || null);
+  if (container.dataset.shown === signature) return;  // keep an opened "details" open while polling
+  container.dataset.shown = signature;
+  container.replaceChildren();
+  if (!problem) return;
+  container.append(el("p", problem.message, "error"));
+  const row = el("div", undefined, "row");
+  const label = PROBLEM_BUTTONS[problem.action];
+  if (label) {
+    const button = el("button", label);
+    button.type = "button";
+    button.addEventListener("click", () => PROBLEM_ACTIONS[problem.action]());
+    row.append(button);
+  }
+  if (problem.details) {
+    const toggle = el("button", "Show details");
+    toggle.type = "button";
+    const details = el("pre", problem.details, "details");
+    details.hidden = true;
+    toggle.addEventListener("click", () => {
+      details.hidden = !details.hidden;
+      toggle.textContent = details.hidden ? "Show details" : "Hide details";
+    });
+    row.append(toggle);
+    container.append(row, details);
+    return;
+  }
+  if (row.children.length) container.append(row);
+}
+
+const PROBLEM_BUTTONS = { open_settings: "Open Settings", retry_download: "Retry download", try_again: "Try again" };
+const PROBLEM_ACTIONS = {
+  open_settings: () => { show("settings"); $("key-input").focus(); },
+  retry_download: () => retrySetup(),
+  try_again: () => retrySetup(),
+};
 
 function money(cost) {
   if (!cost) return "$0.00";
@@ -99,19 +143,22 @@ function show(screen) {
 // ── Run ──
 
 function renderSetup() {
-  const failed = setup && setup.browser === "failed";
+  const failed = Boolean(setup && setup.browser === "failed");
   $("setup").hidden = Boolean(setup && setup.ready);
   if (!setup || setup.ready) return;
   const percent = typeof setup.percent === "number" ? setup.percent : null;
-  $("setup-text").textContent = failed
-    ? setup.error || "The browser could not be downloaded."
+  $("setup-text").textContent = failed ? ""
     : "Getting the browser the app needs. This can take a few minutes the first time."
       + (percent === null ? "" : ` ${percent}%`);
   $("setup-bar").hidden = failed;
   if (percent === null) $("setup-bar").removeAttribute("value");
   else $("setup-bar").value = percent;
-  $("setup-retry").hidden = !failed;
+  renderProblem($("setup-problem"), failed ? setup.setup_problem || FALLBACK_SETUP_PROBLEM : null);
 }
+
+const FALLBACK_SETUP_PROBLEM = {
+  kind: "browser_download", message: "The browser could not be downloaded.", action: "retry_download", details: null,
+};
 
 function renderStart() {
   let why = "";
@@ -144,7 +191,7 @@ function renderCurrent() {
   $("current-count").textContent = busy && s.total > 0 ? `${s.done} of ${s.total} websites` : "";
   fillCounts($("current-counts"), s.counts || {});
   $("current-cost").textContent = `Claude cost${busy ? " so far" : ""}: ${money(s.cost)}`;
-  $("current-error").textContent = s.error || "";
+  renderProblem($("current-problem"), s.problem);
   $("stop").hidden = !busy;
   $("stop").disabled = s.state !== "running" || pending;
 }
@@ -164,7 +211,11 @@ function renderRuns() {
       fillCounts(counts, run.counts);
       item.append(counts);
       if (run.sites) item.append(el("p", `${run.sites} websites · Claude cost: ${money(run.cost)}`, "muted"));
-      if (run.error) item.append(el("p", run.error, "error"));
+      if (run.problem) {
+        const problem = el("div", undefined, "problem");
+        renderProblem(problem, run.problem);
+        item.append(problem);
+      }
       const actions = el("div", undefined, "row");
       if (run.can_resume) {
         const resume = el("button", "Resume");
@@ -203,19 +254,41 @@ async function refreshRuns() {
   renderRun();
 }
 
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+const BACKOFF = [700, 1000, 2000, 3000];  // waits after the 1st..4th failed call in a row; the 5th is final
+
+// Ask `name` every `every` ms until finished(reply). Failed calls are retried
+// with back-off; after BACKOFF.length + 1 in a row the engine counts as lost.
+// Returns whether it ended normally.
+async function watch(name, every, accept, finished) {
+  let failures = 0;
+  while (true) {
+    const reply = await call(name);
+    if (reply.error) {
+      if (++failures > BACKOFF.length) {
+        $("bridge-lost").hidden = false;
+        return false;
+      }
+      await sleep(BACKOFF[failures - 1]);
+      continue;
+    }
+    failures = 0;
+    accept(reply);
+    if (finished(reply)) return true;
+    await sleep(every);
+  }
+}
+
 async function poll() {
   if (polling) return;
   polling = true;
-  while (true) {
-    const reply = await call("get_status");
-    if (!reply.error) status = reply;
+  const ended = await watch("get_status", 700, (reply) => {
+    status = reply;
     renderStart();
     renderCurrent();
-    if (!reply.error && !reply.busy) break;
-    await new Promise((done) => setTimeout(done, 700));
-  }
+  }, (reply) => !reply.busy);
   polling = false;
-  await refreshRuns();
+  if (ended) await refreshRuns();
 }
 
 async function launch(name, argument) {
@@ -251,19 +324,30 @@ async function chooseFile() {
 }
 
 async function watchSetup() {
-  while (true) {
-    const reply = await call("get_state");
-    if (!reply.error) {
-      setup = reply;
-      if (reply.key && !reply.key.error) key = reply.key;
-    } else {
-      $("run-error").textContent = reply.error;
-    }
-    renderRun();
-    renderKey();
-    if (setup && setup.browser !== "installing") break;
-    await new Promise((done) => setTimeout(done, 1000));
-  }
+  if (watchingSetup) return;
+  watchingSetup = true;
+  await watch("get_state", 1000, acceptSetup, (reply) => reply.browser !== "installing");
+  watchingSetup = false;
+}
+
+function acceptSetup(reply) {
+  setup = reply;
+  if (reply.key && !reply.key.error) key = reply.key;
+  renderRun();
+  renderKey();
+}
+
+async function retrySetup() {
+  const reply = await call("retry_setup");
+  if (!reply.error) acceptSetup(reply);
+  watchSetup();
+}
+
+function retryBridge() {
+  $("bridge-lost").hidden = true;
+  watchSetup();
+  poll();
+  refreshRuns();
 }
 
 // ── Results ──
@@ -555,10 +639,7 @@ $("stop").addEventListener("click", async () => {
   const reply = await call("stop");
   if (reply.error) $("run-error").textContent = reply.error;
 });
-$("setup-retry").addEventListener("click", async () => {
-  await call("retry_setup");
-  watchSetup();
-});
+$("bridge-retry").addEventListener("click", retryBridge);
 $("pick-run").addEventListener("change", () => {
   closeRename();
   openResults($("pick-run").value);

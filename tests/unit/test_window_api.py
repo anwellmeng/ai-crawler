@@ -133,11 +133,40 @@ class TestStartup(Base):
             api = self.api(install=install)
         state = api.get_state()
         self.assertEqual(state["browser"], "failed")
-        self.assertIn("internet", state["error"])
-        self.assertNotIn("ENOTFOUND", state["error"])
+        self.assertNotIn("error", state)
+        problem = state["setup_problem"]
+        self.assertIn("internet", problem["message"])
+        self.assertNotIn("ENOTFOUND", problem["message"])
+        self.assertEqual((problem["kind"], problem["action"]), ("browser_download", "retry_download"))
+        self.assertIn("ENOTFOUND", problem["details"])  # the raw reason, for "Show details"
         api.retry_setup()
         api._setup_thread.join(5)
-        self.assertTrue(api.get_state()["ready"])
+        state = api.get_state()
+        self.assertTrue(state["ready"])
+        self.assertIsNone(state["setup_problem"])
+
+    def test_install_details_are_redacted(self):
+        def install(progress):
+            raise RuntimeError(f"failed for jo@example.com using {KEY} in {Path.home()}/x")
+
+        with self.assertLogs("author_crawler", "ERROR"):
+            api = self.api(install=install)
+        details = api.get_state()["setup_problem"]["details"]
+        for secret in ("jo@example.com", KEY, str(Path.home())):
+            self.assertNotIn(secret, details)
+        self.assertIn("[email]", details)
+
+    def test_database_that_cannot_open_is_a_problem_not_an_error(self):
+        api = self.api(ready=False)
+        with patch.object(db, "init_db", side_effect=OSError("disk is full")), \
+                self.assertLogs("author_crawler", "ERROR"):
+            api._startup()
+        state = api.get_state()
+        self.assertNotIn("error", state)
+        self.assertFalse(state["ready"])
+        problem = state["setup_problem"]
+        self.assertEqual((problem["kind"], problem["action"]), ("database", "try_again"))
+        self.assertIn("disk is full", problem["details"])
 
 
 class TestRuns(Base):
@@ -353,9 +382,34 @@ class TestRuns(Base):
             self.finished(api)
             status = api.get_status()
             api.get_status()
-        self.assertEqual(status["error"], window_api.BAD_KEY)
+        self.assertNotIn("error", status)
+        problem = status["problem"]
+        self.assertEqual((problem["kind"], problem["message"], problem["action"]),
+                         ("bad_key", window_api.BAD_KEY, "open_settings"))
+        self.assertIn("401", problem["details"])
         self.assertEqual(len(logs.output), 1)
         self.assertIn("401", logs.output[0])
+        run = api.list_runs()["runs"][0]
+        self.assertNotIn("error", run)
+        self.assertEqual(run["problem"]["kind"], "bad_key")
+
+    def test_a_good_run_has_no_problem_and_no_error(self):
+        api = self.api()
+        self.finished(api)
+        self.assertNotIn("error", api.get_status())
+        self.assertIsNone(api.get_status()["problem"])
+        self.assertIsNone(api.list_runs()["runs"][0]["problem"])
+
+    def test_details_never_carry_keys_or_addresses(self):
+        self.problem = f"Test call to m failed: Error code: 500 - jo@example.com {KEY}"
+        api = self.api()
+        with self.assertLogs("author_crawler.window_api", "ERROR"):
+            self.finished(api)
+            status = api.get_status()
+        page = json.dumps([status, api.list_runs()])
+        self.assertNotIn("jo@example.com", page)
+        self.assertNotIn(KEY, page)
+        self.assertIn("[email]", status["problem"]["details"])
 
     def test_unexpected_errors_never_reach_the_page(self):
         api = self.api()
@@ -467,6 +521,40 @@ class TestPlainError(unittest.TestCase):
         self.assertEqual(window_api.plain_error(tail), tail)
         self.assertEqual(window_api.plain_error("Something went wrong: x " + tail),
                          f"{window_api.GENERIC} {tail}")
+
+
+class TestExplain(unittest.TestCase):
+    def test_kind_and_action_by_family(self):
+        cases = {
+            "ANTHROPIC_API_KEY is not set (see .env.example).": ("missing_key", "open_settings"),
+            "Test call to m failed: Error code: 401 - invalid x-api-key": ("bad_key", "open_settings"),
+            "Test call to m failed: Error code: 403 - permission_error": ("key_not_allowed", "open_settings"),
+            "Test call to m failed: Error code: 402": ("no_credit", None),
+            "Test call to m failed: Connection error.": ("no_internet", None),
+            "Test call to m failed: Error code: 529": ("claude_unavailable", None),
+            "Browser failed to launch": ("browser", None),
+            "Claude refused the request for one page.": ("claude_refused", "open_settings"),
+            "The file has no usable web addresses.": ("list_unreadable", None),
+            "Some steps had work and none of it succeeded.": ("nothing_succeeded", None),
+            "The run stopped early.": ("run_incomplete", None),
+            "Something else: KeyError": ("unexpected", None),
+            "Something went wrong. Nothing was exported. The list is broken.": ("export_refused", "open_settings"),
+        }
+        for raw, (kind, action) in cases.items():
+            with self.subTest(raw=raw):
+                found = window_api.explain(raw)
+                self.assertEqual(found[0], kind)
+                self.assertEqual(window_api._problem(*found, raw)["action"], action)
+
+    def test_nothing_to_explain(self):
+        self.assertIsNone(window_api.explain(None))
+        self.assertIsNone(window_api.explain(""))
+
+    def test_details_are_cut_and_left_out_when_the_same_as_the_message(self):
+        found = window_api._problem("x", "Same.", "Same.")
+        self.assertIsNone(found["details"])
+        long = window_api._problem("x", "m", "a" * 5000)
+        self.assertEqual(len(long["details"]), 2000)
 
 
 class TestKeepAwake(unittest.TestCase):

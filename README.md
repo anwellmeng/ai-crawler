@@ -90,6 +90,8 @@ A Mac app around the same pipeline, for use without a terminal.
 4. **Stop** keeps what is finished; **Resume** beside a stopped or failed run carries on. A stopped run still writes its files, but its addresses aren't remembered as exported; resume it and let it finish, and they are. Quitting during a run asks first.
 5. Under **Results**, pick a run (**Rename** gives it a name that is easier to find), filter by status, and press **Save CSV**. You get the CSV and, beside it, `<name>-hypermail.csv`, the mailing list. Addresses on your do-not-email list are coloured and labelled **Do not email** in the table, and are never written to a saved file.
 
+**When something goes wrong**, the app says what happened and offers the fix where there is one: **Open Settings** for a missing or rejected API key, **Retry download** when the browser could not be downloaded, **Try again** when its saved data could not be opened. **Show details** shows the technical text, with keys, email addresses and your user name taken out, so you can copy it into a report. If the window loses contact with the part of the app that does the work, it says so and offers **Try again**. If that keeps happening, quit and reopen the app; finished websites are saved.
+
 The app keeps its own data, apart from the terminal commands, in `~/Library/Application Support/Author Crawler/`. Saving applies the do-not-email list as it is at that moment.
 
 **Do-not-email list in the app:** under **Settings**, **Import list** takes every address and `@domain.com` entry from a `.csv`, `.txt` or `.xlsx` file, and the text box takes ones you type (separated by spaces, commas or new lines; if any is invalid, none is added). Both add to `data/inputs/do_not_email.txt` in the app's folder. To take entries off, select them in the list on the same screen (Shift-click selects a range, ⌘-click one more) and press **Remove selected**. The old list is first copied to `data/backups/` in the app's folder.
@@ -293,6 +295,10 @@ src/author_crawler/
     emails.py                # Checks emails and links against the page text
     mail.py                  # Checks that an email's domain can take mail
     utils.py                 # URL cleaning and blocklists
+    app.py                   # Desktop app: the window and --self-check
+    window_api.py            #   what the app's page can call
+    diagnostics.py           #   takes keys, addresses and user names out of error details
+    ui/                      #   the page (HTML, CSS, JavaScript)
     scrapers/                # Award-site scrapers that produce input CSVs
         recipe.py            #   recipe format: load, validate, save
         rules.py             #   picks links out of a page
@@ -304,6 +310,7 @@ recipes/                     # Scraper recipes, one JSON file per award site
 tests/
     unit/                    # Per-module unit tests
     integration/             # Full pipeline integration tests
+    ui/                      # The app's page in headless Chromium, against the real window_api
 docs/ROADMAP.md              # What's next
 docs/scraper-generator/      # Design notes for `discover` and `scrape`
 ```

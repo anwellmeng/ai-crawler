@@ -45,3 +45,6 @@ th, td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; vert
 th { position: sticky; top: 0; background: var(--card); }
 .dne { background: var(--dne-bg); color: var(--dne-text); border-radius: 4px; padding: 1px 4px; margin: 1px 0; }
 .dne strong { display: inline-block; font-size: 11px; border: 1px solid; border-radius: 4px; padding: 0 4px; white-space: nowrap; }
+.problem .row { margin: 4px 0; }
+.details { max-height: 200px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 12px; margin: 4px 0; }

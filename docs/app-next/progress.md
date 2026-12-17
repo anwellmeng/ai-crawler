@@ -32,21 +32,29 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Status
 | PR | State | Notes |
 |---|---|---|
-| 1.1 Window recovery | in progress | Implementer restarted at medium effort (first launch had no effort set; it had changed nothing). |
+| 1.1 Window recovery | PR open, waiting for the owner | Implementer restarted at medium effort (the first launch had no effort set and was stopped; the second one reviewed and kept the Python files the first had begun). |
 | 1.2 Schema v2, run membership | not started | |
 | 1.3 Resume / Retry / Refresh | not started | |
 | 1.4 Pre-run review, reuse age | not started | |
 | Phases 2–3 | not started | |
 
-## Changed files (PR 1.1, so far)
-- `docs/app-next/plan.md`, `docs/app-next/progress.md` (this file)
+## Changed files (PR 1.1)
+- New: `src/author_crawler/diagnostics.py`, `tests/unit/test_diagnostics.py`, `tests/ui/` (harness and four
+  page scenarios), `docs/app-next/plan.md`, `docs/app-next/progress.md`, `docs/app-next/checkpoints/`.
+- Changed: `window_api.py` (`explain`, `_problem`, `problem`/`setup_problem` instead of `error`),
+  `ui/app.js` (`watch()`, `renderProblem`, lost-contact banner), `ui/index.html`, `ui/style.css`,
+  `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
 - Baseline 702 passed (2026-12-17).
+- PR 1.1: 719 passed, 238 subtests (full suite, about 31 s; `tests/ui` about 18 s).
+- Checked that the new UI tests fail on the old page and API: 3 of 4 fail (download retry, rejected key,
+  lost contact); the HTML-as-text test passes on both, as a guard.
 
 ## Blockers
 - None. Owner-only checks later: real pywebview window on a Mac, any paid run.
 
 ## Next steps
-1. Implementer builds PR 1.1 (spec: `plan.md` §4 PR 1.1).
-2. Review, add tests that fail without the fix, update `CLAUDE.md`/README, push, open the PR.
+1. Owner reviews and merges PR 1.1; owner checks it in the real pywebview window on a Mac (failed key →
+   Open Settings; offline first start → Retry download).
+2. Restart `claude/clever-wozniak-1s2tvz` from `main`; implementer builds PR 1.2 (spec: `plan.md` §4 PR 1.2).

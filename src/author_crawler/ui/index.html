@@ -21,7 +21,13 @@
 <div id="setup" class="banner" hidden>
   <p id="setup-text"></p>
   <progress id="setup-bar" max="100"></progress>
-  <button type="button" id="setup-retry" hidden>Try again</button>
+  <div id="setup-problem"></div>
+</div>
+
+<div id="bridge-lost" class="banner" role="alert" hidden>
+  <p>Lost contact with the app's engine.</p>
+  <p class="muted">If this keeps happening, quit and reopen the app. Finished websites are saved.</p>
+  <button type="button" id="bridge-retry">Try again</button>
 </div>
 
 <main>
@@ -47,7 +53,7 @@
       <p id="current-count" class="muted"></p>
       <ul id="current-counts" class="counts"></ul>
       <p id="current-cost" class="muted"></p>
-      <p id="current-error" class="error"></p>
+      <div id="current-problem" class="problem"></div>
       <div class="row">
         <button type="button" id="stop">Stop</button>
       </div>
