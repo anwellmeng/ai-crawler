@@ -34,8 +34,8 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 |---|---|---|
 | 1.1 Window recovery | PR #16 open, waiting for the owner | Implementer restarted at medium effort (the first launch had no effort set and was stopped; the second one reviewed and kept the Python files the first had begun). |
 | 1.2 Schema v2, run membership | reviewed; waiting for #16 to merge | Spec: `specs/pr-1.2.md`. Built in the worktree `/home/user/ai-crawler-1.2` (local branch `local/pr-1.2`), pushed for safety to `claude/app-pr-1.2-wip` with the owner's OK (no PR). Carried onto the main branch after #16 merges. |
-| 1.3 Resume / Retry / Refresh | spec written | `specs/pr-1.3.md`. Implementation waits until 1.2 is on the branch. |
-| 1.4 Pre-run review, reuse age | not started | |
+| 1.3 Resume / Retry / Refresh | reviewed; waits for 1.2 to merge | `specs/pr-1.3.md`. Built on top of 1.2 in the same worktree; commits after `eda8c92` on `claude/app-pr-1.2-wip` are PR 1.3's. |
+| 1.4 Pre-run review, reuse age | spec written | `specs/pr-1.4.md`. Next to build, on top of 1.3. |
 | Phases 2–3 | not started | |
 
 ## Changed files (PR 1.1)
@@ -46,6 +46,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 1.3 (local, on top of 1.2): 786 passed. Retry-visits-failures, skipped-is-recrawled and failed-refresh-keeps-pin tests fail without their fixes.
 - PR 1.2 (local): 755 passed, 238 subtests. The acceptance test (overlapping lists) fails on the PR 1.1 code; so do the exported-before, rescan-work, bind-before-fallback and history-note tests without their fixes.
 - Baseline 702 passed (2026-12-17).
 - PR 1.1: 719 passed, 238 subtests (full suite, about 31 s; `tests/ui` about 18 s).
@@ -61,7 +62,7 @@ Do these together when back at the Mac; none blocks merging #16 on review alone.
 - #16: first start offline → Retry download → back online → retry works.
 
 ## Next steps
-1. PR 1.2 is built, reviewed and documented (worktree; backup branch `claude/app-pr-1.2-wip`).
+1. PRs 1.2 and 1.3 are built, reviewed and documented (worktree; backup branch `claude/app-pr-1.2-wip`; 1.2 ends at `eda8c92`). Next: build 1.4 from `specs/pr-1.4.md` on top.
 2. After the owner merges #16: restart `claude/clever-wozniak-1s2tvz` from `main`, carry the PR 1.2
    commits over (squashed), push, open the PR.
 3. Owner checks above, when the owner is at the Mac.
