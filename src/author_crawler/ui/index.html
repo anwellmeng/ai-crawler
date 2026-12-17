@@ -88,9 +88,8 @@
   <section id="screen-results" hidden>
     <div class="row">
       <label>Run <select id="pick-run"></select></label>
-      <label>Show <select id="pick-status"></select></label>
       <button type="button" id="rename" disabled>Rename…</button>
-      <button type="button" id="save" class="primary" disabled>Save CSV…</button>
+      <button type="button" id="save" class="primary" disabled>Save…</button>
     </div>
     <form id="rename-form" hidden>
       <div class="row">
@@ -104,14 +103,68 @@
     <p id="rename-error" class="error" role="alert"></p>
     <p id="results-message" role="status"></p>
     <p id="results-list-error" class="error" role="alert"></p>
-    <div class="table-wrap">
-      <table id="table" hidden>
-        <thead><tr>
-          <th>Website</th><th>Status</th><th>Author email</th><th>Agent or publicist email</th>
-          <th>Check before using</th><th>Contact pages</th><th>Note</th><th>Checked</th><th></th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
+    <div id="views" hidden>
+      <div class="row" role="group" aria-label="View">
+        <button type="button" id="view-sites" class="choice" aria-pressed="true">Websites</button>
+        <button type="button" id="view-mail" class="choice" aria-pressed="false">Mailing List</button>
+        <button type="button" id="back" hidden>Back</button>
+      </div>
+
+      <div id="sites-view">
+        <div class="row">
+          <label>Show <select id="pick-status"></select></label>
+          <input type="search" id="site-search" autocomplete="off" spellcheck="false"
+                 placeholder="Search websites, addresses, sources" aria-label="Search websites">
+          <span id="site-line" class="muted"></span>
+        </div>
+        <p id="site-note" class="muted" role="status"></p>
+        <div class="table-wrap" id="site-wrap">
+          <table id="table" hidden>
+            <thead><tr>
+              <th aria-sort="none"><button type="button" class="sort" data-key="url">Website</button></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="status">Status</button></th>
+              <th>Addresses</th><th>Contact pages</th><th>Found via</th><th>Note</th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="checked">Checked</button></th>
+              <th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="mail-view" hidden>
+        <div class="row">
+          <label>Type <select id="mail-type">
+            <option value="">All</option><option value="author">Authors</option>
+            <option value="rep">Agents or publicists</option></select></label>
+          <label>Warnings <select id="mail-warn">
+            <option value="">Any</option><option value="publisher">Possible publisher</option>
+            <option value="exported">Exported before</option><option value="excluded">Excluded</option></select></label>
+          <label>Selection <select id="mail-sel">
+            <option value="">All</option><option value="on">Selected</option>
+            <option value="off">Not selected</option></select></label>
+          <input type="search" id="mail-search" autocomplete="off" spellcheck="false"
+                 placeholder="Search addresses and websites" aria-label="Search the mailing list">
+        </div>
+        <div class="row">
+          <button type="button" id="mail-all">Select all shown</button>
+          <button type="button" id="mail-none">Clear shown</button>
+          <span id="mail-line" class="muted"></span>
+        </div>
+        <p id="mail-note" class="muted" role="status"></p>
+        <div class="table-wrap" id="mail-wrap">
+          <table id="mail-table">
+            <thead><tr>
+              <th><span class="visually">Send</span></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="address">Address</button></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="type">Type</button></th>
+              <th>Warnings</th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="count">Websites</button></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </section>
 

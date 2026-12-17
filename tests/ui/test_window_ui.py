@@ -205,7 +205,7 @@ def test_results_show_when_each_site_was_checked_and_refresh_one(ui):
     page.click(".tab[data-screen=results]")
     page.wait_for_selector("#table", state="visible")
     ui.wait("document.querySelectorAll('#table tbody tr').length === 1")
-    checked = page.locator("#table tbody tr td").nth(7).inner_text()
+    checked = page.locator("#table tbody tr td").nth(6).inner_text()
     assert len(checked) == 10 and checked[4] == "-"       # a date, as text
     assert "Refresh failed: 2026-03-04: " + html in text(ui, "#table tbody")
     assert page.locator("#table img").count() == 0

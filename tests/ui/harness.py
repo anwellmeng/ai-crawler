@@ -74,6 +74,7 @@ class Harness:
         self.list_path = self.tmp / "authors.csv"
         self.list_path.write_text("url\nhttps://a.example.com\n")
         self.dialogs: list[str] = []
+        self.save_to: Path | None = None  # what the save dialog answers
         self._stack = ExitStack()
 
     # ── Fakes ──
@@ -151,7 +152,9 @@ class Harness:
                       patch.object(runner, "run_pipeline", self._pipeline)):
                 self._stack.enter_context(p)
             os.environ.pop(keychain.ENV_VAR, None)
-            self.api = window_api.Api(pick_file=lambda: str(self.list_path), install=self._install,
+            self.api = window_api.Api(pick_file=lambda: str(self.list_path),
+                                      pick_save=lambda name: str(self.save_to) if self.save_to else None,
+                                      install=self._install,
                                       awake=_no_sleep_guard)
             self.api._startup()
             self.page = self.browser.new_page()
@@ -173,6 +176,23 @@ class Harness:
 
     def wait(self, expression: str, timeout: float = 8000):
         self.page.wait_for_function(expression, timeout=timeout)
+
+    def pinned_run(self, sites, **kwargs) -> int:
+        """A finished run with its results pinned and its files written, as the real pipeline
+        leaves it (the fake pipeline above pins nothing). Reloads the page so the run shows."""
+        from author_crawler import export
+        from tests.unit.runfix import make_run
+        run_id = make_run(sites, **kwargs)
+        out = runner.OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
+        db.update_run(run_id, csv_path=str(out))
+        assert export.export(run_id=run_id, out_path=out) == 0
+        self.page.reload()
+        self.page.wait_for_selector("#setup", state="hidden")
+        return run_id
+
+    def open_results(self):
+        self.page.click(".tab[data-screen=results]")
+        self.wait("!document.getElementById('views').hidden")
 
     def choose_list(self):
         self.page.click("#choose")
