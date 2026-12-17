@@ -30,7 +30,7 @@ class RunnerTest(unittest.TestCase):
         self.list.write_text("url\nhttps://a.example.com\nhttps://b.example.com\n")
 
     def fake_stages(self, crawl_hook=None):
-        async def fake_crawl(concurrency=None, on_progress=None, batch_id=None):
+        async def fake_crawl(concurrency=None, on_progress=None, batch_id=None, run_id=None):
             if crawl_hook:
                 await crawl_hook()
             with db.get_conn() as c:
@@ -38,14 +38,14 @@ class RunnerTest(unittest.TestCase):
             on_progress("crawl", 2, 2)
             return 0
 
-        async def fake_analyze(concurrency=None, on_progress=None, batch_id=None, usage=None):
+        async def fake_analyze(concurrency=None, on_progress=None, batch_id=None, usage=None, run_id=None):
             usage.input_tokens += 1000
             usage.output_tokens += 200
             with db.get_conn() as c:
                 c.execute("UPDATE authors SET analyze_status='done', author_emails='' WHERE batch_id=?", (batch_id,))
             return 0
 
-        async def fake_rescan(concurrency=None, on_progress=None, batch_id=None):
+        async def fake_rescan(concurrency=None, on_progress=None, batch_id=None, run_id=None):
             return 0
 
         for p in (patch.object(crawl, "crawl", fake_crawl), patch.object(analyze, "analyze", fake_analyze),
@@ -274,7 +274,7 @@ class RunnerTest(unittest.TestCase):
         self.fake_stages()
         reached = threading.Event()
 
-        async def half_crawl(concurrency=None, on_progress=None, batch_id=None):
+        async def half_crawl(concurrency=None, on_progress=None, batch_id=None, run_id=None):
             with db.get_conn() as c:
                 c.execute("UPDATE authors SET crawl_status='crawled', markdown='x', analyze_status='done', "
                           "author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
@@ -299,7 +299,7 @@ class RunnerTest(unittest.TestCase):
         self.fake_stages()
         real = analyze.analyze
 
-        async def with_addresses(concurrency=None, on_progress=None, batch_id=None, usage=None):
+        async def with_addresses(concurrency=None, on_progress=None, batch_id=None, usage=None, run_id=None):
             await real(batch_id=batch_id, usage=usage)
             with db.get_conn() as c:
                 c.execute("UPDATE authors SET author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
@@ -322,7 +322,7 @@ class RunnerTest(unittest.TestCase):
         self.analyzed_with_addresses()
         reached = threading.Event()
 
-        async def hang_in_rescan(concurrency=None, on_progress=None, batch_id=None):
+        async def hang_in_rescan(concurrency=None, on_progress=None, batch_id=None, run_id=None):
             reached.set()
             await asyncio.sleep(60)
 
@@ -340,7 +340,7 @@ class RunnerTest(unittest.TestCase):
         r.resume(run_id)
         r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "finished")
-        self.assertEqual(self.recorded(), both)
+        self.assertEqual(self.recorded(), [])  # PR 2.1: a run never records; only an explicit save does
 
     def test_stop_during_export_records_nothing(self):
         self.analyzed_with_addresses()
@@ -358,7 +358,7 @@ class RunnerTest(unittest.TestCase):
     def test_stop_during_partial_export_of_a_failed_run_still_records(self):
         self.analyzed_with_addresses()
 
-        async def abort(concurrency=None, on_progress=None, batch_id=None, usage=None):
+        async def abort(concurrency=None, on_progress=None, batch_id=None, usage=None, run_id=None):
             with db.get_conn() as c:
                 c.execute("UPDATE authors SET crawl_status='crawled', analyze_status='done', "
                           "author_emails='jane@a.example.com' WHERE url LIKE '%//a.%'")
@@ -373,4 +373,4 @@ class RunnerTest(unittest.TestCase):
             release.set()
             r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "failed")
-        self.assertEqual(self.recorded(), ["jane@a.example.com"])
+        self.assertEqual(self.recorded(), [])  # PR 2.1: a run never records

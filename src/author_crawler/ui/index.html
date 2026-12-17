@@ -39,8 +39,27 @@
         <button type="button" id="choose">Choose list…</button>
         <span id="file-name" class="muted">No list chosen</span>
       </div>
+      <div id="review" class="review" hidden>
+        <p id="review-summary"></p>
+        <div id="review-problems" hidden>
+          <p id="review-unusable" class="warn"></p>
+          <ul id="review-lines" class="problems"></ul>
+          <p id="review-more" class="muted"></p>
+        </div>
+        <p id="review-skipped" class="muted"></p>
+        <div id="review-older" hidden>
+          <p id="review-older-line"></p>
+          <div class="row" role="group" aria-label="What to do with the older results">
+            <button type="button" id="older-all" class="choice" aria-pressed="false">Refresh all older</button>
+            <button type="button" id="older-some" class="choice" aria-pressed="false">Choose websites</button>
+            <button type="button" id="older-none" class="choice" aria-pressed="false">Reuse all</button>
+          </div>
+          <ul id="older-list" class="entries" hidden></ul>
+        </div>
+      </div>
       <div class="row">
         <button type="button" id="start" class="primary" disabled>Start</button>
+        <button type="button" id="cancel-review" hidden>Cancel</button>
         <span id="start-why" class="muted"></span>
       </div>
       <p id="run-error" class="error" role="alert"></p>
@@ -69,9 +88,8 @@
   <section id="screen-results" hidden>
     <div class="row">
       <label>Run <select id="pick-run"></select></label>
-      <label>Show <select id="pick-status"></select></label>
       <button type="button" id="rename" disabled>Rename…</button>
-      <button type="button" id="save" class="primary" disabled>Save CSV…</button>
+      <button type="button" id="save" class="primary" disabled>Save…</button>
     </div>
     <form id="rename-form" hidden>
       <div class="row">
@@ -85,14 +103,68 @@
     <p id="rename-error" class="error" role="alert"></p>
     <p id="results-message" role="status"></p>
     <p id="results-list-error" class="error" role="alert"></p>
-    <div class="table-wrap">
-      <table id="table" hidden>
-        <thead><tr>
-          <th>Website</th><th>Status</th><th>Author email</th><th>Agent or publicist email</th>
-          <th>Check before using</th><th>Contact pages</th><th>Note</th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
+    <div id="views" hidden>
+      <div class="row" role="group" aria-label="View">
+        <button type="button" id="view-sites" class="choice" aria-pressed="true">Websites</button>
+        <button type="button" id="view-mail" class="choice" aria-pressed="false">Mailing List</button>
+        <button type="button" id="back" hidden>Back</button>
+      </div>
+
+      <div id="sites-view">
+        <div class="row">
+          <label>Show <select id="pick-status"></select></label>
+          <input type="search" id="site-search" autocomplete="off" spellcheck="false"
+                 placeholder="Search websites, addresses, sources" aria-label="Search websites">
+          <span id="site-line" class="muted"></span>
+        </div>
+        <p id="site-note" class="muted" role="status"></p>
+        <div class="table-wrap" id="site-wrap">
+          <table id="table" hidden>
+            <thead><tr>
+              <th aria-sort="none"><button type="button" class="sort" data-key="url">Website</button></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="status">Status</button></th>
+              <th>Addresses</th><th>Contact pages</th><th>Found via</th><th>Note</th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="checked">Checked</button></th>
+              <th></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="mail-view" hidden>
+        <div class="row">
+          <label>Type <select id="mail-type">
+            <option value="">All</option><option value="author">Authors</option>
+            <option value="rep">Agents or publicists</option></select></label>
+          <label>Warnings <select id="mail-warn">
+            <option value="">Any</option><option value="publisher">Possible publisher</option>
+            <option value="exported">Exported before</option><option value="excluded">Excluded</option></select></label>
+          <label>Selection <select id="mail-sel">
+            <option value="">All</option><option value="on">Selected</option>
+            <option value="off">Not selected</option></select></label>
+          <input type="search" id="mail-search" autocomplete="off" spellcheck="false"
+                 placeholder="Search addresses and websites" aria-label="Search the mailing list">
+        </div>
+        <div class="row">
+          <button type="button" id="mail-all">Select all shown</button>
+          <button type="button" id="mail-none">Clear shown</button>
+          <span id="mail-line" class="muted"></span>
+        </div>
+        <p id="mail-note" class="muted" role="status"></p>
+        <div class="table-wrap" id="mail-wrap">
+          <table id="mail-table">
+            <thead><tr>
+              <th><span class="visually">Send</span></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="address">Address</button></th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="type">Type</button></th>
+              <th>Warnings</th>
+              <th aria-sort="none"><button type="button" class="sort" data-key="count">Websites</button></th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -118,6 +190,19 @@
         </span>
       </div>
       <p id="key-message" role="status"></p>
+    </div>
+
+    <div class="card">
+      <h2>Reuse results</h2>
+      <p>A website whose result is this many days old or less is reused instead of visited again. For
+         older results you choose before a run starts.</p>
+      <form id="reuse-form" novalidate>
+        <div class="row">
+          <label>Days <input type="number" id="reuse-days" min="1" max="3650" step="1" aria-label="Days to reuse a result"></label>
+          <button type="submit" id="reuse-save" class="primary">Save</button>
+        </div>
+      </form>
+      <p id="reuse-message" role="status"></p>
     </div>
 
     <div class="card">

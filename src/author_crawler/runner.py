@@ -9,7 +9,7 @@ its own event loop, so a window can start, watch, stop and resume it.
 Finished sites are saved the moment they finish. Stopping cancels what is in
 flight; resuming does the pending rows of that batch again from the start of
 the pipeline and never reads the CSV a second time. A stopped run still writes
-its CSV and mailing list, but records none of the addresses as exported.
+its CSV and mailing list. A run records nothing as exported; only an explicit save does (history.py).
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from typing import Callable
 
 from . import db
 from .config import OUTPUTS_DIR
+from .ingest import ListPlan
+from .runstate import apply_review, counts, has_list, has_work, prepare, retryable_urls, site_status
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,7 @@ async def run_pipeline(
     ingest_first: bool = True,
     scoped: bool = False,
     batch_id: int | None = None,
+    run_id: int | None = None,
     concurrency: int | None = None,
     all_batches: bool = False,
     out_path: Path | None = None,
@@ -85,6 +88,10 @@ async def run_pipeline(
     batch_id with ingest_first=False to continue a batch. Unscoped (the `run`
     command), a stage works on every pending row, as it always did. record is
     passed to export (see there).
+
+    With run_id (the app, whose run has its list already) the stages work on that
+    run's sites, whatever batch they are stamped with now, the run's results are
+    pinned just before export, and export writes the run's list.
     """
     from .analyze import ABORTED, analyze
     from .crawl import crawl, rescan
@@ -130,6 +137,8 @@ async def run_pipeline(
             return rc
     if batch_id is not None:
         extra["batch_id"] = batch_id
+    if run_id is not None:
+        extra["run_id"] = run_id
     if on_progress:
         extra["on_progress"] = on_progress
 
@@ -150,7 +159,11 @@ async def run_pipeline(
 
     stage("export")
     keep = {"record": record} if record else {}
-    if batch_id is not None:
+    if run_id is not None:
+        from .runstate import bind_results
+        await _in_thread(bind_results, run_id, final=True)
+        rc = await _in_thread(export, batch_id=batch_id, run_id=run_id, out_path=out_path, **keep)
+    elif batch_id is not None:
         rc = await _in_thread(export, batch_id=batch_id, out_path=out_path, **keep)
     else:
         rc = await _in_thread(export, all_batches=all_batches, **keep)
@@ -203,29 +216,71 @@ class Run:
     def busy(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self, csv_path) -> int:
-        """Begin a run on this CSV. Returns the run's id."""
+    def start(self, source, file_name: str | None = None, *, kinds: dict[str, str] | None = None,
+              refresh=()) -> int:
+        """Begin a run on a list: a ListPlan the caller has read (with the file's
+        name), or the path of a file, which the run reads itself. Returns the
+        run's id. `kinds` (page_key -> kind, from planning.classify) and
+        `refresh` (the outdated sites to fetch again) are a reviewed list's
+        choices; they are applied in the same worker step as storing the list."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
-        path = Path(csv_path)
-        run_id = db.create_run(path.name)
-        self._launch(run_id, path, None, path.name, 0, 0)
+        if isinstance(source, ListPlan):
+            name = file_name or source.file_name
+        else:
+            source = Path(source)
+            name = file_name or source.name
+        run_id = db.create_run(name)
+        review = None if kinds is None else (dict(kinds), list(refresh))
+        self._launch(run_id, source, None, name, 0, 0, review=review)
         return run_id
 
     def resume(self, run_id: int) -> None:
-        """Continue a stopped or failed run: the pending rows of its batch."""
+        """Continue a stopped or failed run: the pending sites of its list."""
+        self.continue_run(run_id, "resume")
+
+    def continue_run(self, run_id: int, action: str, urls=None) -> None:
+        """Another pass over a finished, stopped or failed run's list, without
+        reading the file again. `action`: "resume" (the sites that never
+        finished), "retry" (the failed ones, or `urls` among them) or "refresh"
+        (fetch again, `urls` or every site that has a result). Raises ValueError,
+        in words fit to show, when the pass would do nothing."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
+        if action not in ("resume", "retry", "refresh"):
+            raise ValueError(f"unknown action {action!r}")
         row = db.get_run(run_id)
         if row is None:
             raise ValueError(f"no run {run_id}")
-        if row["state"] not in ("stopped", "failed"):
-            raise ValueError(f"run {run_id} is {row['state']}; only a stopped or failed run can be resumed")
-        if row["batch_id"] is None:
+        if row["state"] in ("running", "stopping"):
+            raise ValueError("this run is still going")
+        allowed = ("stopped", "failed") if action == "resume" else ("finished", "stopped", "failed")
+        if row["state"] not in allowed:
+            raise ValueError(f"run {run_id} is {row['state']}; only a stopped or failed run can be resumed"
+                             if action == "resume" else f"run {run_id} is {row['state']}")
+        if not has_list(run_id):
             raise ValueError("this run stopped before its list was read; start it again with the file")
+        wanted = None if urls is None else [str(u) for u in urls]
+        have = counts(run_id)
+        if action == "resume":
+            csv_path = row["csv_path"]
+            # A stopped run can always be resumed; a failed one only if it has sites left.
+            if (row["state"] == "failed" and have["pending"] + have["refreshing"] == 0
+                    and not has_work(run_id) and csv_path and Path(csv_path).is_file()):
+                raise ValueError("every website in this run has finished; there is nothing to resume")
+        elif action == "retry":
+            if not retryable_urls(run_id, wanted):
+                raise ValueError("no website in this run needs another try")
+        else:
+            status = site_status(run_id)
+            retryable = set(retryable_urls(run_id, wanted))
+            if not any((wanted is None or u in wanted) and (s in ("done", "refresh_failed", "refreshing")
+                                                             or u in retryable)
+                       for u, s in status.items()):
+                raise ValueError("no website in this run has a result to refresh")
         db.update_run(run_id, state="running", ended_at=None, error=None)
         self._launch(run_id, None, row["batch_id"], row["file_name"],
-                     row["input_tokens"], row["output_tokens"])
+                     row["input_tokens"], row["output_tokens"], action=action, urls=wanted)
 
     def stop(self) -> None:
         """Ask the run to stop. Returns at once; watch snapshot()['state']."""
@@ -243,7 +298,8 @@ class Run:
         if thread:
             thread.join(timeout)
 
-    def _launch(self, run_id, csv_path, batch_id, file_name, input_tokens, output_tokens) -> None:
+    def _launch(self, run_id, source, batch_id, file_name, input_tokens, output_tokens,
+                action=None, urls=None, review=None) -> None:
         from .analyze import Usage
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -251,7 +307,7 @@ class Run:
             usage = Usage(input_tokens, output_tokens)
             self._state = dict(self._blank(), run_id=run_id, file_name=file_name, state="running")
             loop = asyncio.new_event_loop()
-            task = loop.create_task(self._execute(run_id, csv_path, batch_id, usage))
+            task = loop.create_task(self._execute(run_id, source, batch_id, usage, action, urls, review))
             self._loop, self._task = loop, task
             self._thread = threading.Thread(
                 target=self._work, args=(loop, task), name=f"run-{run_id}", daemon=True)
@@ -272,7 +328,11 @@ class Run:
         db.update_run(run_id, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                       cost=usage.cost)
 
-    async def _execute(self, run_id: int, csv_path, batch_id, usage) -> None:
+    async def _execute(self, run_id: int, source, batch_id, usage, action=None, urls=None,
+                       review=None) -> None:
+        """`source` is the list a new run reads (a ListPlan or a path); None when
+        a run is continued, whose list is stored already. `action` and `urls` say
+        how: see continue_run. `review` is (kinds, refresh) of a reviewed list."""
         out_path = OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
         known = {"batch_id": batch_id, "stage": ""}
         db.update_run(run_id, csv_path=str(out_path))
@@ -291,23 +351,42 @@ class Run:
             self._set(done=done, total=total, input_tokens=usage.input_tokens,
                       output_tokens=usage.output_tokens, cost=usage.cost)
 
-        # What the exports listed, recorded only once the final state is known:
-        # a stop can arrive while an export is already running on its thread.
-        listed: list[tuple[list[str], int]] = []
-
-        def record(addresses: list[str], batch: int) -> None:
-            listed.append((addresses, batch))
-
         state, error, exported = "finished", None, False
         try:
-            problem = await preflight()
+            rc = 0
+            if source is not None:
+                # Stored in the worker thread, with the batch noted there: a stop
+                # during ingest must not lose the list, or the run could not resume.
+                from . import ingest as ingest_module
+                on_stage("ingest")
+                path = None if isinstance(source, ListPlan) else source
+                def store() -> int:
+                    # One worker step: a stop can't fall between the list and the review.
+                    code = ingest_module.ingest(
+                        path or Path(source.file_name),
+                        plan=source if isinstance(source, ListPlan) else None,
+                        run_id=run_id, on_batch=on_batch)
+                    if code == 0 and review is not None:
+                        applied = apply_review(run_id, *review)
+                        logger.info("Run %s: review applied %s", run_id, applied)
+                    return code
+
+                rc = await _in_thread(store)
+                if rc != 0:
+                    state, error = "failed", self._explain(rc, "ingest")
+            if action:
+                queued = await _in_thread(prepare, run_id, action, urls)
+                logger.info("Run %s: %s queued %s", run_id, action, queued)
+            # Only a run with work for the browser or the model needs them to be
+            # working: one whose list is done already can still be exported.
+            problem = await preflight() if rc == 0 and has_work(run_id) else None
             if problem:
                 state, error = "failed", problem
-            else:
+            elif rc == 0:
                 rc = await run_pipeline(
-                    csv_path, ingest_first=batch_id is None, scoped=True, batch_id=batch_id,
+                    None, ingest_first=False, scoped=True, batch_id=known["batch_id"], run_id=run_id,
                     concurrency=self.concurrency, out_path=out_path, on_stage=on_stage,
-                    on_progress=on_progress, on_batch=on_batch, usage=usage, record=record)
+                    on_progress=on_progress, on_batch=on_batch, usage=usage)
                 exported = known["stage"] == "export"
                 if rc != 0:
                     refused = self._list_problem() if exported else None
@@ -319,26 +398,20 @@ class Run:
             state, error = "failed", f"Something went wrong: {exc}"
 
         # A stopped or broken run still gets the CSV of whatever is finished.
-        if not exported and known["batch_id"] is not None:
+        if not exported and has_list(run_id):
             try:
                 from .export import export
-                if await _in_thread(export, batch_id=known["batch_id"], out_path=out_path,
-                                    record=record) != 0:
+                from .runstate import bind_results
+                # A stopped run shows pinned results too; a site whose rescan is still to try stays unpinned.
+                await _in_thread(bind_results, run_id, final=False)
+                if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
+                                    out_path=out_path) != 0:
                     # No CSV, also after a stop or another failure: say why.
                     error = " ".join(filter(None, [error, self._list_problem()])) or None
             except asyncio.CancelledError:  # stop() during this export; it has finished
                 pass
             except Exception:
                 logger.exception("Run %s: could not write the CSV", run_id)
-        # A stopped run records nothing, so later lists don't say "exported before".
-        if state != "stopped":
-            try:
-                from .suppress import record_exported
-                for addresses, batch in listed:
-                    record_exported(addresses, batch)
-            except Exception as exc:
-                logger.exception("Run %s: could not record the exported addresses", run_id)
-                state, error = "failed", f"Something went wrong: {exc}"
         counts = self._count_statuses(out_path)
         self._save_usage(run_id, usage)
         db.update_run(run_id, state=state, error=error, ended_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), counts=json.dumps(counts),

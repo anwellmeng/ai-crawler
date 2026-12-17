@@ -210,18 +210,7 @@ def _count_rows() -> int:
 
 def _backup_db() -> Path:
     """Copy the database with SQLite's backup API, which includes WAL contents."""
-    backup_dir = db.DB_PATH.parent / "backups"
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    (backup_dir / ".gitignore").write_text("*\n")  # keep backups out of git
-    target = backup_dir / f"pipeline-{datetime.now():%Y%m%d-%H%M%S-%f}.db"
-    source = sqlite3.connect(db.DB_PATH)
-    copy = sqlite3.connect(target)
-    try:
-        source.backup(copy)
-    finally:
-        copy.close()
-        source.close()
-    return target
+    return db.backup_db()
 
 
 def _reset_hard(assume_yes: bool) -> int:
@@ -276,8 +265,13 @@ def cmd_reset(args: argparse.Namespace) -> int:
                 rescanned      = 0,
                 crawl_error    = NULL,
                 analyze_error  = NULL,
+                crawled_at     = NULL,
                 updated_at     = datetime('now')
         """)
+        # Results are gone, so are their snapshots and the runs' pins on them.
+        conn.execute("DELETE FROM site_results")
+        conn.execute("""UPDATE run_sites SET result_id = NULL, refresh_requested_at = NULL,
+                                             refresh_error = NULL""")
     print(f"Reset {n} row(s) to pending.")
     return 0
 
