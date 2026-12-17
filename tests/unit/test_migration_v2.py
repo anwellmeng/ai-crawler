@@ -126,7 +126,7 @@ class MigrationTest(V1Fixture):
         saved.close()
 
         with db.get_conn() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
         schema = self.schema()
         for table, columns in v1_tables.items():
             self.assertLessEqual(columns, schema[table], table)
@@ -197,7 +197,7 @@ class MigrationTest(V1Fixture):
         self.make_v1(with_rows=False)
         db.init_db()
         with db.get_conn() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertFalse((self.tmp / "data" / "backups").exists())
 
     def test_a_failed_migration_changes_nothing_and_keeps_the_backup(self):
@@ -212,7 +212,7 @@ class MigrationTest(V1Fixture):
         self.assertEqual(len(list((self.tmp / "data" / "backups").glob("pipeline-*-before-v2.db"))), 1)
         db.init_db()  # and a later start succeeds
         with db.get_conn() as conn:
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
 
     def test_older_code_still_works_on_a_v2_database(self):
         self.make_v1()

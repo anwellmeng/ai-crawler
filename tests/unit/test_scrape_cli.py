@@ -55,6 +55,13 @@ class TestScrapeCommand(unittest.TestCase):
             code = pipeline.main(["scrape", *argv])
         return code, out.getvalue()
 
+    def test_library_is_reserved_and_never_run_as_a_recipe(self):
+        (self.recipes / "library.json").write_text("{}", encoding="utf-8")
+        for name in ("library", str(self.recipes / "library.json")):
+            code, out = self.main(name)
+            self.assertEqual(code, 1, out)
+            self.assertIn("'library' is reserved: recipes/library.json is the list of built-in awards.", out)
+
     def test_registered(self):
         self.assertIn("scrape", pipeline._COMMANDS)
         args = pipeline._build_parser().parse_args(["scrape", "demo", "--sample", "3", "--start-year", "2020", "--end-year", "2021"])

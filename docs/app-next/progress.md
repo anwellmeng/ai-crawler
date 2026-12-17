@@ -38,8 +38,11 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 | 1.4 Pre-run review, reuse age | merged with #17 | `specs/pr-1.4.md` (with §3b: the rescan after a stop, a PR 1.2/1.3 gap). Built on top of 1.3 in the same worktree; commits after `df95235` on `claude/app-pr-1.2-wip` are PR 1.4's. |
 | 2.1 Eligibility core, export history | merged with #17 | `specs/pr-2.1.md`, on the backup branch after `cbad37f`. |
 | 2.2 Results: Websites and Mailing List | merged with #17 | `specs/pr-2.2.md`, on the backup branch after `a149996`. Accepted deviations: a Note column (a failed refresh shows there); a run with no stored list shows its saved rows and no Mailing List; ticking doesn't re-filter, so a row doesn't vanish under the pointer. |
-| 2.3 Recipient actions and exports | PR open, waiting for the owner | `specs/pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
-| Phase 3 | not started | |
+| 2.3 Recipient actions and exports | merged as #18 | `specs/pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
+| 3.1 Award Library foundation | PR open, waiting for the owner | `specs/pr-3.1.md`. Accepted deviations: `ordinal`/`var_values` moved to `recipe.py` (the engine imports crawl4ai); extra strictness (recipe site on the award site, 500 editions, 2 MB); a recipe with no manifest entry is listed under its id. |
+| 3.2 Collect and the shared review | spec written; being built | `specs/pr-3.2.md` (on the backup branch `claude/app-pr-1.2-wip`). |
+| 3.3 Guided discovery | spec drafted | |
+| 3.4–3.6 | not started | |
 
 ## Changed files (PR 1.1)
 - New: `src/author_crawler/diagnostics.py`, `tests/unit/test_diagnostics.py`, `tests/ui/` (harness and four
@@ -49,6 +52,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 3.1 (on `main` after #18): 962 passed. Off-site editions, version 2, history ignoring sample/partial, the frozen path, textContent, year-major order and unlisted recipes each fail without their fixes (year order re-checked by the orchestrator). Not checked: a real PyInstaller build.
 - PR 2.3 (on `main` after #17): 899 passed. One file only, preview equals written, changed-since-preview writes nothing, history only from the mailing-list export, the export file mode, exact-address blocks and the free-mail refusal before asking each fail without their fixes (free-mail re-checked by the orchestrator).
 - PR 2.2 (local, on top of 2.1): 886 passed. View website highlights both sites, Back restores filters and scroll, and Save sends only the ticked addresses: each fails without its fix (Save re-checked by the orchestrator).
 - PR 2.1 (local, on top of 1.4): 876 passed. The reported bug, "runs record nothing", the protections and preview-equals-saved fail without their fixes ("runs record nothing" re-checked by the orchestrator).
@@ -70,8 +74,8 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 - #16: first start offline (`AUTHOR_CRAWLER_HOME=/tmp/ac-test`) → Retry download → back online → retry works.
 
 ## Next steps
-1. The owner asked (2026-12-17) to merge everything ready and test it together: PRs 1.2 to 2.2 were
-   merged as #17 (`1462e94`). PR 2.3 is open from `claude/clever-wozniak-1s2tvz`.
-2. After the owner merges 2.3: restart the branch from `main` and start Phase 3 (3.1 Award Library
-   foundation; 3.0, the live recipe check, needs the owner's machine).
+1. PRs 1.2 to 2.2 were merged as #17 and 2.3 as #18; the owner tests them together on the Mac. PR 3.1
+   is open from `claude/clever-wozniak-1s2tvz`; 3.2 is added to it as its own commit once reviewed.
+2. Owner asleep (2026-12-17, evening): keep building Phase 3 on the backup branch (`local/pr-1.2` in
+   the worktree). 3.0, the live recipe check, needs the owner's machine.
 3. Owner checks above, when the owner is at the Mac.

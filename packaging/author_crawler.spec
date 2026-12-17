@@ -21,6 +21,7 @@ for package in (
 ):
     datas += collect_data_files(package, include_py_files=False)
 datas += [(str(ROOT / "src" / "author_crawler" / "ui"), "author_crawler/ui")]  # the window's page
+datas += [(str(ROOT / "recipes"), "author_crawler/recipes")]  # the built-in awards (config.bundled_recipes_dir)
 datas += copy_metadata("keyring")  # keyring finds its backends through its installed metadata
 
 hiddenimports = (
@@ -28,7 +29,7 @@ hiddenimports = (
     + collect_submodules("litellm.litellm_core_utils.tokenizers")
     + collect_submodules("keyring.backends")  # the system keychain, loaded by name
     + ["author_crawler." + name for name in
-       ("crawl", "analyze", "emails", "window_api", "runner", "pipeline", "keychain", "awake")]
+       ("crawl", "analyze", "emails", "window_api", "runner", "pipeline", "keychain", "awake", "awards")]
 )
 
 a = Analysis(

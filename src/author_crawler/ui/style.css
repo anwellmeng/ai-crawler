@@ -67,3 +67,7 @@ tr.hit { outline: 2px solid var(--accent); outline-offset: -2px; background: col
 .addr { margin: 2px 0; }
 td .muted { font-size: 12px; }
 button.choice[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+.award { padding: 6px 0; border-top: 1px solid var(--line); }
+.award:first-child { border-top: 0; }
+.award button { margin-top: 4px; }
+.editions { margin: 4px 0 0 12px; }
