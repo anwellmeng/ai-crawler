@@ -24,6 +24,7 @@ from pathlib import Path
 from . import db, keychain, suppress
 from .app import install_browser
 from .awake import keep_awake
+from .diagnostics import DETAILS_LENGTH, redact
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
 
@@ -47,40 +48,58 @@ BUSY = "A run is in progress. Stop it or wait for it to finish first."
 _EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
 _REMOVED_NOTE = re.compile(r"(\d+) address(?:es)? removed: on your do-not-email list")
 _OLD_NOTE = "on your do-not-email list: "  # runs from before the note stopped naming them
-_PLAIN_STARTS = ("Claude refused the request", "The file has no usable", "Some steps had work",
-                 "The run stopped early")
+_PLAIN_STARTS = {"Claude refused the request": "claude_refused", "The file has no usable": "list_unreadable",
+                 "Some steps had work": "nothing_succeeded", "The run stopped early": "run_incomplete"}
+# What the page offers next, by kind of problem. The rest have no button.
+_ACTIONS = {"missing_key": "open_settings", "bad_key": "open_settings", "key_not_allowed": "open_settings",
+            "claude_refused": "open_settings", "export_refused": "open_settings",
+            "browser_download": "retry_download", "database": "try_again"}
 _EXPORT_REFUSED = "Nothing was exported."
 
 
-def plain_error(raw: str | None) -> str | None:
-    """A run's stored error as a sentence for someone who is not technical."""
+def explain(raw: str | None) -> tuple[str, str] | None:
+    """A run's stored error as (kind, sentence for someone who is not technical)."""
     if not raw:
         return None
     head, refused, tail = raw.partition(_EXPORT_REFUSED)
     if refused:  # runner appends the do-not-email reason to any earlier error
-        return " ".join(filter(None, [plain_error(head.strip()), refused + tail]))
-    if raw.startswith(_PLAIN_STARTS):
-        return raw
+        earlier = explain(head.strip())
+        return "export_refused", " ".join(filter(None, [earlier and earlier[1], refused + tail]))
+    for start, kind in _PLAIN_STARTS.items():
+        if raw.startswith(start):
+            return kind, raw
     text = raw.lower()
 
     def has(*words):
         return any(w in text for w in words)
 
     if has("anthropic_api_key is not set"):
-        return MISSING_KEY
+        return "missing_key", MISSING_KEY
     if has("headless browser", "browser failed", "browsertype.", "playwright", "browser has been closed"):
-        return BROWSER_FAILED
+        return "browser", BROWSER_FAILED
     if has("credit balance", "billing", "error code: 402", "spend limit", "spending limit", "usage limit"):
-        return NO_CREDIT
+        return "no_credit", NO_CREDIT
     if has("error code: 401", "authentication_error", "invalid x-api-key"):
-        return BAD_KEY
+        return "bad_key", BAD_KEY
     if has("error code: 403", "permission_error"):
-        return KEY_NOT_ALLOWED
+        return "key_not_allowed", KEY_NOT_ALLOWED
     if has("connection error", "request timed out"):
-        return NO_INTERNET
+        return "no_internet", NO_INTERNET
     if has("test call to"):
-        return CLAUDE_UNAVAILABLE
-    return GENERIC
+        return "claude_unavailable", CLAUDE_UNAVAILABLE
+    return "unexpected", GENERIC
+
+
+def plain_error(raw: str | None) -> str | None:
+    found = explain(raw)
+    return found[1] if found else None
+
+
+def _problem(kind: str, message: str, raw: str | None = None, action: str | None = None) -> dict:
+    """What the page shows for a failure. `details` is the raw text, redacted."""
+    action = action or _ACTIONS.get(kind)
+    details = redact(raw)[:DETAILS_LENGTH] if raw and raw != message else ""
+    return {"kind": kind, "message": message, "action": action, "details": details or None}
 
 
 class _Refused(Exception):
@@ -208,7 +227,7 @@ class Api:
         self._run = Run()
         self._lock = threading.Lock()  # start, resume and key changes, one at a time
         self._setup_lock = threading.Lock()
-        self._setup = {"browser": "installing", "percent": None, "error": None}
+        self._setup = {"browser": "installing", "percent": None, "problem": None}
         self._setup_thread: threading.Thread | None = None
         self._logged: set[tuple] = set()
 
@@ -222,15 +241,16 @@ class Api:
         with self._setup_lock:
             if self._setup_thread and self._setup_thread.is_alive():
                 return
-            self._setup = {"browser": "installing", "percent": None, "error": None}
+            self._setup = {"browser": "installing", "percent": None, "problem": None}
         try:
             db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)  # nothing else creates it
             db.init_db()
             db.stop_orphaned_runs()
-        except Exception:
+        except Exception as exc:
             logger.exception("Could not open the database")
-            self._set_setup(browser="failed",
-                            error="The app's saved data could not be opened. The details are in the log file.")
+            self._set_setup(browser="failed", problem=_problem(
+                "database", "The app's saved data could not be opened. The details are in the log file.",
+                f"{type(exc).__name__}: {exc}"))
             return
         with self._setup_lock:
             self._setup_thread = threading.Thread(target=self._install_browser, name="setup", daemon=True)
@@ -252,9 +272,10 @@ class Api:
             logger.exception("Browser install failed")
             offline = any(w in str(exc) for w in ("ENOTFOUND", "EAI_AGAIN", "ECONN", "ETIMEDOUT", "ENETUNREACH"))
             why = " Check your internet connection." if offline else " The details are in the log file."
-            self._set_setup(browser="failed", error="The browser could not be downloaded." + why)
+            self._set_setup(browser="failed", problem=_problem(
+                "browser_download", "The browser could not be downloaded." + why, f"{type(exc).__name__}: {exc}"))
         else:
-            self._set_setup(browser="ready", percent=None)
+            self._set_setup(browser="ready", percent=None, problem=None)
 
     def _is_busy(self) -> bool:
         return self._run.busy
@@ -272,7 +293,8 @@ class Api:
     def get_state(self) -> dict:
         with self._setup_lock:
             setup = dict(self._setup)
-        return dict(setup, ready=setup["browser"] == "ready", key=self.get_key())
+        problem = setup.pop("problem")  # not "error": that key means the call itself failed
+        return dict(setup, setup_problem=problem, ready=setup["browser"] == "ready", key=self.get_key())
 
     @_safe
     def retry_setup(self) -> dict:
@@ -285,23 +307,27 @@ class Api:
 
     # ── Runs ──────────────────────────────────────────────────────────────────
 
-    def _translate(self, run_id, raw: str | None) -> str | None:
-        if raw and (run_id, raw) not in self._logged:  # the page polls; log once
+    def _run_problem(self, run_id, raw: str | None) -> dict | None:
+        if not raw:
+            return None
+        if (run_id, raw) not in self._logged:  # the page polls; log once
             self._logged.add((run_id, raw))
             logger.error("Run %s: %s", run_id, raw)
-        return plain_error(raw)
+        kind, message = explain(raw)
+        return _problem(kind, message, raw)
 
     @_safe
     def get_status(self) -> dict:
         state = self._run.snapshot()
-        state["error"] = self._translate(state["run_id"], state["error"])
+        state["problem"] = self._run_problem(state["run_id"], state.pop("error"))
         state["busy"] = self._run.busy
         return state
 
     def _ready_to_run(self) -> None:
         with self._setup_lock:
             if self._setup["browser"] != "ready":
-                raise _Refused(self._setup["error"] or "The app is still getting ready. Try again shortly.")
+                problem = self._setup["problem"]
+                raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
         if self._run.busy:
             raise _Refused(BUSY)
         _load_env_file()
@@ -362,7 +388,7 @@ class Api:
             run = {k: row[k] for k in ("id", "name", "file_name", "state", "started_at", "ended_at", "sites",
                                        "input_tokens", "output_tokens", "cost")}
             run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
-            run["error"] = self._translate(row["id"], row["error"])
+            run["problem"] = self._run_problem(row["id"], row["error"])
             run["can_resume"] = row["state"] in ("stopped", "failed") and row["batch_id"] is not None
             run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
             runs.append(run)
