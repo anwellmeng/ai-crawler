@@ -197,7 +197,7 @@ class Discoverer:
     @staticmethod
     def _blank() -> dict:
         return {"state": "idle", "url": None, "name": None, "award_id": None, "use_claude": False,
-                "progress": [], "question": None, "notice": "", "result": None, "error": None,
+                "progress": [], "question": None, "notice": "", "result": None, "problem": None,
                 "cost": {"input_tokens": 0, "output_tokens": 0, "usd": 0.0}, "token": None}
 
     def snapshot(self) -> dict:
@@ -366,7 +366,7 @@ class Discoverer:
                     logger.debug("closing the Claude client failed", exc_info=True)
         cost = {"input_tokens": tokens[0], "output_tokens": tokens[1], "usd": price(*tokens)}
         if final == "stopped":
-            self._set(state="stopped", question=None, cost=cost, error=STOPPED)
+            self._set(state="stopped", question=None, cost=cost, problem=STOPPED)
             return
         result = summarize(discovery) if discovery is not None else None
         token = None
@@ -375,7 +375,7 @@ class Discoverer:
             self._pending = {"token": token, "award_id": award_id, "name": title, "recipe": discovery.recipe,
                              "url": url, "tokens": tokens, "usd": cost["usd"], "ready": result["recipe_ready"]}
             token = token if result["recipe_ready"] else None
-        self._set(state=final, result=result, error=error, cost=cost, token=token, question=None)
+        self._set(state=final, result=result, problem=error, cost=cost, token=token, question=None)
 
 
 # ── The result ────────────────────────────────────────────────────────────────

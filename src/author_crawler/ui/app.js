@@ -1577,7 +1577,7 @@ function renderCollection() {
     if (more) item.append(el("span", more, "muted"));
     return item;
   }));
-  $("collection-error").textContent = s.error || collectionNote;
+  $("collection-error").textContent = s.problem || collectionNote;
   const group = collectionGroup;
   const pairs = s.sample ? s.pairs : [];
   let summary = "";
@@ -1795,7 +1795,7 @@ function renderDiscovery() {
   $("discovery-title").textContent = `${s.name}: ${DISCOVERY_STATES[s.state] || s.state}`;
   $("discovery-progress").replaceChildren(...s.progress.slice(-6).map((line) => el("li", line)));
   $("discovery-notice").textContent = s.notice || "";
-  $("discovery-error").textContent = s.error && !busy ? s.error : $("discovery-error").textContent;
+  $("discovery-error").textContent = s.problem && !busy ? s.problem : $("discovery-error").textContent;
   renderQuestion(s.question);
   renderResult(s);
   const c = s.cost;

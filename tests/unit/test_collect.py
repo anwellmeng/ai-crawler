@@ -206,6 +206,12 @@ class CollectorTest(DbCase):
         collector.stop()
         collector.join(10)
 
+    def test_a_collection_that_breaks_reports_a_problem_never_a_top_level_error(self):
+        with patch.object(Collector, "_begin", side_effect=RuntimeError("disk full")):
+            snap = self.collect(make_award(), ["2024"])
+        self.assertEqual((snap["state"], snap["problem"]), ("failed", collect.BROKEN))
+        self.assertNotIn("error", snap)        # the page reads a top-level "error" as "the call failed"
+
     def test_orphaned_running_collections_become_stopped(self):
         with db.get_conn() as conn:
             conn.execute("INSERT INTO collections (award_id, edition_key, started_at, state) "

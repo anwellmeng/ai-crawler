@@ -200,6 +200,8 @@ class JobTest(Case):
         self.job.stop()
         snap = self.finish()
         self.assertEqual(snap["state"], "stopped")
+        self.assertNotIn("error", snap)        # the page reads a top-level "error" as "the call failed"
+        self.assertEqual(snap["problem"], discovering.STOPPED)
         self.assertIsNone(self.job.pending)
         self.assertIsNone(snap["result"])
         self.assertEqual(self.saved_files(), [])
