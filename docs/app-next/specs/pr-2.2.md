@@ -30,6 +30,11 @@ filters, sorts and selects what it is given.
 - **Save…** stays in the top bar. In 2.2 it saves the current selection
   (`save_results(run_id, null, selection)`). PR 2.3 replaces it with an export that shows a
   preview first.
+  - The message after saving gives `written`.
+  - If `dropped` has any count, it adds "`n` left out at the last check: on your do-not-email
+    list / their mail domain can't take mail".
+  - With `history_pending` it adds "The export will be recorded when the app next starts."
+  - Then it reloads `review()`, so the "Exported before" labels show at once.
 
 ## 2. Websites view
 A table with one row per `review().websites` entry, in list order by default:
