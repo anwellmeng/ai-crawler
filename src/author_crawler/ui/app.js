@@ -33,7 +33,9 @@ let file = null;       // the chosen list
 let status = null;     // get_status()
 let runs = [];         // list_runs()
 let rows = [];         // the results on screen
-let pending = false;   // a start, resume or stop is being sent
+let pending = false;   // a start, resume, retry, refresh or stop is being sent
+let confirming = null; // id of the run whose "Refresh all…" is being confirmed
+let tableBusy = false; // whether the results table was drawn while a run was going
 let polling = false;
 let watchingSetup = false;
 
@@ -217,6 +219,14 @@ function renderRuns() {
         renderProblem(problem, run.problem);
         item.append(problem);
       }
+      const detail = run.counts_detail || {};
+      const unfinished = (detail.pending || 0) + (detail.refreshing || 0);
+      const parts = [];
+      if (unfinished) parts.push(`${unfinished} not finished`);
+      if (detail.failed) parts.push(`${detail.failed} failed`);
+      if (detail.refresh_failed) parts.push(`${detail.refresh_failed} refresh failed`);
+      if (parts.length) item.append(el("p", parts.join(" · "), "sites-line"));
+      const ready = !(isBusy() || pending || !(setup && setup.ready && key && key.set));
       const actions = el("div", undefined, "row");
       if (run.can_resume) {
         const resume = el("button", "Resume");
@@ -225,6 +235,20 @@ function renderRuns() {
         resume.addEventListener("click", () => resumeRun(run.id));
         actions.append(resume);
       }
+      if (run.can_retry) {
+        const retry = el("button", `Retry failed websites (${detail.retryable})`);
+        retry.type = "button";
+        retry.disabled = !ready;
+        retry.addEventListener("click", () => launch("retry", run.id));
+        actions.append(retry);
+      }
+      if (run.can_refresh) {
+        const refresh = el("button", "Refresh all…");
+        refresh.type = "button";
+        refresh.disabled = !ready;
+        refresh.addEventListener("click", () => { confirming = run.id; renderRuns(); });
+        actions.append(refresh);
+      }
       if (run.has_results) {
         const view = el("button", "View results");
         view.type = "button";
@@ -232,6 +256,21 @@ function renderRuns() {
         actions.append(view);
       }
       item.append(actions);
+      if (confirming === run.id && run.can_refresh) {
+        const sure = el("div", undefined, "row confirm");
+        sure.setAttribute("role", "group");
+        const total = (detail.done || 0) + (detail.refresh_failed || 0) + (detail.refreshing || 0);
+        sure.append(el("span", `Fetch all ${total} websites again? Claude cost is added to this run.`));
+        const yes = el("button", "Refresh", "primary");
+        yes.type = "button";
+        yes.disabled = !ready;
+        yes.addEventListener("click", () => { confirming = null; launch("refresh", run.id); });
+        const no = el("button", "Cancel");
+        no.type = "button";
+        no.addEventListener("click", () => { confirming = null; renderRuns(); });
+        sure.append(yes, no);
+        item.append(sure);
+      }
     }
     return item;
   }));
@@ -287,23 +326,26 @@ async function poll() {
     status = reply;
     renderStart();
     renderCurrent();
+    if (isBusy() !== tableBusy && rows.length) renderTable();  // row buttons follow the run
   }, (reply) => !reply.busy);
   polling = false;
   if (ended) await refreshRuns();
 }
 
-async function launch(name, argument) {
+async function launch(name, ...args) {
   if (pending) return;
   pending = true;
   $("run-error").textContent = "";
   renderRun();
-  const reply = await call(name, argument);
+  const reply = await call(name, ...args);
   pending = false;
   if (reply.error) {
     $("run-error").textContent = reply.error;
     renderRun();
+    show("run");  // the message is on the Run screen
     return;
   }
+  show("run");
   status = { run_id: reply.run_id, state: "running", busy: true, stage: "", done: 0, total: 0, counts: {}, cost: 0 };
   renderRun();
   window.scrollTo(0, 0);
@@ -420,6 +462,7 @@ function addressCell(value, listed) {
 }
 
 function renderTable() {
+  tableBusy = isBusy();
   const wanted = $("pick-status").value;
   const body = document.createDocumentFragment();
   for (const row of rows) {
@@ -429,8 +472,25 @@ function renderTable() {
       const value = row[column] || "";
       const listed = row.do_not_email && row.do_not_email[column];
       if (listed) tr.append(addressCell(value, listed));
-      else tr.append(el("td", column === "status" ? STATUSES[value] || value : value));
+      else if (column === "note" && row.refresh_error) {
+        const cell = el("td", value);
+        cell.append(el("div", `Refresh failed: ${row.refresh_error}`, "warn"));
+        tr.append(cell);
+      } else tr.append(el("td", column === "status" ? STATUSES[value] || value : value));
     }
+    tr.append(el("td", row.checked_on || ""));
+    const action = el("td");
+    if (row.refreshing) {
+      action.append(el("span", "Refresh waiting", "muted"));
+    } else {
+      const refresh = el("button", "Refresh");
+      refresh.type = "button";
+      refresh.disabled = isBusy() || pending;
+      refresh.setAttribute("aria-label", `Refresh ${row.url}`);
+      refresh.addEventListener("click", () => launch("refresh", Number($("pick-run").value), [row.url]));
+      action.append(refresh);
+    }
+    tr.append(action);
     body.append(tr);
   }
   $("table").querySelector("tbody").replaceChildren(body);

@@ -8,7 +8,14 @@ analysis of the site (by another run) doesn't change what this run shows.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from .db import get_conn
+from .diagnostics import redact
+
+_REASON_LENGTH = 200
+_NO_NEWER = "no newer result"
+_EARLIER_CHECK = "an earlier check"
 
 
 def has_list(run_id: int) -> bool:
@@ -40,7 +47,10 @@ def bind_results(run_id: int) -> int:
     - A site with no pin takes its latest snapshot, if it has one.
     - A site with `refresh_requested_at` takes a newer snapshot analysed at or
       after the request, if there is one, and clears the request and its error.
-      Otherwise it keeps its pin (and the request).
+      Otherwise it keeps its pin. If its row is no longer pending (the crawl
+      failed, or the analysis failed or was skipped) the attempt is over: the
+      request is cleared and `refresh_error` says why. A row still pending (the
+      run was stopped) keeps the request, so Resume finishes it.
     - Any other pinned site never changes.
     """
     changed = 0
@@ -64,6 +74,7 @@ def bind_results(run_id: int) -> int:
                     (site["url"], site["result_id"], site["refresh_requested_at"]),
                 ).fetchone()[0]
                 if newer is None:
+                    _note_refresh_failure(conn, run_id, site["url"])
                     continue
                 conn.execute(
                     """UPDATE run_sites SET result_id = ?, refresh_requested_at = NULL, refresh_error = NULL
@@ -72,6 +83,185 @@ def bind_results(run_id: int) -> int:
                 )
                 changed += 1
     return changed
+
+
+def _note_refresh_failure(conn, run_id: int, url: str) -> None:
+    """A refresh attempt that ended without a newer result: record why, keep the pin."""
+    row = conn.execute(
+        "SELECT crawl_status, crawl_error, analyze_status, analyze_error FROM authors WHERE url = ?", (url,)
+    ).fetchone()
+    if row is None:
+        return
+    if row["crawl_status"] == "failed":
+        reason = row["crawl_error"] or row["analyze_error"]
+    elif row["crawl_status"] == "crawled" and row["analyze_status"] in ("failed", "skipped"):
+        reason = row["analyze_error"] or row["crawl_error"]
+    else:
+        return  # still pending (or nothing to blame): the request stays
+    reason = " ".join(redact(reason).split())[:_REASON_LENGTH] or _NO_NEWER
+    conn.execute(
+        "UPDATE run_sites SET refresh_requested_at = NULL, refresh_error = ? WHERE run_id = ? AND url = ?",
+        (f"{datetime.now():%Y-%m-%d}: {reason}", run_id, url),
+    )
+
+
+def local_date(stamp: str | None) -> str | None:
+    """A stored UTC time ("YYYY-MM-DD HH:MM:SS") as a local date, or None if unreadable."""
+    try:
+        moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    return f"{moment.astimezone():%Y-%m-%d}"
+
+
+def snapshot_dates(run_id: int) -> dict[str, str | None]:
+    """url -> the local date the pinned snapshot was crawled, "age unknown" for a
+    legacy snapshot (or one with no date), None for an unpinned site."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """SELECT rs.url, rs.result_id, s.crawled_at, s.legacy
+               FROM run_sites rs LEFT JOIN site_results s ON s.id = rs.result_id
+               WHERE rs.run_id = ?""", (run_id,)).fetchall()
+    return {r["url"]: (None if r["result_id"] is None
+                       else "age unknown" if r["legacy"] or not local_date(r["crawled_at"])
+                       else local_date(r["crawled_at"])) for r in rows}
+
+
+def refresh_info(run_id: int) -> dict[str, dict]:
+    """url -> {refresh_error, refreshing} for the run's sites."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT url, refresh_requested_at, refresh_error FROM run_sites WHERE run_id = ?", (run_id,)
+        ).fetchall()
+    return {r["url"]: {"refresh_error": r["refresh_error"],
+                       "refreshing": r["refresh_requested_at"] is not None} for r in rows}
+
+
+# ── What state each site is in, and what a new pass queues ────────────────────
+
+STATUSES = ("done", "pending", "failed", "refreshing", "refresh_failed")
+
+_SITE_ROWS = """SELECT rs.url, rs.result_id, rs.refresh_requested_at, rs.refresh_error,
+                       a.crawl_status, a.analyze_status, a.author_emails,
+                       s.author_emails AS s_author, s.rep_emails AS s_rep, s.crawl_note AS s_note
+                FROM run_sites rs
+                JOIN authors a ON a.url = rs.url
+                LEFT JOIN site_results s ON s.id = rs.result_id
+                WHERE rs.run_id = ?
+                ORDER BY rs.position"""
+
+
+def _status_of(r) -> str:
+    if r["result_id"] is not None:
+        if r["refresh_requested_at"] is not None:
+            return "refreshing"
+        return "refresh_failed" if r["refresh_error"] else "done"
+    if r["crawl_status"] == "pending" or (r["crawl_status"] == "crawled" and r["analyze_status"] == "pending"):
+        return "pending"
+    return "failed"
+
+
+def _sub_page_problem(r) -> bool:
+    """A done site with no author or rep address whose snapshot has a crawl note."""
+    return (r["result_id"] is not None and not r["s_author"] and not r["s_rep"]
+            and bool((r["s_note"] or "").strip()))
+
+
+def _is_retryable(r, status: str) -> bool:
+    return status in ("failed", "refresh_failed") or (status == "done" and _sub_page_problem(r))
+
+
+def site_status(run_id: int) -> dict[str, str]:
+    """url -> exactly one of done, pending, failed, refreshing, refresh_failed."""
+    with get_conn() as conn:
+        return {r["url"]: _status_of(r) for r in conn.execute(_SITE_ROWS, (run_id,))}
+
+
+def counts(run_id: int) -> dict[str, int]:
+    """How many sites are in each status, and how many Retry would act on."""
+    result = {"total": 0, "done": 0, "pending": 0, "failed": 0, "refreshing": 0,
+              "refresh_failed": 0, "retryable": 0}
+    with get_conn() as conn:
+        for r in conn.execute(_SITE_ROWS, (run_id,)):
+            status = _status_of(r)
+            result["total"] += 1
+            result[status] += 1
+            result["retryable"] += _is_retryable(r, status)
+    return result
+
+
+def retryable_urls(run_id: int, urls=None) -> list[str]:
+    """The sites Retry would act on, limited to `urls` if given."""
+    wanted = None if urls is None else set(urls)
+    with get_conn() as conn:
+        return [r["url"] for r in conn.execute(_SITE_ROWS, (run_id,))
+                if (wanted is None or r["url"] in wanted) and _is_retryable(r, _status_of(r))]
+
+
+def prepare(run_id: int, action: str, urls=None) -> dict:
+    """Queue what a pass of `action` ("resume", "retry", "refresh") works on.
+
+    Binds first, so a site another run has since analysed is adopted rather
+    than crawled again. Then, in one transaction, puts the sites back to
+    pending. Old error texts stay until a new outcome replaces them. Returns
+    what it queued: {"crawl", "analyze", "refresh", "moved"} counts.
+    """
+    if action not in ("resume", "retry", "refresh"):
+        raise ValueError(f"unknown action {action!r}")
+    queued = {"crawl": 0, "analyze": 0, "refresh": 0, "moved": 0}
+    bind_results(run_id)
+    if action == "resume":
+        return queued
+    wanted = None if urls is None else set(urls)
+    with get_conn() as conn:
+        for r in conn.execute(_SITE_ROWS, (run_id,)).fetchall():
+            url = r["url"]
+            if wanted is not None and url not in wanted:
+                continue
+            status = _status_of(r)
+            pinned = r["result_id"] is not None
+            if action == "refresh" and pinned:
+                conn.execute("UPDATE run_sites SET refresh_requested_at = datetime('now'), refresh_error = NULL "
+                             "WHERE run_id = ? AND url = ?", (run_id, url))
+                conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (url,))
+                queued["refresh"] += 1
+                continue
+            if not _is_retryable(r, status):
+                continue
+            if status == "failed":
+                if r["crawl_status"] == "crawled" and r["analyze_status"] == "failed":
+                    conn.execute("UPDATE authors SET analyze_status = 'pending' WHERE url = ?", (url,))
+                    queued["analyze"] += 1
+                else:  # crawl failed, analysis skipped (too little text), or an old-model row
+                    conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (url,))
+                    queued["crawl"] += 1
+                continue
+            # a pinned site with a sub-page problem or a failed refresh
+            better = conn.execute(
+                """SELECT MAX(id) FROM site_results
+                   WHERE url = ? AND id > ?
+                     AND (COALESCE(author_emails, '') != '' OR COALESCE(rep_emails, '') != ''
+                          OR TRIM(COALESCE(crawl_note, '')) = '')""",
+                (url, r["result_id"])).fetchone()[0]
+            if better is not None:
+                conn.execute("UPDATE run_sites SET result_id = ?, refresh_requested_at = NULL, "
+                             "refresh_error = NULL WHERE run_id = ? AND url = ?", (better, run_id, url))
+                queued["moved"] += 1
+            else:
+                conn.execute("UPDATE run_sites SET refresh_requested_at = datetime('now'), refresh_error = NULL "
+                             "WHERE run_id = ? AND url = ?", (run_id, url))
+                conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (url,))
+                queued["refresh"] += 1
+    return queued
+
+
+def _refresh_note(r) -> str:
+    """For a pinned site whose refresh failed: both dates, never an address."""
+    date, _, reason = (r["refresh_error"] or "").partition(": ")
+    if not reason:  # no date part
+        date, reason = "an earlier date", date
+    shown = _EARLIER_CHECK if r["s_legacy"] else (local_date(r["s_crawled"]) or _EARLIER_CHECK)
+    return redact(f"Refresh on {date} failed ({reason}); showing the result from {shown}")
 
 
 def run_rows(run_id: int) -> list[dict]:
@@ -91,6 +281,7 @@ def run_rows(run_id: int) -> list[dict]:
                       s.check_emails AS s_check, s.contact_links AS s_links,
                       s.page_status AS s_page_status, s.contact_page_url AS s_contact_page,
                       s.email_pages AS s_pages, s.crawl_note AS s_note,
+                      s.crawled_at AS s_crawled, s.legacy AS s_legacy, rs.refresh_error AS refresh_error,
                       q.source_award AS q_award, q.source_url AS q_url, q.url AS q_present,
                       r.batch_id AS run_batch
                FROM run_sites rs
@@ -119,6 +310,8 @@ def run_rows(run_id: int) -> list[dict]:
                 contact_links=r["s_links"], page_status=r["s_page_status"],
                 contact_page_url=r["s_contact_page"], email_pages=r["s_pages"],
             )
+            if r["refresh_error"]:
+                row["crawl_error"] = "; ".join(filter(None, [row["crawl_error"], _refresh_note(r)]))
         if r["q_present"] is not None:
             row["source_award"], row["source_url"] = r["q_award"], r["q_url"]
         elif r["batch_id"] == r["run_batch"]:

@@ -141,3 +141,78 @@ def test_a_history_note_is_shown_in_previous_runs_as_text(ui):
     ui.wait("document.getElementById('runs').textContent.includes('rebuilt from older records')")
     assert note in text(ui, "#runs")
     assert page.locator("#runs b").count() == 0
+
+
+def finish_a_run(ui):
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    ui.choose_list()
+    ui.wait("!document.getElementById('start').disabled")
+    page.click("#start")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    ui.wait("document.querySelectorAll('#runs > li').length === 1")
+
+
+def test_retry_failed_websites_runs_a_pass_and_the_counts_update(ui):
+    page = ui.page
+    ui.sites = "fail"
+    finish_a_run(ui)
+    ui.wait("document.getElementById('runs').textContent.includes('1 failed')")
+    assert text(ui, "#runs .sites-line") == "1 failed"
+    page.wait_for_selector("#runs button:has-text('Retry failed websites (1)')")
+    assert page.locator("#runs button:has-text('Resume')").count() == 0
+    assert page.locator("#runs button:has-text('Refresh all')").count() == 0
+
+    ui.sites = "ok"
+    page.click("#runs button:has-text('Retry failed websites (1)')")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    ui.wait("document.querySelectorAll('#runs button').length > 0 && "
+            "!document.getElementById('runs').textContent.includes('failed')")
+    assert page.locator("#runs .sites-line").count() == 0
+    assert page.locator("#runs button:has-text('Retry failed')").count() == 0
+    page.wait_for_selector("#runs button:has-text('Refresh all…')")
+    assert ui.count("retry") == 1
+
+
+def test_refresh_all_asks_inline_and_cancel_does_nothing(ui):
+    page = ui.page
+    ui.sites = "ok"
+    finish_a_run(ui)
+    page.click("#runs button:has-text('Refresh all…')")
+    page.wait_for_selector("#runs .confirm")
+    assert text(ui, "#runs .confirm").startswith("Fetch all 1 websites again? Claude cost is added to this run.")
+    page.click("#runs .confirm button:has-text('Cancel')")
+    assert page.locator("#runs .confirm").count() == 0
+    page.wait_for_timeout(300)
+    assert ui.count("refresh") == 0 and ui.dialogs == []
+
+    page.click("#runs button:has-text('Refresh all…')")
+    page.click("#runs .confirm button:has-text('Refresh')")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    ui.wait("document.querySelectorAll('#runs button').length > 0")
+    assert ui.count("refresh") == 1
+    assert ui.dialogs == []
+
+
+def test_results_show_when_each_site_was_checked_and_refresh_one(ui):
+    from author_crawler import db
+    page = ui.page
+    ui.sites = "ok"
+    finish_a_run(ui)
+    html = "<img src=x onerror=alert(1)>"
+    with db.get_conn() as c:
+        c.execute("UPDATE run_sites SET refresh_error = ?", (f"2026-03-04: {html}",))
+    page.click(".tab[data-screen=results]")
+    page.wait_for_selector("#table", state="visible")
+    ui.wait("document.querySelectorAll('#table tbody tr').length === 1")
+    checked = page.locator("#table tbody tr td").nth(7).inner_text()
+    assert len(checked) == 10 and checked[4] == "-"       # a date, as text
+    assert "Refresh failed: 2026-03-04: " + html in text(ui, "#table tbody")
+    assert page.locator("#table img").count() == 0
+    page.wait_for_timeout(300)
+    assert ui.dialogs == []
+
+    page.click("#table tbody button:has-text('Refresh')")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    assert ui.count("refresh") == 1
+    assert page.locator("#screen-run").is_visible()
