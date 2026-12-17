@@ -74,6 +74,7 @@ already handed on; old runs need no special care.
   `exported_before` filled from `previously_exported`. They are internal: the runner records
   nothing, and Save reads the database, not these files.
 - The CLI `run` and `export` still record.
+- `export(run_id=…)` itself never records (today it falls back to `record_exported` when no `record` is given); only the CLI paths (`run_id` None) record, as now.
 
 ## 5. Eligibility (`eligibility.py`, new)
 `evaluate(run_id, *, entries, problems, history, exclusions) -> Evaluation`. It is pure: the caller
@@ -201,3 +202,7 @@ protections keep out. The columns and their order are today's `_MAIL_COLUMNS`: a
 - **Schema:** v2 → v3 adds the tables without a backup, and `init_db` twice is a no-op.
 - **CLI:** the existing export tests pass unchanged, and the CLI export still records.
 - **UI harness:** the Results screen shows the effective status after a list change.
+
+## 9. Test infrastructure
+- `tests/conftest.py`'s `_no_dns` fakes only `export.check_domains`. Extend it to fake `mail.check_domains` too, so the cache's lookups never reach DNS (an allowed edit). `cached_problems` must look `check_domains` up in `mail` at call time, so that patch covers it.
+- Existing tests must pass unchanged. If a `results` test of a run with a list expects text the evaluation computes differently, stop and explain it in your report rather than changing the test.
