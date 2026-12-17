@@ -93,6 +93,11 @@ class Harness:
         if on_batch and csv_path:
             on_batch(1)
         self._finish_sites(kwargs.get("run_id"))
+        if self.note and kwargs.get("run_id"):
+            # The results page shows the evaluation's note (PR 2.1), which includes a site's crawl note.
+            with db.get_conn() as conn:
+                conn.execute("UPDATE authors SET crawl_error = ? WHERE url IN "
+                             "(SELECT url FROM run_sites WHERE run_id = ?)", (self.note, kwargs["run_id"]))
         on_stage("export")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", newline="", encoding="utf-8") as f:

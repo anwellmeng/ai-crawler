@@ -10,11 +10,17 @@ os.environ["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:9"
 
 
 @pytest.fixture(autouse=True)
-def _no_dns():
-    """No test looks up a real domain. Every one can take mail unless the test says otherwise."""
-    from author_crawler import export
+def _no_dns(request):
+    """No test looks up a real domain. Every one can take mail unless the test says otherwise.
+    mail.check_domains is faked too (the domain cache calls it), except in test_mail.py, which
+    tests it with a fake resolver."""
+    from author_crawler import export, mail
     with patch.object(export, "check_domains", return_value={}):
-        yield
+        if request.module.__name__.rpartition(".")[2] == "test_mail":
+            yield
+        else:
+            with patch.object(mail, "check_domains", return_value={}):
+                yield
 
 
 @pytest.fixture(autouse=True)

@@ -340,7 +340,7 @@ class RunnerTest(unittest.TestCase):
         r.resume(run_id)
         r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "finished")
-        self.assertEqual(self.recorded(), both)
+        self.assertEqual(self.recorded(), [])  # PR 2.1: a run never records; only an explicit save does
 
     def test_stop_during_export_records_nothing(self):
         self.analyzed_with_addresses()
@@ -373,4 +373,4 @@ class RunnerTest(unittest.TestCase):
             release.set()
             r.join(10)
         self.assertEqual(db.get_run(run_id)["state"], "failed")
-        self.assertEqual(self.recorded(), ["jane@a.example.com"])
+        self.assertEqual(self.recorded(), [])  # PR 2.1: a run never records
