@@ -26,17 +26,19 @@ milestone. The approved plan is in `plan.md` beside this file; the product hando
 - GitHub: push access to `anwellmeng/ai-crawler` confirmed.
 
 ## Decisions taken in planning
-See `plan.md` §1 and §7. Open for the owner: when to run the live trials (recipe check, small
+See `plan.md` §1 and §7. Decided 2026-12-17: legacy `exported` rows count as previously exported, and old runs need no special care (the owner's old results were already handed on). Open for the owner: when to run the live trials (recipe check, small
 paid run from the window, second-Mac trial); confirm "unknown-age results count as outdated".
 
 ## Status
 | PR | State | Notes |
 |---|---|---|
-| 1.1 Window recovery | merged (#16, 2026-12-17) | |
-| 1.2 Schema v2, run membership | PR open | Spec: `specs/pr-1.2.md`. Built in a separate worktree and carried onto `claude/clever-wozniak-1s2tvz` as one commit after #16 merged. |
-| 1.3 Resume / Retry / Refresh | reviewed; waits for 1.2 to merge | `specs/pr-1.3.md`. Kept on the backup branch `claude/app-pr-1.2-wip` (owner's OK; no PR). |
-| 1.4 Pre-run review, reuse age | reviewed; waits for 1.3 to merge | `specs/pr-1.4.md`, on the backup branch. |
-| 2.1–2.3 Review and export | 2.1 being built; 2.2–2.3 specs drafted | Specs on the backup branch. |
+| 1.1 Window recovery | merged as #16 | |
+| 1.2 Schema v2, run membership | in PR #17, waiting for the owner | Spec: `specs/pr-1.2.md`. Built in the worktree `/home/user/ai-crawler-1.2` (local branch `local/pr-1.2`), pushed for safety to `claude/app-pr-1.2-wip` with the owner's OK. Carried onto the main branch as one commit (`b22a1b6`). |
+| 1.3 Resume / Retry / Refresh | in PR #17 (one commit each), waiting for the owner | `specs/pr-1.3.md`. Built on top of 1.2 in the same worktree; commits after `eda8c92` on `claude/app-pr-1.2-wip` are PR 1.3's. |
+| 1.4 Pre-run review, reuse age | in PR #17 (one commit each), waiting for the owner | `specs/pr-1.4.md` (with §3b: the rescan after a stop, a PR 1.2/1.3 gap). Built on top of 1.3 in the same worktree; commits after `df95235` on `claude/app-pr-1.2-wip` are PR 1.4's. |
+| 2.1 Eligibility core, export history | in PR #17 (one commit each), waiting for the owner | `specs/pr-2.1.md`, on the backup branch after `cbad37f`. |
+| 2.2 Results: Websites and Mailing List | in PR #17 (one commit each), waiting for the owner | `specs/pr-2.2.md`, on the backup branch after `a149996`. Accepted deviations: a Note column (a failed refresh shows there); a run with no stored list shows its saved rows and no Mailing List; ticking doesn't re-filter, so a row doesn't vanish under the pointer. |
+| 2.3 Recipient actions and exports | built; being reviewed | `specs/pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
 | Phase 3 | not started | |
 
 ## Changed files (PR 1.1)
@@ -47,6 +49,10 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 2.2 (local, on top of 2.1): 886 passed. View website highlights both sites, Back restores filters and scroll, and Save sends only the ticked addresses: each fails without its fix (Save re-checked by the orchestrator).
+- PR 2.1 (local, on top of 1.4): 876 passed. The reported bug, "runs record nothing", the protections and preview-equals-saved fail without their fixes ("runs record nothing" re-checked by the orchestrator).
+- PR 1.4 (local, on top of 1.3): 828 passed. The 180/181 boundary, "none never crawls outdated", the narrower scope and the three §3b tests fail without their fixes (scope and §3b re-checked by the orchestrator).
+- PR 1.3 (local, on top of 1.2): 786 passed. Retry-visits-failures, skipped-is-recrawled and failed-refresh-keeps-pin tests fail without their fixes.
 - PR 1.2 (local): 755 passed, 238 subtests. The acceptance test (overlapping lists) fails on the PR 1.1 code; so do the exported-before, rescan-work, bind-before-fallback and history-note tests without their fixes.
 - Baseline 702 passed (2026-12-17).
 - PR 1.1: 719 passed, 238 subtests (full suite, about 31 s; `tests/ui` about 18 s).
@@ -56,12 +62,16 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Blockers
 - None. Owner-only checks later: real pywebview window on a Mac, any paid run.
 
-## Owner checks waiting (owner away from the Mac, 2026-12-17)
-Do these together when back at the Mac; none blocks merging #16 on review alone.
+## Owner checks waiting (owner back at the Mac, 2026-12-17)
+- Install the app extra first (`python3 -m pip install -e ".[app]" -c packaging/constraints.txt`): the window failed with `No module named 'webview'` without it.
+- #17: `data/backups/` holds a `pipeline-<time>-before-v2.db`; `PRAGMA user_version` is 2; `status` works (369 authors, seen).
 - #16: wrong key → run ends with Open Settings → save the right key → start again.
-- #16: first start offline → Retry download → back online → retry works.
+- #16: first start offline (`AUTHOR_CRAWLER_HOME=/tmp/ac-test`) → Retry download → back online → retry works.
 
 ## Next steps
-1. PR 1.2 is open from `claude/clever-wozniak-1s2tvz`. After it merges: restart the branch from `main`, carry PR 1.3 over (squashed), push, open its PR; then the same for 1.4 and the Phase 2 PRs.
-2. The full history of 1.3 onwards, with its specs, checkpoints and this file kept current, is on `claude/app-pr-1.2-wip`.
+1. The owner asked (2026-12-17) to merge everything ready and test it together, so PRs 1.3 to 2.2 were
+   added to PR #17 as one commit each. 2.3 is built in the worktree (`94e80bf` on `local/pr-1.2`) and
+   being reviewed.
+2. After the owner merges #17: restart `claude/clever-wozniak-1s2tvz` from `main`, carry PR 2.3 over,
+   push, open its PR. Then Phase 3.
 3. Owner checks above, when the owner is at the Mac.
