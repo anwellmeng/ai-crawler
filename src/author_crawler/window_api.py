@@ -21,10 +21,11 @@ import threading
 from collections import Counter
 from pathlib import Path
 
-from . import db, keychain, suppress
+from . import db, keychain, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
+from .ingest import ListError, read_list
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
 
@@ -182,12 +183,17 @@ def _unmention(row: dict, listed: list[str], entries: set[str]) -> None:
         row["status"] = "check by hand" if row.get("check_emails") else "do not email"
 
 
-def _mark_listed(rows: list[dict], entries: set[str]) -> None:
+def _mark_listed(rows: list[dict], entries: set[str], run_id: int | None = None) -> None:
     """For the screen only: give each row "do_not_email" (column -> the listed
     addresses in it). Ones export left out of the CSV are put back in the column
-    the database has them in; anything else it left out stays out."""
-    with db.get_conn() as conn:
-        stored = conn.execute(f"SELECT url, {', '.join(_EMAIL_COLUMNS)} FROM authors").fetchall()
+    the run's own result has them in (the pinned one, not whatever a later run
+    found); anything else it left out stays out. A run with no stored list (one
+    from before the list was kept) falls back to the site's current row."""
+    if run_id is not None and runstate.has_list(run_id):
+        stored = runstate.run_rows(run_id)
+    else:
+        with db.get_conn() as conn:
+            stored = conn.execute(f"SELECT url, {', '.join(_EMAIL_COLUMNS)} FROM authors").fetchall()
     by_url = {scrub(r["url"], entries): r for r in stored}  # as export wrote the url
     for row in rows:
         values = {c: [a for a in (row.get(c) or "").split("; ") if a] for c in _EMAIL_COLUMNS}
@@ -354,9 +360,13 @@ class Api:
             raise _Refused("Choose a .csv or .xlsx file.")
         if not file.is_file():
             raise _Refused("That file could not be found. Choose it again.")
+        try:
+            plan = read_list(file)  # here, so a list that can't be used creates no run
+        except ListError as exc:
+            raise _Refused(exc.message) from None
         with self._lock:
             self._ready_to_run()
-            run_id = self._run.start(file)
+            run_id = self._run.start(plan, file.name)
             self._watch()
         return {"run_id": run_id}
 
@@ -374,7 +384,7 @@ class Api:
                 raise _Refused("That run no longer exists.")
             if row["state"] not in ("stopped", "failed"):
                 raise _Refused("Only a stopped or failed run can be resumed.")
-            if row["batch_id"] is None:
+            if not runstate.has_list(run_id):
                 raise _Refused("This run stopped before its list was read. Start it again with the file.")
             self._ready_to_run()
             self._run.resume(run_id)
@@ -389,7 +399,8 @@ class Api:
                                        "input_tokens", "output_tokens", "cost")}
             run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
             run["problem"] = self._run_problem(row["id"], row["error"])
-            run["can_resume"] = row["state"] in ("stopped", "failed") and row["batch_id"] is not None
+            run["can_resume"] = row["state"] in ("stopped", "failed") and runstate.has_list(row["id"])
+            run["history_note"] = row["history_note"]
             run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
             runs.append(run)
         return {"runs": runs}
@@ -434,7 +445,7 @@ class Api:
         except ValueError as exc:
             entries, list_error = None, f"Listed addresses are not marked. {exc}"
         if entries:
-            _mark_listed(rows, entries)
+            _mark_listed(rows, entries, run_id)
         return {"run_id": run_id, "rows": rows, "counts": counts, "total": total, "list_error": list_error}
 
     @_safe

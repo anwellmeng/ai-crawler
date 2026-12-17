@@ -27,6 +27,8 @@ from typing import Callable
 
 from . import db
 from .config import OUTPUTS_DIR
+from .ingest import ListPlan
+from .runstate import has_list, has_work
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +67,7 @@ async def run_pipeline(
     ingest_first: bool = True,
     scoped: bool = False,
     batch_id: int | None = None,
+    run_id: int | None = None,
     concurrency: int | None = None,
     all_batches: bool = False,
     out_path: Path | None = None,
@@ -85,6 +88,10 @@ async def run_pipeline(
     batch_id with ingest_first=False to continue a batch. Unscoped (the `run`
     command), a stage works on every pending row, as it always did. record is
     passed to export (see there).
+
+    With run_id (the app, whose run has its list already) the stages work on that
+    run's sites, whatever batch they are stamped with now, the run's results are
+    pinned just before export, and export writes the run's list.
     """
     from .analyze import ABORTED, analyze
     from .crawl import crawl, rescan
@@ -130,6 +137,8 @@ async def run_pipeline(
             return rc
     if batch_id is not None:
         extra["batch_id"] = batch_id
+    if run_id is not None:
+        extra["run_id"] = run_id
     if on_progress:
         extra["on_progress"] = on_progress
 
@@ -150,7 +159,11 @@ async def run_pipeline(
 
     stage("export")
     keep = {"record": record} if record else {}
-    if batch_id is not None:
+    if run_id is not None:
+        from .runstate import bind_results
+        await _in_thread(bind_results, run_id)
+        rc = await _in_thread(export, batch_id=batch_id, run_id=run_id, out_path=out_path, **keep)
+    elif batch_id is not None:
         rc = await _in_thread(export, batch_id=batch_id, out_path=out_path, **keep)
     else:
         rc = await _in_thread(export, all_batches=all_batches, **keep)
@@ -203,17 +216,23 @@ class Run:
     def busy(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
 
-    def start(self, csv_path) -> int:
-        """Begin a run on this CSV. Returns the run's id."""
+    def start(self, source, file_name: str | None = None) -> int:
+        """Begin a run on a list: a ListPlan the caller has read (with the file's
+        name), or the path of a file, which the run reads itself. Returns the
+        run's id."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
-        path = Path(csv_path)
-        run_id = db.create_run(path.name)
-        self._launch(run_id, path, None, path.name, 0, 0)
+        if isinstance(source, ListPlan):
+            name = file_name or source.file_name
+        else:
+            source = Path(source)
+            name = file_name or source.name
+        run_id = db.create_run(name)
+        self._launch(run_id, source, None, name, 0, 0)
         return run_id
 
     def resume(self, run_id: int) -> None:
-        """Continue a stopped or failed run: the pending rows of its batch."""
+        """Continue a stopped or failed run: the pending sites of its list."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
         row = db.get_run(run_id)
@@ -221,7 +240,7 @@ class Run:
             raise ValueError(f"no run {run_id}")
         if row["state"] not in ("stopped", "failed"):
             raise ValueError(f"run {run_id} is {row['state']}; only a stopped or failed run can be resumed")
-        if row["batch_id"] is None:
+        if not has_list(run_id):
             raise ValueError("this run stopped before its list was read; start it again with the file")
         db.update_run(run_id, state="running", ended_at=None, error=None)
         self._launch(run_id, None, row["batch_id"], row["file_name"],
@@ -243,7 +262,7 @@ class Run:
         if thread:
             thread.join(timeout)
 
-    def _launch(self, run_id, csv_path, batch_id, file_name, input_tokens, output_tokens) -> None:
+    def _launch(self, run_id, source, batch_id, file_name, input_tokens, output_tokens) -> None:
         from .analyze import Usage
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -251,7 +270,7 @@ class Run:
             usage = Usage(input_tokens, output_tokens)
             self._state = dict(self._blank(), run_id=run_id, file_name=file_name, state="running")
             loop = asyncio.new_event_loop()
-            task = loop.create_task(self._execute(run_id, csv_path, batch_id, usage))
+            task = loop.create_task(self._execute(run_id, source, batch_id, usage))
             self._loop, self._task = loop, task
             self._thread = threading.Thread(
                 target=self._work, args=(loop, task), name=f"run-{run_id}", daemon=True)
@@ -272,7 +291,9 @@ class Run:
         db.update_run(run_id, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                       cost=usage.cost)
 
-    async def _execute(self, run_id: int, csv_path, batch_id, usage) -> None:
+    async def _execute(self, run_id: int, source, batch_id, usage) -> None:
+        """`source` is the list a new run reads (a ListPlan or a path); None when
+        a run is resumed, whose list is stored already."""
         out_path = OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
         known = {"batch_id": batch_id, "stage": ""}
         db.update_run(run_id, csv_path=str(out_path))
@@ -300,12 +321,27 @@ class Run:
 
         state, error, exported = "finished", None, False
         try:
-            problem = await preflight()
+            rc = 0
+            if source is not None:
+                # Stored in the worker thread, with the batch noted there: a stop
+                # during ingest must not lose the list, or the run could not resume.
+                from . import ingest as ingest_module
+                on_stage("ingest")
+                path = None if isinstance(source, ListPlan) else source
+                rc = await _in_thread(
+                    ingest_module.ingest, path or Path(source.file_name),
+                    plan=source if isinstance(source, ListPlan) else None,
+                    run_id=run_id, on_batch=on_batch)
+                if rc != 0:
+                    state, error = "failed", self._explain(rc, "ingest")
+            # Only a run with work for the browser or the model needs them to be
+            # working: one whose list is done already can still be exported.
+            problem = await preflight() if rc == 0 and has_work(run_id) else None
             if problem:
                 state, error = "failed", problem
-            else:
+            elif rc == 0:
                 rc = await run_pipeline(
-                    csv_path, ingest_first=batch_id is None, scoped=True, batch_id=batch_id,
+                    None, ingest_first=False, scoped=True, batch_id=known["batch_id"], run_id=run_id,
                     concurrency=self.concurrency, out_path=out_path, on_stage=on_stage,
                     on_progress=on_progress, on_batch=on_batch, usage=usage, record=record)
                 exported = known["stage"] == "export"
@@ -319,11 +355,11 @@ class Run:
             state, error = "failed", f"Something went wrong: {exc}"
 
         # A stopped or broken run still gets the CSV of whatever is finished.
-        if not exported and known["batch_id"] is not None:
+        if not exported and has_list(run_id):
             try:
                 from .export import export
-                if await _in_thread(export, batch_id=known["batch_id"], out_path=out_path,
-                                    record=record) != 0:
+                if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
+                                    out_path=out_path, record=record) != 0:
                     # No CSV, also after a stop or another failure: say why.
                     error = " ".join(filter(None, [error, self._list_problem()])) or None
             except asyncio.CancelledError:  # stop() during this export; it has finished
