@@ -25,3 +25,10 @@ test_schema_v2, test_schema_v3; test_recipe.py shipped-recipes test skips librar
 ## Tests
 Full suite: 958 passed. Mutation checks (each fails the named tests): off-site URL, version 2, history sample/state, frozen path, textContent.
 Not checked: a real PyInstaller build.
+
+## Review round 1 (second commit)
+- Edition order: `year` is the outermost loop (bookfest: spring-2026, fall-2026, spring-2025 … fall-2020); no `year` keeps recipe order.
+- `library` is a reserved recipe name: `scrape library` and `discover --name library` (also a derived name, or a target of recipes/library.json) refuse.
+- A recipe file with no manifest entry is listed under its id (no `verified`) with one warning; a manifest entry with no recipe still raises.
+  The repo test that every shipped recipe has an entry stays.
+- Mutation (unlisted recipe raises again) fails test_a_recipe_without_an_entry_is_listed_under_its_id. Suite: 962 passed.

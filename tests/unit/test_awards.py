@@ -75,15 +75,27 @@ class BundledTest(unittest.TestCase):
         edit(manifest, Path(tmp))
         (Path(tmp) / "library.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    def test_a_manifest_missing_an_award_or_with_an_extra_one_raises(self):
+    def test_a_recipe_without_an_entry_is_listed_under_its_id(self):
         with tempfile.TemporaryDirectory() as tmp:
-            self._bundle(tmp, lambda m, d: m["awards"].pop("naiwe"))
-            with self.assertRaisesRegex(AwardError, "no entry for"):
-                awards.library(bundled=Path(tmp))
+            self._bundle(tmp, lambda m, d: (d / "fresh.json").write_text(
+                json.dumps(recipe_dict(urls=[f"{SITE}/x"]) | {"name": "fresh"}), encoding="utf-8"))
+            with self.assertLogs("author_crawler.awards", "WARNING") as logged:
+                found = awards.library(bundled=Path(tmp), local=Path(tmp) / "none")
+            self.assertEqual([a.id for a in found.awards], SIX + ["fresh"])
+            fresh = found.awards[-1]
+            self.assertEqual((fresh.name, fresh.verified, fresh.origin), ("fresh", None, "built in"))
+            self.assertEqual(len([m for m in logged.output if "fresh" in m]), 1)
+
+    def test_an_entry_without_a_recipe_still_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
             self._bundle(tmp, lambda m, d: m["awards"].update(ghost={"name": "Ghost"}))
-            with self.assertRaisesRegex(AwardError, "no recipe for"):
+            with self.assertRaisesRegex(AwardError, "no recipe file"):
                 awards.library(bundled=Path(tmp))
+
+    def test_every_shipped_recipe_has_a_manifest_entry(self):
+        manifest = json.loads((RECIPES_DIR / "library.json").read_text(encoding="utf-8"))
+        shipped = sorted(p.stem for p in RECIPES_DIR.glob("*.json") if p.name != "library.json")
+        self.assertEqual(sorted(manifest["awards"]), shipped)
 
     def test_a_manifest_with_an_unknown_key_or_bad_editions_raises(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -112,12 +124,13 @@ class EditionsTest(unittest.TestCase):
     def test_bookfest_has_fourteen_in_expand_seeds_order(self):
         award = self.by_id["bookfest"]
         self.assertEqual(len(award.editions), 14)
-        self.assertEqual(self.keys("bookfest")[:2], ["spring-2026", "spring-2025"])
+        self.assertEqual(self.keys("bookfest")[:5], ["spring-2026", "fall-2026", "spring-2025", "fall-2025", "spring-2024"])
+        self.assertEqual(self.keys("bookfest")[-1], "fall-2020")
         self.assertEqual(award.editions[0].label, "Spring 2026")
         self.assertEqual(award.editions[0].urls, ("https://www.thebookfest.com/pavillion/books-spring-2026/",))
         self.assertIn("fall-2026", self.keys("bookfest"))
         from author_crawler.scrapers.engine import expand_seeds
-        self.assertEqual([e.urls[0] for e in award.editions], expand_seeds(award.recipe.seeds))
+        self.assertEqual(sorted(e.urls[0] for e in award.editions), sorted(expand_seeds(award.recipe.seeds)))
 
     def test_indie_excellence_is_ordinals(self):
         self.assertEqual(self.keys("indie_excellence"), ["19th", "18th", "17th", "16th", "15th", "14th", "13th"])
@@ -164,8 +177,8 @@ class EditionsTest(unittest.TestCase):
     def test_a_template_award_gets_its_editions_from_the_variables(self):
         award = load_award(award_dict(recipe=recipe_dict(**TEMPLATE)))
         self.assertEqual([e.key for e in award.editions],
-                         ["spring-2025", "spring-2024", "fall-2025", "fall-2024"])
-        self.assertEqual(award.editions[2].label, "Fall 2025")
+                         ["spring-2025", "fall-2025", "spring-2024", "fall-2024"])   # year slowest
+        self.assertEqual(award.editions[1].label, "Fall 2025")
         self.assertEqual(award.edition_urls(["fall-2024"]), [SITE + "/fall-2024"])
 
 

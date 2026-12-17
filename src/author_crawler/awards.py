@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field, replace
@@ -28,6 +29,8 @@ from typing import Any
 from . import config, db
 from .scrapers.recipe import Recipe, RecipeError, load_recipe, recipe_to_dict, var_values
 from .utils import page_key, site
+
+logger = logging.getLogger(__name__)
 
 FORMAT = "author-crawler-award"
 VERSION = 1
@@ -179,9 +182,14 @@ def _template_editions(recipe: Recipe) -> tuple[Edition, ...]:
         count *= abs(var.range[1] - var.range[0]) + 1 if var.range else len(var.values or ())
     if count > MAX_EDITIONS:
         raise _fail("recipe.seeds", f"would make {count} editions; at most {MAX_EDITIONS} are allowed")
-    values = [var_values(var) for _, var in seeds.vars]
+    # `year` varies slowest (newest first reads best); the other variables keep the recipe's order inside it.
+    order = sorted(range(len(seeds.vars)), key=lambda i: seeds.vars[i][0] != "year")
+    values = [var_values(seeds.vars[i][1]) for i in order]
     out = []
-    for combo in itertools.product(*values):
+    for picked in itertools.product(*values):
+        combo = [""] * len(order)
+        for i, value in zip(order, picked):
+            combo[i] = value
         url = seeds.template
         for (name, _), value in zip(seeds.vars, combo):
             url = url.replace("{" + name + "}", value)
@@ -323,10 +331,13 @@ def _builtin_awards(directory: Path) -> list[Award]:
     if not isinstance(entries, dict):
         raise _fail(f"{LIBRARY_FILE}.awards", "must be an object")
     stems = sorted(p.stem for p in directory.glob("*.json") if p.name != LIBRARY_FILE)
-    if sorted(entries) != stems:
-        missing = sorted(set(stems) - set(entries))
-        extra = sorted(set(entries) - set(stems))
-        raise _fail(LIBRARY_FILE, f"does not match the recipe files (no entry for: {missing}; no recipe for: {extra})")
+    extra = sorted(set(entries) - set(stems))
+    if extra:   # an entry without a recipe is a bug in the app
+        raise _fail(LIBRARY_FILE, f"has entries with no recipe file: {extra}")
+    unlisted = sorted(set(stems) - set(entries))   # e.g. a recipe `discover` just wrote: list it, don't fail
+    if unlisted:
+        logger.warning("recipes with no entry in %s, listed under their ids: %s", LIBRARY_FILE, unlisted)
+    entries = {**entries, **{stem: {"name": stem} for stem in unlisted}}
     out = []
     for award_id, entry in entries.items():
         where = f"{LIBRARY_FILE}.awards.{award_id}"
