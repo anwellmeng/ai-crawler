@@ -113,3 +113,28 @@ action reaches.
   - the domain confirmation;
   - the scope messages;
   - every text shown as text.
+
+## 6. Decisions made before the build (orchestrator, 2026-12-17)
+- **Runs with no stored list.** After the v2 rebuild, a run has no list only when it never read
+  one or its CSV was already gone, so `_copy_allowed` has nothing left to copy. Both exports refuse
+  such a run: "This run has no list of websites to export." The page shows no export buttons for
+  it (PR 2.2 already shows no Mailing List). The owner said old runs need no special care.
+- **The preview token.** One preview is kept in memory, as `preview_list` does. A new preview
+  replaces it; a token is used once (a save, a cancel at the dialog or a `changed` reply ends it;
+  `changed` returns a new token). "Stale" means not the current token, or the run became active.
+- **"Differs from the preview"** compares everything the preview returned except the token: the
+  numbers, and the addresses that would be written. Same addresses and same numbers means no
+  question.
+- **List actions are API calls of their own**, so the server enforces the rules too:
+  - `block_addresses(addresses)` adds exact addresses (`suppress.add_do_not_email`);
+  - `block_domain(domain)` adds `@domain` and refuses a domain in `config.FREE_MAIL_DOMAINS`, or
+    one that isn't a plain domain. The page asks first; the server doesn't.
+  - Both refuse, writing nothing, when the list can't be read, with the list's own message.
+  - Settings keeps `add_do_not_email` as it is.
+- **File names.** The mailing list suggests `mailing-list-<run name>.csv`; the report suggests
+  `websites-<run name>.csv`. The run name is the user's name for it, else the file name, else
+  `run-<id>`, made safe: letters, digits, space, `-`, `_` and `.` kept, the rest replaced by `-`,
+  cut to 80 characters.
+- **The app's own folder.** Neither export writes into the app's data folder (as `_save_files`
+  refused before): "Choose a folder outside the app's own data."
+- **Exclude/Undo while a run is active** stay refused, as in PR 2.1 (`_idle_run`).
