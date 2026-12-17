@@ -36,10 +36,8 @@ let picked = new Set(); // the websites chosen under "Choose websites"
 let previewing = 0;    // counts previews, so a late answer for an earlier list is ignored
 let status = null;     // get_status()
 let runs = [];         // list_runs()
-let rows = [];         // the results on screen
 let pending = false;   // a start, resume, retry, refresh or stop is being sent
 let confirming = null; // id of the run whose "Refresh all…" is being confirmed
-let tableBusy = false; // whether the results table was drawn while a run was going
 let polling = false;
 let watchingSetup = false;
 
@@ -336,7 +334,7 @@ async function poll() {
     status = reply;
     renderStart();
     renderCurrent();
-    if (isBusy() !== tableBusy && rows.length) renderTable();  // row buttons follow the run
+    syncRefreshButtons();  // row buttons follow the run
   }, (reply) => !reply.busy);
   polling = false;
   if (ended) await refreshRuns();
@@ -582,96 +580,425 @@ function renderStatusPicker(counts, total) {
   }));
 }
 
-// One address a line; those on the do-not-email list are coloured and say so.
-function addressCell(value, listed) {
+const COLUMN_NAMES = { author_emails: "Author", rep_emails: "Agent or publicist", check_emails: "Check" };
+
+function badge(text, kind) {
+  return el("span", text, "badge" + (kind ? " " + kind : ""));
+}
+
+// One address of a website: where it was found, and what became of it.
+function addressLine(entry) {
+  const line = el("div", undefined, entry.state === "listed" ? "addr dne" : "addr");
+  line.append(el("span", entry.address), badge(COLUMN_NAMES[entry.column] || entry.column));
+  if (entry.state === "eligible") line.append(badge("Can email", "ok"));
+  else if (entry.state === "listed") line.append(badge("On your do-not-email list", "bad"));
+  else if (entry.state === "dead") line.append(badge("Mail domain problem: " + (entry.reason || "can't take mail"), "bad"));
+  else if (entry.state === "unverified") line.append(badge("Check by hand"));
+  if (entry.also_on && entry.also_on.length) line.append(badge("Also on another site", "ok"));
+  if (entry.state === "repeat" && !(entry.also_on && entry.also_on.length)) line.append(badge("Also on another site", "ok"));
+  if (entry.also_on && entry.also_on.length) line.append(el("div", "Also on: " + entry.also_on.join(", "), "muted"));
+  if (entry.page) line.append(el("div", "Found on " + entry.page, "muted"));
+  return line;
+}
+
+function lines(values) {
   const cell = el("td");
-  for (const address of value.split("; ")) {
-    const line = el("div");
-    if (listed.includes(address)) {
-      line.className = "dne";
-      line.append(el("span", address), " ", el("strong", "Do not email"));
-    } else {
-      line.textContent = address;
-    }
-    cell.append(line);
-  }
+  for (const value of values) cell.append(el("div", value));
   return cell;
 }
 
-function renderTable() {
-  tableBusy = isBusy();
-  const wanted = $("pick-status").value;
-  const body = document.createDocumentFragment();
-  for (const row of rows) {
-    if (wanted && row.status !== wanted) continue;
-    const tr = el("tr");
-    for (const column of COLUMNS) {
-      const value = row[column] || "";
-      const listed = row.do_not_email && row.do_not_email[column];
-      if (listed) tr.append(addressCell(value, listed));
-      else if (column === "note" && row.refresh_error) {
-        const cell = el("td", value);
-        cell.append(el("div", `Refresh failed: ${row.refresh_error}`, "warn"));
-        tr.append(cell);
-      } else tr.append(el("td", column === "status" ? STATUSES[value] || value : value));
-    }
-    tr.append(el("td", row.checked_on || ""));
-    const action = el("td");
-    if (row.refreshing) {
-      action.append(el("span", "Refresh waiting", "muted"));
-    } else {
-      const refresh = el("button", "Refresh");
-      refresh.type = "button";
-      refresh.disabled = isBusy() || pending;
-      refresh.setAttribute("aria-label", `Refresh ${row.url}`);
-      refresh.addEventListener("click", () => launch("refresh", Number($("pick-run").value), [row.url]));
-      action.append(refresh);
-    }
-    tr.append(action);
-    body.append(tr);
+function sourceTexts(site) {
+  const list = (site.sources || []).map((s) => [s.source_award, s.source_url].filter(Boolean).join(": "));
+  if (!list.length) list.push([site.source_award, site.source_url].filter(Boolean).join(": "));
+  return list.filter(Boolean);
+}
+
+// ── The two views ──
+// The rows are built once per load. Filtering sets `hidden`; sorting moves the rows.
+
+let rev = null;           // what review() gave (or the older rows, see olderRun)
+let olderRun = false;     // the run has no list of websites: only the rows can be shown
+let loadedRun = null;     // the run the views are built for
+let siteEntries = [];     // { key, site, tr, text, refresh }
+let mailEntries = [];     // { key, rec, tr, box, text }
+const picks = new Map();  // run id -> Map(lowercase address -> ticked), kept while the app is open
+let view = "sites";
+let siteF = { status: "", search: "", sort: { key: "", dir: 1 } };
+let mailF = { type: "", warn: "", sel: "", search: "", sort: { key: "", dir: 1 } };
+let marked = { sites: new Set(), mail: new Set() };   // highlighted by a jump
+let explain = { sites: "", mail: "" };                // what a jump says under the toolbar
+let backStack = [];
+const wrapOf = { sites: "site-wrap", mail: "mail-wrap" };
+
+const lower = (value) => String(value || "").toLowerCase();
+const pickMap = () => picks.get(loadedRun);
+
+function exportedText(rec) {
+  const before = rec.previously_exported;
+  if (!before) return "";
+  if (before.legacy) return `Exported before (old record, ${before.date})`;
+  return `Exported before: ${before.date}` + (before.run_name ? ` (run ${before.run_name})` : "");
+}
+
+function buildSiteRow(site) {
+  const tr = el("tr");
+  tr.append(el("td", site.url), el("td", STATUSES[site.status] || site.status));
+  const addresses = el("td");
+  for (const entry of site.addresses || []) addresses.append(addressLine(entry));
+  tr.append(addresses, lines(site.links ? site.links.split("; ").filter(Boolean) : []), lines(sourceTexts(site)));
+  const note = el("td", site.note || "");
+  if (site.refresh_error) note.append(el("div", `Refresh failed: ${site.refresh_error}`, "warn"));
+  tr.append(note, el("td", site.checked_on || ""));
+  const action = el("td");
+  if (!olderRun) {
+    const emails = el("button", "View emails");
+    emails.type = "button";
+    emails.setAttribute("aria-label", `View emails of ${site.url}`);
+    emails.addEventListener("click", () => jumpToEmails(site));
+    action.append(emails);
   }
-  $("table").querySelector("tbody").replaceChildren(body);
+  let refresh = null;
+  if (site.refreshing) {
+    action.append(el("div", "Refresh waiting", "muted"));
+  } else {
+    refresh = el("button", "Refresh");
+    refresh.type = "button";
+    refresh.setAttribute("aria-label", `Refresh ${site.url}`);
+    refresh.addEventListener("click", () => launch("refresh", Number($("pick-run").value), [site.url]));
+    action.append(refresh);
+  }
+  tr.append(action);
+  const text = lower([site.url, ...(site.addresses || []).map((a) => a.address), ...sourceTexts(site)].join("\n"));
+  return { key: site.url, site, tr, text, refresh };
+}
+
+function buildMailRow(rec, ticked) {
+  const tr = el("tr");
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = ticked;
+  box.setAttribute("aria-label", rec.address);
+  box.addEventListener("change", () => { pickMap().set(lower(rec.address), box.checked); updateCounts(); });
+  const boxCell = el("td");
+  boxCell.append(box);
+  const warnings = el("td");
+  if (rec.publisher_possible) warnings.append(badge("Possible publisher"));
+  if (rec.previously_exported) warnings.append(badge(exportedText(rec)));
+  if (rec.excluded) warnings.append(badge("Excluded from this run"));
+  const count = el("td", String(rec.sites.length));
+  const go = el("button", "View website");
+  go.type = "button";
+  go.setAttribute("aria-label", `View website of ${rec.address}`);
+  go.addEventListener("click", () => jumpToSites(rec));
+  count.append(" ", go);
+  tr.append(boxCell, el("td", rec.address), el("td", rec.type === "author" ? "Author" : "Agent or publicist"),
+            warnings, count);
+  const text = lower([rec.address, ...rec.sites].join("\n"));
+  return { key: lower(rec.address), rec, tr, box, text };
+}
+
+function siteMatches(entry) {
+  return (!siteF.status || entry.site.status === siteF.status) && entry.text.includes(lower(siteF.search).trim());
+}
+
+function mailMatches(entry) {
+  const rec = entry.rec;
+  if (mailF.type && rec.type !== mailF.type) return false;
+  if (mailF.warn === "publisher" && !rec.publisher_possible) return false;
+  if (mailF.warn === "exported" && !rec.previously_exported) return false;
+  if (mailF.warn === "excluded" && !rec.excluded) return false;
+  if (mailF.sel === "on" && !entry.box.checked) return false;
+  if (mailF.sel === "off" && entry.box.checked) return false;
+  return entry.text.includes(lower(mailF.search).trim());
+}
+
+function applyFilters(which) {
+  const entries = which === "sites" ? siteEntries : mailEntries;
+  const matches = which === "sites" ? siteMatches : mailMatches;
+  let hiddenMatches = 0;
+  for (const entry of entries) {
+    const pass = matches(entry);
+    const hit = marked[which].has(entry.key);
+    entry.tr.hidden = !pass && !hit;   // a highlighted row stays; every other row keeps its filter
+    if (!pass && hit) hiddenMatches += 1;
+    entry.tr.classList.toggle("hit", hit);
+  }
+  const note = [explain[which]];
+  if (hiddenMatches) {
+    note.push(hiddenMatches === 1 ? "Showing 1 match your filters hide."
+      : `Showing ${hiddenMatches} matches your filters hide.`);
+  }
+  $(which === "sites" ? "site-note" : "mail-note").textContent = note.filter(Boolean).join(" ");
+  updateCounts();
+}
+
+function updateCounts() {
+  const shownSites = siteEntries.filter((e) => !e.tr.hidden).length;
+  $("site-line").textContent = `${shownSites} of ${siteEntries.length} shown, ${siteEntries.length - shownSites} hidden by filters`;
+  const ticked = mailEntries.filter((e) => e.box.checked).length;
+  const shownMail = mailEntries.filter((e) => !e.tr.hidden).length;
+  $("mail-line").textContent = `${ticked} selected of ${mailEntries.length}, ${mailEntries.length - shownMail} hidden by filters`;
+  $("view-sites").textContent = `Websites (${siteEntries.length})`;
+  $("view-mail").textContent = `Mailing List (${ticked} selected of ${mailEntries.length})`;
+}
+
+const SORTS = {
+  sites: {
+    url: (e) => e.site.url, status: (e) => STATUSES[e.site.status] || e.site.status,
+    checked: (e) => e.site.checked_on || "\uffff",
+  },
+  mail: { address: (e) => lower(e.rec.address), type: (e) => e.rec.type, count: (e) => e.rec.sites.length },
+};
+
+function applySort(which) {
+  const entries = which === "sites" ? siteEntries : mailEntries;
+  const state = (which === "sites" ? siteF : mailF).sort;
+  const getter = SORTS[which][state.key];
+  const order = getter ? [...entries].sort((a, b) => {
+    const x = getter(a), y = getter(b);
+    const result = typeof x === "number" ? x - y : String(x).localeCompare(String(y));
+    return result * state.dir;
+  }) : entries;
+  const body = $(which === "sites" ? "table" : "mail-table").querySelector("tbody");
+  body.append(...order.map((e) => e.tr));  // moves the rows, builds nothing
+  const head = $(which === "sites" ? "table" : "mail-table").querySelectorAll("th");
+  for (const th of head) {
+    const button = th.querySelector(".sort");
+    if (!button) continue;
+    th.setAttribute("aria-sort", button.dataset.key === state.key ? (state.dir > 0 ? "ascending" : "descending") : "none");
+  }
+}
+
+function clickSort(which, key) {
+  const state = (which === "sites" ? siteF : mailF).sort;
+  if (state.key === key) state.dir = -state.dir;
+  else { state.key = key; state.dir = 1; }
+  applySort(which);
+}
+
+function syncControls() {
+  $("pick-status").value = siteF.status;
+  $("site-search").value = siteF.search;
+  $("mail-type").value = mailF.type;
+  $("mail-warn").value = mailF.warn;
+  $("mail-sel").value = mailF.sel;
+  $("mail-search").value = mailF.search;
+}
+
+function showView(which) {
+  view = which;
+  $("sites-view").hidden = which !== "sites";
+  $("mail-view").hidden = which !== "mail";
+  $("view-sites").setAttribute("aria-pressed", String(which === "sites"));
+  $("view-mail").setAttribute("aria-pressed", String(which === "mail"));
+  $("back").hidden = !backStack.length;
+}
+
+function scrollToFirst(which) {
+  const first = (which === "sites" ? siteEntries : mailEntries).find((e) => marked[which].has(e.key) && !e.tr.hidden);
+  const wrap = $(wrapOf[which]);
+  if (!first) return;
+  wrap.scrollTop = Math.max(0, first.tr.offsetTop - 40);
+}
+
+function snapshot() {
+  return {
+    view, siteF: { ...siteF, sort: { ...siteF.sort } }, mailF: { ...mailF, sort: { ...mailF.sort } },
+    marked: { sites: new Set(marked.sites), mail: new Set(marked.mail) }, explain: { ...explain },
+    scroll: { sites: $("site-wrap").scrollTop, mail: $("mail-wrap").scrollTop },
+  };
+}
+
+function restore(frame) {
+  siteF = frame.siteF;
+  mailF = frame.mailF;
+  marked = frame.marked;
+  explain = frame.explain;
+  syncControls();
+  showView(frame.view);
+  applySort("sites");
+  applySort("mail");
+  applyFilters("sites");
+  applyFilters("mail");
+  $("site-wrap").scrollTop = frame.scroll.sites;
+  $("mail-wrap").scrollTop = frame.scroll.mail;
+}
+
+function jump(to, keys, why) {
+  backStack.push(snapshot());
+  marked = { sites: new Set(), mail: new Set() };
+  explain = { sites: "", mail: "" };
+  marked[to] = new Set(keys);
+  explain[to] = why;
+  showView(to);
+  applyFilters(to);
+  scrollToFirst(to);
+}
+
+function jumpToSites(rec) {
+  jump("sites", rec.sites, "");
+}
+
+const COUNT_WORDS = {
+  listed: ["is", "are", "on your do-not-email list"],
+  dead: ["has", "have", "a mail domain that can't take mail"],
+  unverified: ["needs", "need", "checking by hand"],
+  repeat: ["is", "are", "listed on another site"],
+};
+
+function whyNone(site) {
+  const found = site.addresses || [];
+  if (!found.length) return "No address was found on this website.";
+  const parts = [];
+  for (const state of Object.keys(COUNT_WORDS)) {
+    const n = found.filter((a) => a.state === state).length;
+    if (!n) continue;
+    const [one, many, text] = COUNT_WORDS[state];
+    parts.push(`${n} ${n === 1 ? one : many} ${text}`);
+  }
+  return "No address from this website can be emailed: " + (parts.join(", ") || "none is eligible") + ".";
+}
+
+function jumpToEmails(site) {
+  const keys = mailEntries.filter((e) => e.rec.sites.includes(site.url)).map((e) => e.key);
+  jump("mail", keys, keys.length ? "" : whyNone(site));
+}
+
+function back() {
+  const frame = backStack.pop();
+  if (frame) restore(frame);
+}
+
+function clearState() {
+  siteF = { status: "", search: "", sort: { key: "", dir: 1 } };
+  mailF = { type: "", warn: "", sel: "", search: "", sort: { key: "", dir: 1 } };
+  backStack = [];
+  marked = { sites: new Set(), mail: new Set() };
+  explain = { sites: "", mail: "" };
+  view = "sites";
+}
+
+function buildViews(sites, recipients) {
+  const map = pickMap();
+  const next = new Map();
+  siteEntries = sites.map(buildSiteRow);
+  mailEntries = recipients.map((rec) => {
+    const key = lower(rec.address);
+    const ticked = map.has(key) ? map.get(key) : Boolean(rec.selected_by_default);
+    next.set(key, ticked);
+    return buildMailRow(rec, ticked);
+  });
+  picks.set(loadedRun, next);
+  $("table").querySelector("tbody").replaceChildren(...siteEntries.map((e) => e.tr));
+  $("mail-table").querySelector("tbody").replaceChildren(...mailEntries.map((e) => e.tr));
+}
+
+function renderViews(counts, total) {
+  renderStatusPicker(counts, total);
+  if (siteF.status && !counts[siteF.status]) siteF.status = "";
+  syncControls();
+  showView(view);
+  applySort("sites");
+  applySort("mail");
+  applyFilters("sites");
+  applyFilters("mail");
+  $("table").hidden = false;
+  $("views").hidden = false;
+}
+
+function syncRefreshButtons() {
+  for (const entry of siteEntries) {
+    if (entry.refresh) entry.refresh.disabled = isBusy() || pending;
+  }
+}
+
+// A run from before lists were kept: its saved rows are all there is.
+function sitesFromRows(rows) {
+  return rows.map((row) => {
+    const addresses = [];
+    for (const column of ["author_emails", "rep_emails", "check_emails"]) {
+      for (const address of (row[column] || "").split("; ").filter(Boolean)) {
+        const listed = (row.do_not_email && row.do_not_email[column] || []).includes(address);
+        addresses.push({ address, column, state: listed ? "listed" : "", reason: null, page: null, also_on: [] });
+      }
+    }
+    return { url: row.url, status: row.status, note: row.note, links: row.contact_links, sources: [],
+             source_award: row.source_award, source_url: row.source_url, checked_on: row.checked_on,
+             refresh_error: row.refresh_error, refreshing: row.refreshing, addresses };
+  });
 }
 
 let asked = 0;
 
-async function openResults(runId) {
+async function openResults(runId, keepPlace) {
   const mine = ++asked;
-  rows = [];
-  $("table").hidden = true;
+  $("views").hidden = true;
   $("save").disabled = true;
-  renderStatusPicker({}, 0);
   $("results-message").className = "muted";
   $("results-list-error").textContent = "";
   if (!runId) {
     $("results-message").textContent = "There are no results yet. Finish a run first.";
     return;
   }
+  const same = String(loadedRun) === String(runId);
+  if (!keepPlace || !same) clearState();
+  else { backStack = []; marked = { sites: new Set(), mail: new Set() }; explain = { sites: "", mail: "" }; }
+  loadedRun = String(runId);
+  if (!picks.has(loadedRun)) picks.set(loadedRun, new Map());
   $("results-message").textContent = "Loading…";
-  const reply = await call("results", Number(runId));
+  const reply = await call("review", Number(runId));
   if (mine !== asked) return;  // another run was picked meanwhile
   if (reply.error) {
     $("results-message").className = "error";
     $("results-message").textContent = reply.error;
+    // A run from before lists were kept has no review: show its saved rows.
+    const old = await call("results", Number(runId));
+    if (mine !== asked || old.error) return;
+    olderRun = true;
+    rev = { websites: sitesFromRows(old.rows), recipients: [] };
+    buildViews(rev.websites, []);
+    renderViews(old.counts, old.total);
+    $("results-message").className = "muted";
+    $("results-message").textContent = "This run is from an older version: only its saved list can be shown, and Save writes it as it was.";
+    $("results-list-error").textContent = old.list_error || "";
+    $("save").disabled = false;
     return;
   }
-  rows = reply.rows;
+  olderRun = false;
+  rev = reply;
   $("results-list-error").textContent = reply.list_error || "";
-  renderStatusPicker(reply.counts, reply.total);
-  renderTable();
-  $("table").hidden = false;
-  $("save").disabled = false;
-  $("results-message").textContent = "Save CSV saves every website, plus a mailing list beside it.";
+  buildViews(reply.websites, reply.recipients);
+  const counts = reply.counts && reply.counts.websites ? reply.counts.websites : {};
+  renderViews(counts, reply.websites.length);
+  $("save").disabled = Boolean(reply.list_error);
+  $("results-message").textContent = reply.list_error ? "" : "Save writes the ticked addresses to a mailing list, and every website to a report.";
+}
+
+function savedMessage(reply) {
+  let text = `Saved ${reply.csv_path} and the mailing list ${reply.mail_list_path}`;
+  if (!olderRun && reply.written !== undefined) text += ` (${reply.written} ${reply.written === 1 ? "address" : "addresses"}).`;
+  const dropped = reply.dropped || {};
+  const parts = [];
+  if (dropped.listed) parts.push(`${dropped.listed} on your do-not-email list`);
+  if (dropped.dead) parts.push(`${dropped.dead} because their mail domain can't take mail`);
+  if (parts.length) text += ` ${(dropped.listed || 0) + (dropped.dead || 0)} left out at the last check: ${parts.join(", ")}.`;
+  if (reply.history_pending) text += " The export will be recorded when the app next starts.";
+  return text;
 }
 
 async function save() {
   $("save").disabled = true;
-  const reply = await call("save_results", Number($("pick-run").value));
+  const runId = Number($("pick-run").value);
+  const selection = olderRun ? null : mailEntries.filter((e) => e.box.checked).map((e) => e.rec.address);
+  const reply = await call("save_results", runId, null, selection);
   $("save").disabled = false;
   $("results-message").className = reply.error ? "error" : "muted";
   if (reply.error) $("results-message").textContent = reply.error;
   else if (reply.saved) {
-    $("results-message").textContent = `Saved ${reply.csv_path} and the mailing list ${reply.mail_list_path}`;
+    const message = savedMessage(reply);
+    if (!olderRun) await openResults(runId, true);  // "Exported before" shows at once
+    $("results-message").className = "muted";
+    $("results-message").textContent = message;
   }
 }
 
@@ -881,7 +1208,28 @@ $("list-none").addEventListener("click", () => { selected.clear(); anchor = null
 $("list-remove").addEventListener("click", askRemove);
 $("list-yes").addEventListener("click", removeSelected);
 $("list-no").addEventListener("click", () => { $("list-confirm").hidden = true; });
-$("pick-status").addEventListener("change", renderTable);
+$("pick-status").addEventListener("change", () => { siteF.status = $("pick-status").value; applyFilters("sites"); });
+$("site-search").addEventListener("input", () => { siteF.search = $("site-search").value; applyFilters("sites"); });
+$("mail-type").addEventListener("change", () => { mailF.type = $("mail-type").value; applyFilters("mail"); });
+$("mail-warn").addEventListener("change", () => { mailF.warn = $("mail-warn").value; applyFilters("mail"); });
+$("mail-sel").addEventListener("change", () => { mailF.sel = $("mail-sel").value; applyFilters("mail"); });
+$("mail-search").addEventListener("input", () => { mailF.search = $("mail-search").value; applyFilters("mail"); });
+$("view-sites").addEventListener("click", () => { showView("sites"); });
+$("view-mail").addEventListener("click", () => { showView("mail"); });
+$("back").addEventListener("click", back);
+function setShown(on) {
+  for (const entry of mailEntries) {
+    if (entry.tr.hidden) continue;
+    entry.box.checked = on;
+    pickMap().set(entry.key, on);
+  }
+  updateCounts();
+}
+$("mail-all").addEventListener("click", () => setShown(true));
+$("mail-none").addEventListener("click", () => setShown(false));
+for (const button of document.querySelectorAll("th .sort")) {
+  button.addEventListener("click", () => clickSort(button.closest("table").id === "table" ? "sites" : "mail", button.dataset.key));
+}
 $("save").addEventListener("click", save);
 $("key-form").addEventListener("submit", (event) => {
   event.preventDefault();
