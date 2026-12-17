@@ -18,13 +18,15 @@ import logging
 import re
 import threading
 import uuid
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from . import awards, config, db
-from .utils import site
+from .utils import page_key, site
 
 logger = logging.getLogger(__name__)
 
+SAMPLE_SIZE = 5       # pages a discovery sample, and a correction check's sample, carry into each step
 NAME_MAX = 80
 KEPT_LINES = 50
 SAMPLE_ROWS = 20
@@ -41,6 +43,7 @@ STEP_WORDS = {
     "chrome": "Links it ignored because they repeat on every page",
     "claude": "What was labelled for it",
     "verify": "A trial run on a sample",
+    "correction": "Your corrections",
 }
 UNSETTLED_WORDS = {
     "extract": "It could not tell which link on these pages is the author's own website.",
@@ -192,12 +195,13 @@ class Discoverer:
         self._task: asyncio.Task | None = None
         self._future: asyncio.Future | None = None
         self._state = self._blank()
-        self._pending: dict | None = None    # what Approve saves: {token, award_id, name, recipe, url, tokens}
+        self._pending: dict | None = None    # what Approve saves: {token, award_id, name, recipe, url, tokens, ...}
+        self._labels: dict[str, dict] = {}   # the session's labels: page_key -> {page, value}; the newest answer wins
 
     @staticmethod
     def _blank() -> dict:
         return {"state": "idle", "url": None, "name": None, "award_id": None, "use_claude": False,
-                "progress": [], "question": None, "notice": "", "result": None, "problem": None,
+                "progress": [], "question": None, "notice": "", "result": None, "problem": None, "check": None,
                 "cost": {"input_tokens": 0, "output_tokens": 0, "usd": 0.0}, "token": None}
 
     def snapshot(self) -> dict:
@@ -220,6 +224,7 @@ class Discoverer:
                 return
             self._state = self._blank()
             self._pending = None
+            self._labels = {}
 
     @property
     def pending(self) -> dict | None:
@@ -244,6 +249,7 @@ class Discoverer:
             if self._thread and self._thread.is_alive():
                 raise DiscoverError("Another award is being added already.")
             self._pending = None
+            self._labels = {}
             self._future = None
             self._state = dict(self._blank(), state="running", url=url, name=title, award_id=award_id,
                                use_claude=bool(use_claude))
@@ -282,6 +288,11 @@ class Discoverer:
             value = self._check(question, answer)
             self._state["question"] = None     # answered once
             self._future = None
+            if question["kind"] == "extract":   # the user's answer (also a confirmed proposal) is a label
+                for entry in question["pages"]:
+                    index = value[entry["page"]]
+                    self._labels[page_key(entry["page"])] = {
+                        "page": entry["page"], "value": entry["links"][index]["url"] if index >= 0 else None}
         loop.call_soon_threadsafe(self._resolve, future, value)
 
     @staticmethod
@@ -306,6 +317,62 @@ class Discoverer:
             return {page: index(picks.get(page, -1), size) for page, size in sizes.items()}
         value = answer.get("index") if isinstance(answer, dict) else None
         return index(value, len(question["links"]))
+
+    def check(self, token: str, labels) -> None:
+        """Check the user's corrections: derive the author rule again from every label of the session and try
+        it on a sample (a job in the same one-job slot). Every label is validated first, and one bad label
+        refuses the whole call. At the end the result has a new token and the old one is refused."""
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                raise DiscoverError("Another job is running already.")
+            pending = self._pending
+            if not pending or pending["token"] != str(token):
+                raise DiscoverError("That result is no longer current. Start the correction from the latest result.")
+            merged = self._validated(pending, labels, self._labels)
+            before = {k: dict(v) for k, v in self._labels.items()}
+            self._labels = merged
+            self._future = None
+            self._state.update(state="running", progress=[], question=None, notice="", problem=None, check=None)
+            loop = asyncio.new_event_loop()
+            task = loop.create_task(self._execute_check(pending, before))
+            self._loop, self._task = loop, task
+            self._thread = threading.Thread(target=self._work, args=(loop, task), name="discover-check", daemon=True)
+            self._thread.start()
+
+    @staticmethod
+    def _validated(pending: dict, labels, session: dict) -> dict:
+        """The session's labels with `labels` merged in, after every one is checked against the candidates the
+        user was shown for that page (matched by page_key). Nothing is changed if any label is bad."""
+        if not isinstance(labels, dict) or not labels:
+            raise DiscoverError("Choose the author's website on at least one page first.")
+        known = {page_key(p["page"]): p for p in pending.get("pages", [])}
+        many = pending.get("per_page") == "many"
+        merged = {k: dict(v) for k, v in session.items()}
+        for page, value in labels.items():
+            entry = known.get(page_key(str(page))) if isinstance(page, str) else None
+            if entry is None:
+                raise DiscoverError("That page is not part of this result.")
+            links = {page_key(l["url"]): l["url"] for l in entry["links"]}
+            if many:
+                if not isinstance(value, dict) or not value or not all(isinstance(ok, bool) for ok in value.values()):
+                    raise DiscoverError("Mark each link of a listing as an author website or not.")
+                if any(page_key(str(u)) not in links for u in value):
+                    raise DiscoverError("One of the links is not on that page's list.")
+                value = {links[page_key(u)]: ok for u, ok in value.items()}
+            elif value is not None:
+                if not isinstance(value, str) or page_key(value) not in links:
+                    raise DiscoverError("That link is not one of the links offered for the page.")
+                value = links[page_key(value)]
+            merged[page_key(entry["page"])] = {"page": entry["page"], "value": value}
+        # Rows the user left unchanged are approved, so they are labels too, whether or not the caller sent them.
+        for entry in pending.get("pages", []):
+            key = page_key(entry["page"])
+            if many:
+                shown = {l["url"]: True for l in entry["links"]}
+                merged[key] = {"page": entry["page"], "value": {**shown, **(merged.get(key) or {}).get("value", {})}}
+            elif key not in merged and entry["current"]:
+                merged[key] = {"page": entry["page"], "value": entry["current"]}
+        return merged
 
     # the job's side (the job's own thread)
 
@@ -373,15 +440,93 @@ class Discoverer:
         if result is not None and discovery.recipe is not None:
             token = uuid.uuid4().hex
             self._pending = {"token": token, "award_id": award_id, "name": title, "recipe": discovery.recipe,
-                             "url": url, "tokens": tokens, "usd": cost["usd"], "ready": result["recipe_ready"]}
-            token = token if result["recipe_ready"] else None
+                             "url": url, "tokens": tokens, "usd": cost["usd"], "ready": result["recipe_ready"],
+                             "pages": discovery.pages, "findings": list(discovery.findings),
+                             "per_page": (discovery.recipe.get("extract") or {}).get("per_page"),
+                             "pairs": list(discovery.sample.pairs or discovery.sample.rows) if discovery.sample else []}
+            result["labels_used"] = len(self._labels)
         self._set(state=final, result=result, problem=error, cost=cost, token=token, question=None)
+
+
+    async def _execute_check(self, pending: dict, before: dict) -> None:
+        from .scrapers import discover as dsc
+        fetchers, relabel, error = {}, None, None
+        labels = {e["page"]: e["value"] for e in self._labels.values()}
+        try:
+            fetchers = dsc.make_fetchers(None)
+            relabel = await dsc.relabel(pending["recipe"], labels, fetchers, sample=SAMPLE_SIZE,
+                                        progress=self._progress)
+        except asyncio.CancelledError:
+            self._labels = before        # Stop keeps the earlier result, token and labels
+            self._set(state="finished", notice="Stopped. Your earlier result is kept.", question=None)
+            return
+        except Exception:
+            logger.exception("A correction check failed")
+            error = "Something went wrong while checking. The details are in the log file."
+        finally:
+            for fetcher in fetchers.values():
+                try:
+                    await fetcher.close()
+                except BaseException:
+                    logger.debug("closing a fetcher failed", exc_info=True)
+        if relabel is None or relabel.recipe is None:
+            check = {"reason": error or relabel.reason, "conflicts": relabel.conflicts if relabel else [],
+                     "unchecked": relabel.unchecked if relabel else [], "warnings": [],
+                     "labels_used": len(self._labels)}
+            self._set(state="finished", check=check, problem=None)
+            return
+        from .scrapers.discover import Finding
+        found = Finding("correction", f"the author link is selected by {relabel.rule}",
+                        f"checked on {relabel.positives + relabel.negatives} labelled pages "
+                        f"({relabel.positives} with the author's website, {relabel.negatives} with none)",
+                        relabel.confidence)
+        findings = list(pending["findings"]) + [found]
+        many = pending.get("per_page") == "many"
+        pairs = list(relabel.sample.pairs or relabel.sample.rows)
+        view = SimpleNamespace(findings=findings, sample=relabel.sample, unsettled=[], llm=[], llm_error="",
+                               recipe=relabel.recipe, pages=relabel.pages)
+        result = summarize(view, {
+            "recipe_ready": relabel.ready, "rule": relabel.rule, "confidence": relabel.confidence,
+            "changes": compute_changes(pending["pairs"], pairs, many), "conflicts": relabel.conflicts,
+            "unchecked": relabel.unchecked, "warnings": relabel.warnings, "labels_used": len(self._labels),
+            "reason": "" if relabel.ready else (
+                "The revised sample does not agree with your choices." if relabel.conflicts
+                else "The revised sample found no author websites.")})
+        token = uuid.uuid4().hex     # the old token is refused from now on
+        self._pending = dict(pending, token=token, recipe=relabel.recipe, ready=relabel.ready, pages=relabel.pages,
+                             findings=findings, pairs=pairs)
+        self._set(state="finished", result=result, token=token, check=None, problem=None)
+
+
+def compute_changes(before: list, after: list, many: bool) -> list[dict]:
+    """How a revised sample differs from the previous one, page by page: new, changed (old -> new author),
+    removed or unchanged. For a listing recipe (many authors a page) a row is its (page, author) pair."""
+    if many:
+        old = {(page_key(p), page_key(a)): (p, a) for a, p in before}
+        new = {(page_key(p), page_key(a)): (p, a) for a, p in after}
+        out = [{"page": new[k][0], "status": "unchanged" if k in old else "new", "old": None, "new": new[k][1]} for k in new]
+        out += [{"page": v[0], "status": "removed", "old": v[1], "new": None} for k, v in old.items() if k not in new]
+        return out
+    old = {page_key(p): (p, a) for a, p in before}
+    new = {page_key(p): (p, a) for a, p in after}
+    out = []
+    for key, (page, author) in new.items():
+        if key not in old:
+            out.append({"page": page, "status": "new", "old": None, "new": author})
+        elif page_key(old[key][1]) != page_key(author):
+            out.append({"page": page, "status": "changed", "old": old[key][1], "new": author})
+        else:
+            out.append({"page": page, "status": "unchanged", "old": old[key][1], "new": author})
+    out += [{"page": page, "status": "removed", "old": author, "new": None}
+            for key, (page, author) in old.items() if key not in new]
+    return out
 
 
 # ── The result ────────────────────────────────────────────────────────────────
 
-def summarize(discovery) -> dict:
-    """What the window shows of a finished discovery, in plain words. Holds no recipe."""
+def summarize(discovery, extra: dict | None = None) -> dict:
+    """What the window shows of a finished discovery or correction check, in plain words. Holds no recipe."""
+    from .scrapers.discover import _describe_rule
     findings = [{"step": STEP_WORDS.get(f.step, f.step), "choice": f.choice, "evidence": f.evidence,
                  "confidence": f.confidence} for f in discovery.findings]
     sample = discovery.sample
@@ -389,8 +534,17 @@ def summarize(discovery) -> dict:
     unsettled = [{"step": u.step, "message": UNSETTLED_WORDS.get(u.step, u.question),
                   "detail": u.question if u.step in ("fetch", "recipe", "budget") else ""}
                  for u in discovery.unsettled]
-    return {
+    recipe = discovery.recipe or {}
+    rule = recipe.get("extract", {}).get("rule")
+    rule = rule[0] if isinstance(rule, list) and rule else rule
+    out = {
         "findings": findings,
+        "per_page": recipe.get("extract", {}).get("per_page"),
+        "rule": _describe_rule(rule) if isinstance(rule, dict) else "",
+        "confidence": "", "changes": [], "conflicts": [], "unchecked": [], "warnings": [], "reason": "",
+        "labels_used": 0,
+        "pages": [{"page": p["page"], "title": p["title"], "current": p["current"], "links": list(p["links"])}
+                  for p in (getattr(discovery, "pages", None) or [])[:30]],
         "sample": {
             "rows": rows, "total": len(sample.rows) if sample else 0,
             "pages_fetched": sample.pages_fetched if sample else 0,
@@ -405,6 +559,8 @@ def summarize(discovery) -> dict:
         "claude_error": discovery.llm_error,
         "recipe_ready": discovery.recipe is not None and sample is not None and len(sample.rows) > 0,
     }
+    out.update(extra or {})
+    return out
 
 
 def save_discovered(pending: dict | None, token: str) -> awards.Award:
