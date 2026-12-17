@@ -104,7 +104,7 @@ class Collector:
     @staticmethod
     def _blank() -> dict:
         return {"state": "idle", "award_id": None, "award_name": None, "sample": False, "current": None,
-                "editions": [], "progress": "", "error": None, "pairs": [], "job": None}
+                "editions": [], "progress": "", "problem": None, "pairs": [], "job": None}
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -212,7 +212,7 @@ class Collector:
         except Exception:
             logger.exception("Collection of %s failed", award.id)
             final = "failed"
-            self._set(error=BROKEN)
+            self._set(problem=BROKEN)   # not "error": a top-level error means the call failed
         self._set(state=final, current=None)
 
     @staticmethod

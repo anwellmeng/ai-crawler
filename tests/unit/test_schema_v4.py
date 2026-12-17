@@ -27,10 +27,10 @@ class SchemaV4Test(unittest.TestCase):
         with db.get_conn() as conn:
             return conn.execute("PRAGMA user_version").fetchone()[0]
 
-    def test_a_new_database_is_v4(self):
+    def test_a_new_database_is_current(self):
         db.init_db()
-        self.assertEqual(self.version(), 4)
-        self.assertEqual(db.SCHEMA_VERSION, 4)
+        self.assertEqual(self.version(), 5)
+        self.assertEqual(db.SCHEMA_VERSION, 5)
         self.assertLessEqual(V4_TABLES, self.tables())
 
     def test_v3_database_gets_the_tables_without_a_backup_and_keeps_its_data(self):
@@ -44,7 +44,7 @@ class SchemaV4Test(unittest.TestCase):
         self.assertFalse(V4_TABLES & self.tables())
         db.init_db()
         self.assertLessEqual(V4_TABLES, self.tables())
-        self.assertEqual(self.version(), 4)
+        self.assertEqual(self.version(), 5)
         self.assertFalse((self.tmp / "backups").exists())
         with db.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM authors").fetchone()[0], 1)
@@ -61,7 +61,7 @@ class SchemaV4Test(unittest.TestCase):
             row = conn.execute("SELECT * FROM collection_sites").fetchone()
             self.assertEqual(row["source_url"], "")
             self.assertEqual(conn.execute("SELECT sample FROM collections").fetchone()[0], 0)
-        self.assertEqual(self.version(), 4)
+        self.assertEqual(self.version(), 5)
 
     def test_collection_sites_key_is_collection_url_and_source(self):
         import sqlite3

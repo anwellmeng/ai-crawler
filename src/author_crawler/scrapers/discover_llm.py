@@ -193,6 +193,7 @@ class LLMAsker:
         self.client = client
         self.model = model or DISCOVER_LLM_MODEL
         self.calls = 0
+        self.usage: list[dict] = []    # {input_tokens, output_tokens} of every reply, used or not
 
     async def close(self) -> None:
         await self.client.close()
@@ -219,7 +220,18 @@ class LLMAsker:
             if isinstance(exc, analyze._SPEND_LIMIT) or exc.status_code in analyze._FATAL_STATUS:
                 raise AskAborted(f"HTTP {exc.status_code}: {exc}") from exc
             raise
+        self._record_usage(message)
         return analyze._reply_text(message)
+
+    def _record_usage(self, message) -> None:
+        usage = getattr(message, "usage", None)
+        self.usage.append({"input_tokens": int(getattr(usage, "input_tokens", 0) or 0),
+                           "output_tokens": int(getattr(usage, "output_tokens", 0) or 0)})
+
+    @property
+    def tokens(self) -> tuple[int, int]:
+        """(input, output) tokens of all the replies so far."""
+        return (sum(u["input_tokens"] for u in self.usage), sum(u["output_tokens"] for u in self.usage))
 
     @staticmethod
     def _no_answer(exc: Exception) -> str:

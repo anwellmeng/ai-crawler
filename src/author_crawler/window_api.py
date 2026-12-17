@@ -22,11 +22,12 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import awards, collect, db, eligibility, history, keychain, mail, planning, runstate, suppress
+from . import awards, collect, db, discovering, eligibility, history, keychain, mail, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
 from .ingest import ListError, plan_from_collections, read_list
+from . import config
 from .config import FREE_MAIL_DOMAINS, OUTPUTS_DIR
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
@@ -48,6 +49,8 @@ BROWSER_FAILED = "The browser the app uses could not start. Quit the app, open i
 GENERIC = "Something went wrong. The details are in the log file."
 BUSY = "A run is in progress. Stop it or wait for it to finish first."
 COLLECTING = "A collection is in progress. Stop it or wait for it to finish first."
+RUN_BUSY_ADD = "A run is in progress. Stop it or wait for it to finish before adding an award."
+DISCOVERING = "An award is being added. Stop it or wait for it to finish first."
 RUN_BUSY_COLLECT = "A run is in progress. Stop it or wait for it to finish before collecting."
 
 # Sentences from runner.py and export.py that are already fit to show.
@@ -183,6 +186,7 @@ class Api:
         self._awake = awake
         self._run = Run()
         self._collector = collect.Collector()
+        self._discoverer = discovering.Discoverer()
         self._lock = threading.Lock()  # start, resume and key changes, one at a time
         self._setup_lock = threading.Lock()
         self._setup = {"browser": "installing", "percent": None, "problem": None}
@@ -240,16 +244,18 @@ class Api:
             self._set_setup(browser="ready", percent=None, problem=None)
 
     def _is_busy(self) -> bool:
-        return self._run.busy or self._collector.busy
+        return self._run.busy or self._collector.busy or self._discoverer.busy
 
     def _shutdown(self, timeout: float = 60.0) -> bool:
         """Before quitting: stop any run and wait for its CSV. False if it is
         still going after `timeout` seconds (the next start marks it stopped)."""
         self._run.stop()
         self._collector.stop()
+        self._discoverer.stop()
         self._run.join(timeout)
         self._collector.join(timeout)
-        return not (self._run.busy or self._collector.busy)
+        self._discoverer.join(timeout)
+        return not (self._run.busy or self._collector.busy or self._discoverer.busy)
 
     # ── Startup state ─────────────────────────────────────────────────────────
 
@@ -296,6 +302,8 @@ class Api:
             raise _Refused(BUSY)
         if self._collector.busy:
             raise _Refused(COLLECTING)
+        if self._discoverer.busy:
+            raise _Refused(DISCOVERING)
         _load_env_file()
         if not keychain.apply_key():
             raise _Refused(MISSING_KEY)
@@ -526,6 +534,7 @@ class Api:
             "last_collected": latest["collected_at"] if latest else None,
             "last_yield": latest["sites"] if latest else None,
             "last_collection": last,   # {date, sites, ids}: what Review again previews
+            "discovered_from": None, "discovery_cost": None,   # for an award made in the window
         }
 
     @_safe
@@ -538,8 +547,11 @@ class Api:
             if group["reviewable"] and not group["sample"]:
                 newest.setdefault(group["award_id"], {"date": group["date"], "sites": group["sites"],
                                                       "ids": group["reviewable"]})
-        return {"awards": [self._award_dict(a, collected.get(a.id, {}), newest.get(a.id)) for a in found.awards],
-                "problems": [dict(p) for p in found.problems]}
+        meta = discovering.award_meta([a.id for a in found.awards])
+        listed = [self._award_dict(a, collected.get(a.id, {}), newest.get(a.id)) for a in found.awards]
+        for item in listed:
+            item.update(meta.get(item["id"], {}))
+        return {"awards": listed, "problems": [dict(p) for p in found.problems]}
 
     # ── Collecting ────────────────────────────────────────────────────────────
 
@@ -562,6 +574,8 @@ class Api:
                 raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
             if self._run.busy:
                 raise _Refused(RUN_BUSY_COLLECT)
+            if self._discoverer.busy:
+                raise _Refused(DISCOVERING)
             if not isinstance(editions, (list, tuple)) or not all(isinstance(k, str) for k in editions):
                 raise _Refused("Choose editions from the list.")
             try:
@@ -599,6 +613,89 @@ class Api:
             raise _Refused("The start pages could not be saved. The details are in the log file.") from None
         again = self._award(saved.id)
         return {"award": self._award_dict(again, awards.history([again.id]).get(again.id, {}), None)}
+
+    # ── Adding an award ───────────────────────────────────────────────────────
+
+    @_safe
+    def get_discovery_options(self) -> dict:
+        """What the Add panel needs: whether Claude can be allowed, and what a question costs."""
+        _load_env_file()
+        return {"key_set": bool(self.get_key().get("set")), "questions": config.DISCOVER_QUESTIONS,
+                "per_question": discovering.question_cost()}
+
+    @_safe
+    def start_discovery(self, name: str, url: str, use_claude: bool = False) -> dict:
+        """Work out how to read the winners page at `url`. Needs the app's browser to be ready, and a key
+        only when Claude is allowed to help. Saves nothing: Approve does."""
+        from .scrapers import discover_llm
+        with self._lock:
+            with self._setup_lock:
+                setup = dict(self._setup)
+            if setup["browser"] != "ready":
+                problem = setup["problem"]
+                raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
+            if self._run.busy:
+                raise _Refused(RUN_BUSY_ADD)
+            if self._collector.busy:
+                raise _Refused(COLLECTING)
+            if use_claude:
+                _load_env_file()
+                if not keychain.apply_key():
+                    raise _Refused(MISSING_KEY)
+            try:
+                award_id = self._discoverer.start(url, name, bool(use_claude), claude_factory=discover_llm.make_asker)
+            except discovering.DiscoverError as exc:
+                raise _Refused(str(exc)) from None
+            threading.Thread(target=self._keep_awake_for_discovery, name="keep-awake", daemon=True).start()
+        return {"started": True, "award_id": award_id}
+
+    def _keep_awake_for_discovery(self) -> None:
+        with self._awake():
+            self._discoverer.join()
+
+    @_safe
+    def get_discovery(self) -> dict:
+        state = self._discoverer.snapshot()
+        state["busy"] = self._discoverer.busy
+        return state
+
+    @_safe
+    def answer_discovery(self, question_id: str, answer) -> dict:
+        try:
+            self._discoverer.answer(question_id, answer)
+        except discovering.DiscoverError as exc:
+            raise _Refused(str(exc)) from None
+        return {}
+
+    @_safe
+    def stop_discovery(self) -> dict:
+        self._discoverer.stop()
+        return {"state": self._discoverer.snapshot()["state"]}
+
+    @_safe
+    def save_discovered(self, token: str) -> dict:
+        """Approve: save the discovered award. Only a result with a working sample can be saved."""
+        with self._lock:
+            if self._discoverer.busy:
+                raise _Refused(DISCOVERING)
+            try:
+                saved = discovering.save_discovered(self._discoverer.pending, str(token))
+            except discovering.DiscoverError as exc:
+                raise _Refused(str(exc)) from None
+            except OSError:
+                logger.exception("Could not save the new award")
+                raise _Refused("The award could not be saved. The details are in the log file.") from None
+            self._discoverer.reset()
+        return {"saved": True, "award_id": saved.id}
+
+    @_safe
+    def discard_discovery(self) -> dict:
+        """Forget a finished (or stopped, or failed) discovery. Saves nothing."""
+        with self._lock:
+            if self._discoverer.busy:
+                raise _Refused(DISCOVERING)
+            self._discoverer.reset()
+        return {}
 
     @_safe
     def list_collections(self, award_id: str | None = None) -> dict:
