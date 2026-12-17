@@ -22,11 +22,12 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import db, history, keychain, planning, runstate, suppress
+from . import db, eligibility, history, keychain, mail, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
 from .ingest import ListError, read_list
+from .config import OUTPUTS_DIR
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
 
@@ -514,7 +515,7 @@ class Api:
             active = self._is_active(row["id"]) or row["state"] in ("running", "stopping")
             csv_missing = not row["csv_path"] or not Path(row["csv_path"]).is_file()
             run["counts_detail"] = have
-            # A stopped run can always be resumed: it still has to record what it exported.
+            # A stopped run can always be resumed (it has pending sites, or at least a final export to write).
             run["can_resume"] = listed and (row["state"] == "stopped" or (
                 row["state"] == "failed" and (have["pending"] + have["refreshing"] > 0 or csv_missing)))
             run["can_retry"] = (listed and not active and row["state"] in ("finished", "stopped", "failed")
@@ -551,9 +552,22 @@ class Api:
             raise _Refused("This run has no results file.")
         return Path(row["csv_path"])
 
+    def _idle_run(self, run_id: int):
+        """The run's row, refused while it is going or if there is none."""
+        state = self._run.snapshot()
+        if state["run_id"] == run_id and state["state"] in ("running", "stopping"):
+            raise _Refused("This run is still going. Its results are ready when it ends.")
+        row = db.get_run(run_id)
+        if row is None:
+            raise _Refused("That run no longer exists.")
+        return row
+
     @_safe
     def results(self, run_id: int, status: str | None = None) -> dict:
         run_id = int(run_id)
+        self._idle_run(run_id)
+        if runstate.has_list(run_id):
+            return self._results_from_list(run_id, status)
         with self._csv_of(run_id).open(newline="", encoding="utf-8") as f:
             rows = list(csv.DictReader(f))
         counts = dict(Counter(r["status"] for r in rows))
@@ -570,6 +584,93 @@ class Api:
         self._add_site_facts(rows, run_id, entries or set())
         return {"run_id": run_id, "rows": rows, "counts": counts, "total": total, "list_error": list_error}
 
+    def _results_from_list(self, run_id: int, status: str | None) -> dict:
+        """A run with a stored list: the rows are the evaluation's, so a site's status here
+        is the status the saved report gives it."""
+        list_error = None
+        try:
+            entries = load_do_not_email() or set()
+        except ValueError as exc:
+            entries, list_error = set(), f"Listed addresses are not marked. {exc}"
+        evaluation = eligibility.load(run_id, entries=entries)
+        rows = []
+        for site in evaluation.websites:
+            columns = {c: [a for a in (site[c] or "").split("; ") if a] for c in _EMAIL_COLUMNS}
+            marked: dict[str, list[str]] = {}
+            for entry in site["addresses"]:  # listed addresses are shown, marked, on screen only
+                if entry["state"] == "listed":
+                    columns[entry["column"]].append(entry["address"])
+                    marked.setdefault(entry["column"], []).append(entry["address"])
+            row = {"url": site["url"], "status": site["status"],
+                   **{c: "; ".join(v) for c, v in columns.items()},
+                   "contact_links": site["links"], "note": site["note"],
+                   "source_award": site["source_award"], "source_url": site["source_url"]}
+            for name in ("url", "contact_links", "note", "source_award", "source_url"):
+                row[name] = scrub(row[name], entries)
+            row.update(do_not_email=marked, checked_on=site["checked_on"],
+                       refresh_error=site["refresh_error"], refreshing=site["refreshing"])
+            rows.append(row)
+        total = len(rows)
+        if status:
+            rows = [r for r in rows if r["status"] == status]
+        return {"run_id": run_id, "rows": rows, "counts": evaluation.counts["websites"], "total": total,
+                "list_error": list_error, "recipient_counts": evaluation.counts["recipients"]}
+
+    @_safe
+    def review(self, run_id: int) -> dict:
+        """What the review views show: every site with its addresses, every recipient who can be
+        emailed, the counts, and when the mail domains were last checked."""
+        run_id = int(run_id)
+        self._idle_run(run_id)
+        if not runstate.has_list(run_id):
+            raise _Refused("This run has no list of websites to review.")
+        try:
+            entries = load_do_not_email() or set()
+        except ValueError as exc:
+            # Without the list the statuses could be wrong (a listed address would look fine).
+            return {"websites": [], "recipients": [], "counts": {}, "checked_domains_at": None,
+                    "list_error": f"Nothing can be reviewed. {exc}"}
+        evaluation = eligibility.load(run_id, entries=entries)
+        domains = {a.rpartition("@")[2].lower() for p in evaluation.recipients for a in [p["address"]]}
+        return {"websites": evaluation.websites, "recipients": evaluation.recipients,
+                "counts": evaluation.counts, "list_error": None,
+                "checked_domains_at": mail.checked_at(domains)}
+
+    @staticmethod
+    def _addresses_arg(addresses) -> list[str]:
+        if not isinstance(addresses, (list, tuple)):
+            raise _Refused("No addresses were given.")
+        return sorted({a.strip().lower() for a in addresses if isinstance(a, str) and "@" in a})
+
+    def _change_exclusions(self, run_id, addresses, add: bool) -> dict:
+        run_id = int(run_id)
+        self._idle_run(run_id)
+        chosen = self._addresses_arg(addresses)
+        with db.get_conn() as conn:
+            if add:
+                conn.executemany("INSERT OR IGNORE INTO run_exclusions (run_id, address) VALUES (?, ?)",
+                                 [(run_id, a) for a in chosen])
+            else:
+                conn.executemany("DELETE FROM run_exclusions WHERE run_id = ? AND address = ?",
+                                 [(run_id, a) for a in chosen])
+        reply: dict = {"run_id": run_id, "changed": len(chosen), "counts": None, "list_error": None}
+        if runstate.has_list(run_id):
+            try:
+                reply["counts"] = eligibility.load(run_id).counts
+            except ValueError as exc:  # saved, but the numbers can't be shown
+                reply["list_error"] = f"Nothing can be reviewed. {exc}"
+        return reply
+
+    @_safe
+    def exclude(self, run_id: int, addresses: list) -> dict:
+        """Leave these addresses out of this run's mailing list by default. Lasts."""
+        return self._change_exclusions(run_id, addresses, True)
+
+    @_safe
+    def include(self, run_id: int, addresses: list) -> dict:
+        """Undo exclude."""
+        return self._change_exclusions(run_id, addresses, False)
+
     @staticmethod
     def _add_site_facts(rows: list[dict], run_id: int, entries: set[str]) -> None:
         """checked_on, refresh_error and refreshing for each row, from the run's own
@@ -585,17 +686,109 @@ class Api:
             row["refreshing"] = bool(facts.get("refreshing"))
 
     @_safe
-    def save_results(self, run_id: int, dest_path: str | None = None) -> dict:
-        source = self._csv_of(int(run_id))
-        if not _mail_list(source).is_file():
-            raise _Refused("This run has no mailing list to save.")
-        chosen = dest_path or _first(self._pick_save(f"contacts-{int(run_id)}.csv"))
+    def save_results(self, run_id: int, dest_path: str | None = None, selection: list | None = None) -> dict:
+        """Write the website report and the mailing list. For a run with a stored list both come
+        from one evaluation of the database as it is now (and record the export); `selection`
+        names the addresses to mail (None: the default selection). A run from before lists were
+        kept copies its older files, which can't take a selection."""
+        run_id = int(run_id)
+        row = self._idle_run(run_id)
+        if selection is not None and not isinstance(selection, (list, tuple)):
+            raise _Refused("The selection must be a list of addresses.")
+        if not runstate.has_list(run_id):
+            if selection is not None:
+                raise _Refused("This run has no list of websites, so a selection can't be saved.")
+            return self._save_files(run_id, dest_path)
+        chosen = dest_path or _first(self._pick_save(f"contacts-{run_id}.csv"))
         if not chosen:
             return {"saved": False}
         dest = Path(chosen)
         if dest.suffix.lower() != ".csv":
             dest = dest.with_name(dest.name + ".csv")
-        mail = _mail_list(dest)
+        mail_path = _mail_list(dest)
+        own = {(Path(row["csv_path"]).parent if row["csv_path"] else OUTPUTS_DIR / "runs").resolve()}
+        if dest.parent.resolve() in own:
+            raise _Refused("Choose a folder outside the app's own data.")
+        try:
+            entries = load_do_not_email() or set()  # as it is now
+        except ValueError as exc:
+            raise _Refused(f"Nothing was saved. {exc}") from None
+
+        preview = eligibility.load(run_id, entries=entries)
+        wanted = ([p["address"] for p in eligibility.chosen(preview)] if selection is None
+                  else sorted({str(a).strip() for a in selection if isinstance(a, str) and a.strip()}))
+        domains = {a.rpartition("@")[2].lower() for p in eligibility.chosen(preview, wanted) for a in [p["address"]]}
+        final = eligibility.load(run_id, recheck_domains=domains, entries=entries)  # the files come from this
+        mail_rows = eligibility.mailing_rows(final, wanted)
+        written = {r[0].lower() for r in mail_rows}
+        dropped = {"dead": 0, "listed": 0}
+        for name in wanted:
+            if name.lower() not in written:
+                states = final.states(name)
+                for reason in dropped:
+                    if reason in states:
+                        dropped[reason] += 1
+                        break
+
+        def clean(cells):
+            return [scrub(c, entries) for c in cells]
+
+        recipients = [(r[0], r[1], r[3]) for r in mail_rows]
+        report = [clean(c) for c in eligibility.report_rows(final)]
+        mail_cells = [clean(c) for c in mail_rows]
+        self._write_and_record(run_id, dest, mail_path, report, mail_cells, recipients)
+        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path),
+                "written": len(mail_rows), "dropped": dropped}
+
+    @staticmethod
+    def _write_and_record(run_id, dest: Path, mail_path: Path, report, mail_cells, recipients) -> None:
+        """Both files through temp files, then the export is recorded: begin, replace both, finish.
+        Nothing is recorded unless both files are in place."""
+        from .export import _COLUMNS, _MAIL_COLUMNS
+
+        temps = [dest.with_name(dest.name + ".tmp"), mail_path.with_name(mail_path.name + ".tmp")]
+        event = None
+        try:
+            for path, header, lines in ((temps[0], _COLUMNS, report), (temps[1], _MAIL_COLUMNS, mail_cells)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("w", newline="", encoding="utf-8") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(header)
+                    writer.writerows(lines)
+            try:
+                event = history.begin_export(run_id, mail_path, recipients)
+            except Exception:
+                logger.exception("Could not record the export of run %s", run_id)
+                raise _Refused("Nothing was saved: the app could not record which addresses were exported. "
+                               "The details are in the log file.") from None
+            # An older list at this path must not survive a failed save.
+            mail_path.unlink(missing_ok=True)
+            os.replace(temps[0], dest)
+            os.replace(temps[1], mail_path)
+            history.finish_export(event)
+            event = None
+        except OSError:
+            logger.exception("Could not save results to %s", dest)
+            raise _Refused("The files could not be saved there. Close them if they are open, "
+                           "or choose another folder.") from None
+        finally:
+            if event is not None:
+                history.drop_export(event)
+            for path in temps:
+                path.unlink(missing_ok=True)
+
+    def _save_files(self, run_id: int, dest_path: str | None) -> dict:
+        """A run with no stored list: copy its two files, without listed addresses."""
+        source = self._csv_of(run_id)
+        if not _mail_list(source).is_file():
+            raise _Refused("This run has no mailing list to save.")
+        chosen = dest_path or _first(self._pick_save(f"contacts-{run_id}.csv"))
+        if not chosen:
+            return {"saved": False}
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".csv":
+            dest = dest.with_name(dest.name + ".csv")
+        mail_path = _mail_list(dest)
         if dest.parent.resolve() == source.parent.resolve():
             raise _Refused("Choose a folder outside the app's own data.")
         try:
@@ -604,14 +797,14 @@ class Api:
             raise _Refused(f"Nothing was saved. {exc}") from None
         try:
             # First, so a failed save can't leave an older list to be sent.
-            mail.unlink(missing_ok=True)
+            mail_path.unlink(missing_ok=True)
             _copy_allowed(source, dest, entries)
-            _copy_allowed(_mail_list(source), mail, entries)
+            _copy_allowed(_mail_list(source), mail_path, entries)
         except OSError:
             logger.exception("Could not save results to %s", dest)
             raise _Refused("The files could not be saved there. Close them if they are open, "
                            "or choose another folder.") from None
-        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail)}
+        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path)}
 
     # ── Do-not-email list ─────────────────────────────────────────────────────
     # Allowed during a run: the file is replaced whole, and export reads it at the end.

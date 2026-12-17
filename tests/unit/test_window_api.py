@@ -189,6 +189,10 @@ class TestRuns(Base):
             while not self.gate.is_set():
                 await runner.asyncio.sleep(0.01)
             on_stage("export")
+            # This fake writes the run's CSV by hand, as a run from before lists were kept had it:
+            # so the run has no stored list and results/save_results read the files (PR 2.1).
+            with db.get_conn() as c:
+                c.execute("DELETE FROM run_sites WHERE run_id = ?", (kwargs["run_id"],))
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(
                 "url,status,author_emails,rep_emails,check_emails,note\n"

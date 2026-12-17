@@ -9,7 +9,7 @@ its own event loop, so a window can start, watch, stop and resume it.
 Finished sites are saved the moment they finish. Stopping cancels what is in
 flight; resuming does the pending rows of that batch again from the start of
 the pipeline and never reads the CSV a second time. A stopped run still writes
-its CSV and mailing list, but records none of the addresses as exported.
+its CSV and mailing list. A run records nothing as exported; only an explicit save does (history.py).
 """
 
 from __future__ import annotations
@@ -264,8 +264,7 @@ class Run:
         have = counts(run_id)
         if action == "resume":
             csv_path = row["csv_path"]
-            # A stopped run always has the recording of its exported addresses
-            # left, so it can always be resumed; a failed one only if it has sites left.
+            # A stopped run can always be resumed; a failed one only if it has sites left.
             if (row["state"] == "failed" and have["pending"] + have["refreshing"] == 0
                     and not has_work(run_id) and csv_path and Path(csv_path).is_file()):
                 raise ValueError("every website in this run has finished; there is nothing to resume")
