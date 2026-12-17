@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from . import db
+from .config import LLM_PRICE_INPUT, LLM_PRICE_OUTPUT
 from .ingest import ListPlan, stored_urls
 from .runstate import local_date
 
@@ -93,3 +94,44 @@ def classify(plan: ListPlan, reuse_days: int, today: date | None = None) -> Revi
             review.sites.append(site)
             review.counts[site.kind] += 1
     return review
+
+
+# ── The cost estimate ─────────────────────────────────────────────────────────
+
+ESTIMATE_SNAPSHOTS = 500   # the latest snapshots with tokens that the estimate looks at
+ESTIMATE_MINIMUM = 20      # fewer than this and there is no estimate
+
+
+def _percentile(ordered: list[float], p: float) -> float:
+    """The p-th percentile (0-100) of a sorted list, by linear interpolation."""
+    position = (len(ordered) - 1) * p / 100
+    below = int(position)
+    above = min(below + 1, len(ordered) - 1)
+    return ordered[below] + (ordered[above] - ordered[below]) * (position - below)
+
+
+def estimate(review: Review, refresh) -> dict:
+    """What Claude would cost for this review: {sites, low, high, per_site}. `refresh` is "all",
+    "none" or the urls of the outdated sites to fetch again; reused sites cost nothing.
+    per_site is the median cost of the last 500 analyses that recorded tokens, low and high
+    are sites times the 25th and 75th percentile (low_each and high_each are one site's); with fewer than 20 analyses all three are None."""
+    if refresh == "all":
+        again = len(review.outdated())
+    elif isinstance(refresh, (list, tuple, set)):
+        chosen = set(refresh)
+        again = sum(1 for s in review.outdated() if s.url in chosen)
+    else:
+        again = 0
+    sites = review.counts.get("new", 0) + review.counts.get("retry", 0) + again
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT input_tokens, output_tokens FROM site_results "
+            "WHERE input_tokens IS NOT NULL AND output_tokens IS NOT NULL ORDER BY id DESC LIMIT ?",
+            (ESTIMATE_SNAPSHOTS,)).fetchall()
+    if len(rows) < ESTIMATE_MINIMUM:
+        return {"sites": sites, "low": None, "high": None, "per_site": None, "low_each": None, "high_each": None}
+    costs = sorted((r["input_tokens"] * LLM_PRICE_INPUT + r["output_tokens"] * LLM_PRICE_OUTPUT) / 1_000_000
+                   for r in rows)
+    low_each, high_each = _percentile(costs, 25), _percentile(costs, 75)   # the page needs these to recompute
+    return {"sites": sites, "per_site": _percentile(costs, 50), "low": sites * low_each, "high": sites * high_each,
+            "low_each": low_each, "high_each": high_each}

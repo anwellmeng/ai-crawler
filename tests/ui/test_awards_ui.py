@@ -72,7 +72,8 @@ def test_editions_expand_to_the_full_list(ui):
     assert items == [f"{y}: never collected" for y in ("2022", "2023", "2024", "2025")]
     page_turner.locator("button", has_text="Editions").click()
     assert page_turner.locator("ul.editions").is_hidden()
-    assert ui.page.locator("#award-list > li").nth(1).locator("button").count() == 0   # an input award has none
+    # an input award has no editions to expand (only Collect… for its start pages)
+    assert ui.page.locator("#award-list > li").nth(1).locator("button").all_inner_texts() == ["Collect…"]
 
 
 def test_an_award_name_holding_html_shows_as_text(ui):

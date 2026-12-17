@@ -40,13 +40,19 @@
         <span id="file-name" class="muted">No list chosen</span>
       </div>
       <div id="review" class="review" hidden>
+        <p id="review-from"></p>
         <p id="review-summary"></p>
+        <p id="review-estimate" class="muted"></p>
         <div id="review-problems" hidden>
           <p id="review-unusable" class="warn"></p>
           <ul id="review-lines" class="problems"></ul>
           <p id="review-more" class="muted"></p>
         </div>
         <p id="review-skipped" class="muted"></p>
+        <div class="row">
+          <button type="button" id="export-urls">Export website URLs…</button>
+          <span id="export-urls-message" class="muted" role="status"></span>
+        </div>
         <div id="review-older" hidden>
           <p id="review-older-line"></p>
           <div class="row" role="group" aria-label="What to do with the older results">
@@ -71,6 +77,20 @@
       <ul id="award-list" class="awards"></ul>
       <ul id="award-problems" class="problems"></ul>
       <p class="muted">Collecting from an award comes in the next update.</p>
+    </div>
+
+    <div class="card" id="collection" hidden>
+      <h2 id="collection-title"></h2>
+      <p id="collection-progress" class="muted"></p>
+      <ul id="collection-editions" class="editions-state"></ul>
+      <p id="collection-summary"></p>
+      <p id="collection-error" class="error" role="alert"></p>
+      <ul id="collection-pairs" class="problems"></ul>
+      <div class="row">
+        <button type="button" id="collection-stop">Stop</button>
+        <button type="button" id="collection-review" class="primary" hidden>Review websites</button>
+        <button type="button" id="collection-export" hidden>Export website URLs…</button>
+      </div>
     </div>
 
     <div class="card" id="current" hidden>

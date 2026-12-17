@@ -168,6 +168,7 @@ const FALLBACK_SETUP_PROBLEM = {
 function renderStart() {
   let why = "";
   if (isBusy()) why = "A run is in progress.";
+  else if (collectionBusy()) why = "A collection is in progress.";
   else if (!setup || !setup.ready) why = "Waiting for the app to finish getting ready.";
   else if (!key || !key.set) why = "Add your API key in Settings first.";
   else if (!file) why = "Choose a list first.";
@@ -179,6 +180,27 @@ function renderStart() {
   $("cancel-review").disabled = pending;
   $("start-why").textContent = why;
   $("choose").disabled = isBusy();
+  for (const button of document.querySelectorAll(".collect-open, .review-again")) {
+    button.disabled = isBusy() || collectionBusy();
+  }
+  renderEstimate();
+}
+
+function money2(x) {
+  return "$" + x.toFixed(2);
+}
+
+// The estimate follows the choice about older results: the page adds those sites itself.
+function renderEstimate() {
+  const line = $("review-estimate");
+  if (!review || !review.estimate) { line.textContent = ""; return; }
+  const e = review.estimate;
+  if (e.per_site === null) { line.textContent = "No estimate yet"; return; }
+  const extra = older === "all" ? review.outdated.length : older === "some" ? picked.size : 0;
+  const n = e.sites + extra;
+  line.textContent = n === 0
+    ? "No website needs Claude, so no cost."
+    : `About ${money2(n * e.low_each)}\u2013${money2(n * e.high_each)} for ${plural(n, "website", "websites")} (estimate; the run shows the actual cost).`;
 }
 
 function renderCurrent() {
@@ -338,7 +360,10 @@ async function poll() {
   }, (reply) => !reply.busy);
   polling = false;
   if (ended) await refreshRuns();
-  if (ended && file && !review && !isBusy()) await previewFile(file);
+  if (ended && file && !review && !isBusy() && !collectionBusy()) {
+    if (collectionIds) await previewCollection(collectionIds);
+    else await previewFile(file);
+  }
 }
 
 async function launch(name, ...args) {
@@ -371,6 +396,7 @@ function plural(n, one, many) {
 
 function clearReview() {
   file = null;
+  collectionIds = null;
   review = null;
   older = null;
   picked = new Set();
@@ -420,6 +446,14 @@ function renderReview() {
   $("review").hidden = !review;
   if (!review) return;
   $("review-summary").textContent = summaryLine(review);
+  $("export-urls-message").textContent = "";
+  if (review.source) {
+    const parts = review.source.editions.map((e) =>
+      `${e.label} (${e.state}, ${plural(e.sites || 0, "website", "websites")}${e.failed_pages ? `, ${plural(e.failed_pages, "page", "pages")} not read` : ""})`);
+    $("review-from").textContent = `From: ${review.source.award}: ${parts.join("; ")}`;
+  } else {
+    $("review-from").textContent = "";
+  }
   const lines = $("review-lines");
   lines.replaceChildren();
   $("review-problems").hidden = review.unusable_total === 0;
@@ -468,6 +502,7 @@ async function chooseFile() {
   if (reply.error) $("run-error").textContent = reply.error;
   else if (reply.path) {
     file = reply.path;
+    collectionIds = null;
     $("file-name").textContent = reply.name;
     await previewFile(file);
     return;
@@ -525,6 +560,7 @@ function retryBridge() {
   $("bridge-lost").hidden = true;
   watchSetup();
   poll();
+  if (collectionBusy()) pollCollection();
   refreshRuns();
 }
 
@@ -1301,10 +1337,30 @@ async function addToList(name, ...args) {
   await refreshList();
 }
 
-// ── Award Library (read-only) ──
+// ── Award Library and collecting ──
+
+let awardList = [];          // list_awards().awards
+let awardProblems = [];
+let awardsError = null;
+let panel = null;            // the open Collect panel: {id, picked: Set, message, text}
+let collection = null;       // get_collection()
+let collecting = false;      // the poll loop is running
+let collectionGroup = null;  // the finished collection as list_collections gives it
+let collectionIds = null;    // the collection the review on the Run tab is of (null: a file)
+let collectionNote = "";
+
+const COLLECTION_STATES = { running: "Collecting", stopping: "Stopping", finished: "Finished", stopped: "Stopped", failed: "Did not finish" };
+const EDITION_STATES = { waiting: "Waiting", running: "Collecting", complete: "Complete", partial: "Partial", failed: "Failed", stopped: "Stopped" };
 
 function awardDate(iso) {
   return String(iso || "").slice(0, 10);
+}
+
+const collectionBusy = () => Boolean(collection && collection.busy);
+
+function editionLine(edition) {
+  const done = edition.collected_at ? `${awardDate(edition.collected_at)}, ${edition.sites ?? 0} websites` : "never collected";
+  return `${edition.label}: ${done}`;
 }
 
 function awardRow(award) {
@@ -1322,37 +1378,251 @@ function awardRow(award) {
     ? `Last collected ${awardDate(award.last_collected)}, ${award.last_yield ?? 0} websites`
     : "Never collected";
   item.append(el("div", `${award.verified ? "Sampled on the live site" : "Not checked yet"} · ${editions} · ${collected}`, "muted"));
+  const buttons = el("div", undefined, "row");
   if (count > 0) {
     const more = el("button", "Editions");
     more.type = "button";
     more.setAttribute("aria-expanded", "false");
     const list = el("ul", undefined, "editions");
     list.hidden = true;
-    for (const edition of award.editions) {
-      const done = edition.collected_at ? `${awardDate(edition.collected_at)}, ${edition.sites ?? 0} websites` : "never collected";
-      list.append(el("li", `${edition.label}: ${done}`));
-    }
+    for (const edition of award.editions) list.append(el("li", editionLine(edition)));
     more.addEventListener("click", () => {
       list.hidden = !list.hidden;
       more.setAttribute("aria-expanded", String(!list.hidden));
     });
-    item.append(more, list);
+    buttons.append(more);
+    item.append(buttons, list);
+  } else {
+    item.append(buttons);
   }
+  const collect = el("button", "Collect…", "collect-open");
+  collect.type = "button";
+  collect.disabled = isBusy() || collectionBusy();
+  collect.addEventListener("click", () => {
+    panel = panel && panel.id === award.id ? null : { id: award.id, picked: new Set(), message: "", text: "" };
+    renderAwards();
+  });
+  buttons.append(collect);
+  if (award.last_collection) {
+    const again = el("button", "Review again", "review-again");
+    again.type = "button";
+    again.disabled = isBusy() || collectionBusy();
+    again.title = `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`;
+    again.addEventListener("click", () => previewCollection(award.last_collection.ids));
+    buttons.append(again);
+    item.append(el("div", `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`, "muted last-collection"));
+  }
+  if (panel && panel.id === award.id) item.append(collectPanel(award));
   return item;
+}
+
+function collectPanel(award) {
+  const box = el("div", undefined, "collect-panel");
+  box.append(el("p", "Collecting is free (no Claude cost) and may take a while for each edition.", "muted"));
+  if (award.input) {
+    box.append(el("label", "Start pages, one web address per line (on the award's site)"));
+    const text = document.createElement("textarea");
+    text.value = panel.text;
+    text.addEventListener("input", () => { panel.text = text.value; });
+    const add = el("button", "Add start pages");
+    add.type = "button";
+    add.addEventListener("click", async () => {
+      const reply = await call("add_start_pages", award.id, panel.text);
+      if (reply.error) panel.message = reply.error;
+      else { panel.message = ""; panel.text = ""; await loadAwards(); return; }
+      renderAwards();
+    });
+    box.append(text, add);
+  }
+  if (award.editions.length) {
+    const all = el("button", "All");
+    const none = el("button", "None");
+    const list = el("ul", undefined, "choices");
+    const boxes = [];
+    for (const edition of award.editions) {
+      const tick = document.createElement("input");
+      tick.type = "checkbox";
+      tick.checked = panel.picked.has(edition.key);
+      tick.addEventListener("change", () => {
+        if (tick.checked) panel.picked.add(edition.key);
+        else panel.picked.delete(edition.key);
+      });
+      boxes.push([tick, edition.key]);
+      const label = el("label");
+      label.append(tick, el("span", edition.label));
+      const li = el("li");
+      li.append(label);
+      list.append(li);
+    }
+    for (const [button, on] of [[all, true], [none, false]]) {
+      button.type = "button";
+      button.addEventListener("click", () => {
+        for (const [tick, key] of boxes) {
+          tick.checked = on;
+          if (on) panel.picked.add(key);
+          else panel.picked.delete(key);
+        }
+      });
+    }
+    const row = el("div", undefined, "row");
+    row.append(all, none);
+    box.append(row, list);
+  }
+  const go = el("div", undefined, "row");
+  const sample = el("button", "Try a sample");
+  const start = el("button", "Collect", "primary");
+  const cancel = el("button", "Cancel");
+  for (const button of [sample, start, cancel]) button.type = "button";
+  sample.disabled = start.disabled = award.editions.length === 0 || isBusy() || collectionBusy();
+  sample.addEventListener("click", () => startCollecting(award, true));
+  start.addEventListener("click", () => startCollecting(award, false));
+  cancel.addEventListener("click", () => { panel = null; renderAwards(); });
+  go.append(sample, start, cancel);
+  box.append(go, el("p", panel.message, "error"));
+  return box;
+}
+
+async function startCollecting(award, sample) {
+  const keys = award.editions.map((e) => e.key).filter((k) => panel.picked.has(k));
+  if (!keys.length) {
+    panel.message = "Tick at least one edition.";
+    renderAwards();
+    return;
+  }
+  const reply = await call("collect", award.id, keys, sample);
+  if (reply.error) {
+    panel.message = reply.error;
+    renderAwards();
+    return;
+  }
+  panel = null;
+  collectionGroup = null;
+  collectionNote = "";
+  renderAwards();
+  pollCollection();
+}
+
+function renderAwards() {
+  const empty = $("awards-empty");
+  if (awardsError) {
+    empty.textContent = awardsError;
+    empty.hidden = false;
+  } else {
+    empty.hidden = awardList.length > 0;
+    empty.textContent = "No awards.";
+  }
+  $("award-list").replaceChildren(...awardList.map(awardRow));
+  $("award-problems").replaceChildren(...awardProblems.map((p) => el("li", `${p.file}: ${p.message}`, "warn")));
 }
 
 async function loadAwards() {
   const reply = await call("list_awards");
-  const empty = $("awards-empty");
   if (reply.error) {
-    empty.textContent = reply.error;
-    empty.hidden = false;
-    return;
+    awardsError = reply.error;
+  } else {
+    awardsError = null;
+    awardList = reply.awards;
+    awardProblems = reply.problems;
   }
-  empty.hidden = reply.awards.length > 0;
-  empty.textContent = "No awards.";
-  $("award-list").replaceChildren(...reply.awards.map(awardRow));
-  $("award-problems").replaceChildren(...reply.problems.map((p) => el("li", `${p.file}: ${p.message}`, "warn")));
+  renderAwards();
+}
+
+async function pollCollection() {
+  if (collecting) return;
+  collecting = true;
+  const ended = await watch("get_collection", 700, (reply) => {
+    collection = reply;
+    renderCollection();
+    renderStart();
+  }, (reply) => !reply.busy);
+  collecting = false;
+  if (!ended) return;
+  collectionGroup = null;
+  if (collection && !collection.sample && collection.award_id) {
+    const reply = await call("list_collections", collection.award_id);
+    if (!reply.error) collectionGroup = reply.collections.find((g) => g.job === collection.job) || null;
+  }
+  await loadAwards();
+  renderCollection();
+  renderStart();
+}
+
+function renderCollection() {
+  const s = collection;
+  $("collection").hidden = !s || s.state === "idle";
+  if ($("collection").hidden) return;
+  const busy = collectionBusy();
+  $("collection-title").textContent =
+    `${s.award_name}${s.sample ? " (sample)" : ""}: ${COLLECTION_STATES[s.state] || s.state}`;
+  $("collection-progress").textContent = busy ? s.progress || "Working…" : "";
+  $("collection-editions").replaceChildren(...s.editions.map((e) => {
+    const item = el("li");
+    item.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
+    let more = "";
+    if (e.sites !== null && e.sites !== undefined) more += ` ${plural(e.sites, "website", "websites")}`;
+    if (e.failed_pages) more += ` · ${plural(e.failed_pages, "page", "pages")} could not be read`;
+    if (more) item.append(el("span", more, "muted"));
+    return item;
+  }));
+  $("collection-error").textContent = s.error || collectionNote;
+  const group = collectionGroup;
+  const pairs = s.sample ? s.pairs : [];
+  let summary = "";
+  if (!busy && s.sample) summary = `Sample: ${plural(new Set(pairs.map((p) => p.url)).size, "website", "websites")} found. Nothing was saved for review.`;
+  else if (!busy && group) summary = group.reviewable.length
+    ? `${plural(group.sites, "website", "websites")} found.` : "No website was found.";
+  $("collection-summary").textContent = summary;
+  $("collection-pairs").replaceChildren(...pairs.map((p) => el("li", `${p.url}  (found on ${p.source})`)));
+  $("collection-stop").hidden = !busy;
+  $("collection-stop").disabled = s.state !== "running";
+  const reviewable = !busy && group && group.reviewable.length > 0;
+  $("collection-review").hidden = !reviewable;
+  $("collection-export").hidden = !reviewable;
+}
+
+async function stopCollection() {
+  $("collection-stop").disabled = true;
+  const reply = await call("stop_collection");
+  if (reply.error) $("collection-error").textContent = reply.error;
+}
+
+async function previewCollection(ids) {
+  const mine = ++previewing;
+  const reply = await call("preview_collection", ids);
+  if (mine !== previewing) return null;
+  if (reply.error) {
+    collectionNote = reply.error;
+    $("run-error").textContent = reply.error;
+    renderCollection();
+    return null;
+  }
+  $("run-error").textContent = "";
+  collectionIds = ids;
+  file = reply.file_name;
+  $("file-name").textContent = reply.file_name;
+  review = reply;
+  older = null;
+  picked = new Set();
+  $("older-list").dataset.token = "";
+  renderReview();
+  renderStart();
+  show("run");
+  return reply;
+}
+
+async function exportCollection() {
+  const group = collectionGroup;
+  if (!group) return;
+  const reply = await previewCollection(group.reviewable);
+  if (reply) await exportUrls();
+}
+
+async function exportUrls() {
+  if (!review) return;
+  const reply = await call("export_website_urls", review.token);
+  const message = reply.error ? reply.error : reply.saved ? `Saved ${plural(reply.written, "row", "rows")} to ${reply.path}` : "";
+  $("export-urls-message").textContent = message;
+  if (reply.error) $("run-error").textContent = reply.error;
 }
 
 // ── Start ──
@@ -1365,6 +1635,9 @@ function init() {
   watchSetup();
   poll();
   loadAwards();
+  call("get_collection").then((reply) => {
+    if (!reply.error && reply.busy) pollCollection();
+  });
 }
 
 for (const tab of document.querySelectorAll(".tab")) {
@@ -1382,6 +1655,10 @@ $("stop").addEventListener("click", async () => {
   if (reply.error) $("run-error").textContent = reply.error;
 });
 $("bridge-retry").addEventListener("click", retryBridge);
+$("collection-stop").addEventListener("click", stopCollection);
+$("collection-review").addEventListener("click", () => collectionGroup && previewCollection(collectionGroup.reviewable));
+$("collection-export").addEventListener("click", exportCollection);
+$("export-urls").addEventListener("click", exportUrls);
 $("pick-run").addEventListener("change", () => {
   closeRename();
   openResults($("pick-run").value);

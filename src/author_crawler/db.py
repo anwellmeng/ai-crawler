@@ -145,6 +145,8 @@ def init_db() -> None:
         if "name" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
             conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
     _migrate()
+    with get_conn() as conn:   # added after PR 3.1 shipped v4 without it
+        _ensure_column(conn, "collections", "job", "TEXT")
     reconcile_snapshots()
 
 
@@ -230,7 +232,8 @@ _V4_TABLES = (
         state        TEXT NOT NULL,                -- running, complete, partial, failed, stopped
         sample       INTEGER NOT NULL DEFAULT 0,
         sites        INTEGER,                      -- unique sites collected
-        error        TEXT
+        error        TEXT,
+        job          TEXT                          -- one collect click: the editions it ran share it
     )""",
     "CREATE INDEX IF NOT EXISTS collections_by_award ON collections(award_id, edition_key)",
     """CREATE TABLE IF NOT EXISTS collection_sites (
@@ -415,6 +418,15 @@ def list_runs() -> list[sqlite3.Row]:
     """Newest first."""
     with get_conn() as conn:
         return conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
+
+
+def stop_orphaned_collections() -> int:
+    """Mark collections still 'running' as 'stopped' (the app was closed or crashed mid-edition).
+    For app start, next to stop_orphaned_runs."""
+    with get_conn() as conn:
+        return conn.execute(
+            "UPDATE collections SET state = 'stopped', finished_at = strftime('%Y-%m-%dT%H:%M:%S', 'now') "
+            "WHERE state = 'running'").rowcount
 
 
 def stop_orphaned_runs() -> int:

@@ -22,11 +22,11 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import awards, db, eligibility, history, keychain, mail, planning, runstate, suppress
+from . import awards, collect, db, eligibility, history, keychain, mail, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
-from .ingest import ListError, read_list
+from .ingest import ListError, plan_from_collections, read_list
 from .config import FREE_MAIL_DOMAINS, OUTPUTS_DIR
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
@@ -47,6 +47,8 @@ CLAUDE_UNAVAILABLE = "Claude could not be used just now. Try again in a few minu
 BROWSER_FAILED = "The browser the app uses could not start. Quit the app, open it again and retry."
 GENERIC = "Something went wrong. The details are in the log file."
 BUSY = "A run is in progress. Stop it or wait for it to finish first."
+COLLECTING = "A collection is in progress. Stop it or wait for it to finish first."
+RUN_BUSY_COLLECT = "A run is in progress. Stop it or wait for it to finish before collecting."
 
 # Sentences from runner.py and export.py that are already fit to show.
 _EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
@@ -180,6 +182,7 @@ class Api:
         self._install = install
         self._awake = awake
         self._run = Run()
+        self._collector = collect.Collector()
         self._lock = threading.Lock()  # start, resume and key changes, one at a time
         self._setup_lock = threading.Lock()
         self._setup = {"browser": "installing", "percent": None, "problem": None}
@@ -203,6 +206,7 @@ class Api:
             db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)  # nothing else creates it
             db.init_db()
             db.stop_orphaned_runs()
+            db.stop_orphaned_collections()
             history.recover_exports()
         except Exception as exc:
             logger.exception("Could not open the database")
@@ -236,14 +240,16 @@ class Api:
             self._set_setup(browser="ready", percent=None, problem=None)
 
     def _is_busy(self) -> bool:
-        return self._run.busy
+        return self._run.busy or self._collector.busy
 
     def _shutdown(self, timeout: float = 60.0) -> bool:
         """Before quitting: stop any run and wait for its CSV. False if it is
         still going after `timeout` seconds (the next start marks it stopped)."""
         self._run.stop()
+        self._collector.stop()
         self._run.join(timeout)
-        return not self._run.busy
+        self._collector.join(timeout)
+        return not (self._run.busy or self._collector.busy)
 
     # ── Startup state ─────────────────────────────────────────────────────────
 
@@ -288,6 +294,8 @@ class Api:
                 raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
         if self._run.busy:
             raise _Refused(BUSY)
+        if self._collector.busy:
+            raise _Refused(COLLECTING)
         _load_env_file()
         if not keychain.apply_key():
             raise _Refused(MISSING_KEY)
@@ -326,21 +334,51 @@ class Api:
             self._watch()
         return {"run_id": run_id}
 
+    def _remember_plan(self, plan, file_name: str, path: str | None, source: dict | None = None) -> dict:
+        """Classify `plan`, keep it as the one list being reviewed and describe it for the page."""
+        review = planning.classify(plan, planning.reuse_days())
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._preview = {"token": token, "path": path, "file_name": file_name, "plan": plan,
+                             "outdated": {s.url for s in review.outdated()}}
+        reply = {"token": token, "file_name": file_name, "total": len(review.sites), "counts": dict(review.counts),
+                 "unusable": [{"line": line, "text": text[:_TEXT_LENGTH]} for line, text in review.unusable[:10]],
+                 "unusable_total": len(review.unusable), "blocked": review.blocked, "repeated": review.repeated,
+                 "outdated": [{"url": s.url, "age_days": s.age_days} for s in review.outdated()],
+                 "reuse_days": review.reuse_days, "estimate": planning.estimate(review, "none")}
+        if source is not None:
+            reply["source"] = source
+        return reply
+
     @_safe
     def preview_list(self, path: str) -> dict:
         """Read a list and say what a run on it would do. Writes nothing; keeps
         the list in memory (one at a time) for start_reviewed."""
         file, plan = self._read_checked(path)
-        review = planning.classify(plan, planning.reuse_days())
-        token = uuid.uuid4().hex
-        with self._lock:
-            self._preview = {"token": token, "path": str(file), "file_name": file.name, "plan": plan,
-                             "outdated": {s.url for s in review.outdated()}}
-        return {"token": token, "file_name": file.name, "total": len(review.sites), "counts": dict(review.counts),
-                "unusable": [{"line": line, "text": text[:_TEXT_LENGTH]} for line, text in review.unusable[:10]],
-                "unusable_total": len(review.unusable), "blocked": review.blocked, "repeated": review.repeated,
-                "outdated": [{"url": s.url, "age_days": s.age_days} for s in review.outdated()],
-                "reuse_days": review.reuse_days}
+        return self._remember_plan(plan, file.name, str(file))
+
+    @_safe
+    def preview_collection(self, collection_ids) -> dict:
+        """The same review for collected editions (complete or partial, not a sample), without
+        collecting again. Shares preview_list's one slot, so start_reviewed works on it."""
+        try:
+            ids = [int(i) for i in (collection_ids or [])]
+        except (TypeError, ValueError):
+            raise _Refused("Choose a collection from the list.") from None
+        try:
+            plan = plan_from_collections(ids)
+        except ListError as exc:
+            raise _Refused(exc.message) from None
+        with db.get_conn() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                f"SELECT * FROM collections WHERE id IN ({','.join('?' * len(ids))})", ids)}
+        found = next((a for a in awards.library().awards if a.id == rows[ids[0]]["award_id"]), None)
+        labels = {e.key: e.label for e in found.editions} if found else {}
+        source = {"award": found.name if found else rows[ids[0]]["award_id"],
+                  "editions": [{"label": labels.get(rows[i]["edition_key"], rows[i]["edition_key"]),
+                                "state": rows[i]["state"], "sites": rows[i]["sites"],
+                                "failed_pages": collect._failed_pages(rows[i]["error"])} for i in ids]}
+        return self._remember_plan(plan, plan.file_name, None, source)
 
     @_safe
     def cancel_preview(self) -> dict:
@@ -474,26 +512,98 @@ class Api:
             runs.append(run)
         return {"runs": runs}
 
+    @staticmethod
+    def _award_dict(award, done: dict, last: dict | None) -> dict:
+        editions = [{"key": e.key, "label": e.label,
+                     "collected_at": done.get(e.key, {}).get("collected_at"),
+                     "sites": done.get(e.key, {}).get("sites")} for e in award.editions]
+        latest = max((e for e in editions if e["collected_at"]), key=lambda e: e["collected_at"], default=None)
+        return {
+            "id": award.id, "name": award.name, "site": award.site, "origin": award.origin,
+            "built_in_changed": award.built_in_changed, "verified": award.verified,
+            "needs_start_pages": award.needs_start_pages, "editions": editions,
+            "input": award.recipe.seeds.input,
+            "last_collected": latest["collected_at"] if latest else None,
+            "last_yield": latest["sites"] if latest else None,
+            "last_collection": last,   # {date, sites, ids}: what Review again previews
+        }
+
     @_safe
     def list_awards(self) -> dict:
         """The Award Library: every award with its editions and what was last collected. Reads only."""
         found = awards.library()
         collected = awards.history([a.id for a in found.awards])
-        listed = []
-        for award in found.awards:
-            done = collected.get(award.id, {})
-            editions = [{"key": e.key, "label": e.label,
-                         "collected_at": done.get(e.key, {}).get("collected_at"),
-                         "sites": done.get(e.key, {}).get("sites")} for e in award.editions]
-            latest = max((e for e in editions if e["collected_at"]), key=lambda e: e["collected_at"], default=None)
-            listed.append({
-                "id": award.id, "name": award.name, "site": award.site, "origin": award.origin,
-                "built_in_changed": award.built_in_changed, "verified": award.verified,
-                "needs_start_pages": award.needs_start_pages, "editions": editions,
-                "last_collected": latest["collected_at"] if latest else None,
-                "last_yield": latest["sites"] if latest else None,
-            })
-        return {"awards": listed, "problems": [dict(p) for p in found.problems]}
+        newest: dict[str, dict] = {}
+        for group in collect.past_collections(None, limit=100):
+            if group["reviewable"] and not group["sample"]:
+                newest.setdefault(group["award_id"], {"date": group["date"], "sites": group["sites"],
+                                                      "ids": group["reviewable"]})
+        return {"awards": [self._award_dict(a, collected.get(a.id, {}), newest.get(a.id)) for a in found.awards],
+                "problems": [dict(p) for p in found.problems]}
+
+    # ── Collecting ────────────────────────────────────────────────────────────
+
+    def _award(self, award_id) -> awards.Award:
+        found = next((a for a in awards.library().awards if a.id == str(award_id)), None)
+        if found is None:
+            raise _Refused("That award is no longer in the library.")
+        return found
+
+    @_safe
+    def collect(self, award_id: str, editions: list, sample: bool = False) -> dict:
+        """Collect the chosen editions of an award (or, with `sample`, the first one a few pages deep).
+        Free: no Claude call and no key. Needs the app's browser for a recipe that uses one."""
+        award = self._award(award_id)
+        with self._lock:
+            with self._setup_lock:
+                setup = dict(self._setup)
+            if award.recipe.fetcher == "browser" and setup["browser"] != "ready":
+                problem = setup["problem"]
+                raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
+            if self._run.busy:
+                raise _Refused(RUN_BUSY_COLLECT)
+            if not isinstance(editions, (list, tuple)) or not all(isinstance(k, str) for k in editions):
+                raise _Refused("Choose editions from the list.")
+            try:
+                self._collector.start(award, list(editions), sample=bool(sample))
+            except collect.CollectError as exc:
+                raise _Refused(str(exc)) from None
+            threading.Thread(target=self._keep_awake_for_collection, name="keep-awake", daemon=True).start()
+        return {"started": True}
+
+    def _keep_awake_for_collection(self) -> None:
+        with self._awake():
+            self._collector.join()
+
+    @_safe
+    def stop_collection(self) -> dict:
+        self._collector.stop()
+        return {"state": self._collector.snapshot()["state"]}
+
+    @_safe
+    def get_collection(self) -> dict:
+        state = self._collector.snapshot()
+        state["busy"] = self._collector.busy
+        return state
+
+    @_safe
+    def add_start_pages(self, award_id: str, text: str) -> dict:
+        """Save typed start pages for an input award as a local copy; returns the award as listed."""
+        award = self._award(award_id)
+        try:
+            saved = collect.add_start_pages(award, text)
+        except (collect.CollectError, awards.AwardError) as exc:
+            raise _Refused(str(exc)) from None
+        except OSError:
+            logger.exception("Could not save the start pages of %s", award_id)
+            raise _Refused("The start pages could not be saved. The details are in the log file.") from None
+        again = self._award(saved.id)
+        return {"award": self._award_dict(again, awards.history([again.id]).get(again.id, {}), None)}
+
+    @_safe
+    def list_collections(self, award_id: str | None = None) -> dict:
+        """The newest 20 collections (of one award, or all), each with its editions."""
+        return {"collections": collect.past_collections(str(award_id) if award_id else None, 20)}
 
     @_safe
     def rename_run(self, run_id: int, name: str) -> dict:
@@ -766,6 +876,34 @@ class Api:
         final = eligibility.load(run_id, entries=entries)
         cells = [[scrub(c, entries) for c in r] for r in eligibility.report_rows(final)]
         self._write_recorded(run_id, dest, _COLUMNS, cells, None)
+        return {"saved": True, "path": str(dest), "written": len(cells)}
+
+    @_safe
+    def export_website_urls(self, token: str, dest_path: str | None = None) -> dict:
+        """Write the previewed list as an ingest CSV (author_website_url, source_url, source_award):
+        one row per site and page it came from. Not a mailing list: it records nothing, writes one
+        file and leaves the preview in place."""
+        with self._lock:
+            preview = self._preview
+        if preview is None or token != preview["token"]:
+            raise _Refused("Choose the list again.")
+        plan = preview["plan"]
+        entries = self._entries_for_export()
+        stem = _NAME_BAD.sub("-", Path(preview["file_name"]).stem if preview["path"] else preview["file_name"])[:80]
+        chosen = dest_path or _first(self._pick_save(f"websites-{stem or 'list'}.csv"))
+        if not chosen:
+            return {"saved": False}
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".csv":
+            dest = dest.with_name(dest.name + ".csv")
+        if dest.parent.resolve() == (OUTPUTS_DIR / "runs").resolve():
+            raise _Refused("Choose a folder outside the app's own data.")
+        cells = []
+        for planned in plan.sites:
+            pairs = [(src, award) for src, award in planned.sources if src] or [("", "")]
+            for src, award in pairs:
+                cells.append([scrub(c, entries) for c in (planned.url, src, award)])
+        self._write_recorded(0, dest, ["author_website_url", "source_url", "source_award"], cells, None)
         return {"saved": True, "path": str(dest), "written": len(cells)}
 
     @staticmethod
