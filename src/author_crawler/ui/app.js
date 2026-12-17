@@ -1449,7 +1449,7 @@ function collectPanel(award) {
       });
       boxes.push([tick, edition.key]);
       const label = el("label");
-      label.append(tick, el("span", ` ${edition.label}`));
+      label.append(tick, el("span", edition.label));
       const li = el("li");
       li.append(label);
       list.append(li);
@@ -1557,7 +1557,7 @@ function renderCollection() {
   $("collection-progress").textContent = busy ? s.progress || "Working…" : "";
   $("collection-editions").replaceChildren(...s.editions.map((e) => {
     const item = el("li");
-    item.append(el("span", e.label), el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
+    item.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
     let more = "";
     if (e.sites !== null && e.sites !== undefined) more += ` ${plural(e.sites, "website", "websites")}`;
     if (e.failed_pages) more += ` · ${plural(e.failed_pages, "page", "pages")} could not be read`;

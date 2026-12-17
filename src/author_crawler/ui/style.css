@@ -75,3 +75,4 @@ button.choice[aria-pressed="true"] { background: var(--accent); border-color: va
 .collect-panel { background: var(--bg); border-radius: 6px; padding: 8px 12px; margin: 6px 0; }
 .collect-panel textarea { width: 100%; min-height: 70px; }
 .award .row { margin: 4px 0; }
+.choices input { margin-right: 6px; }
