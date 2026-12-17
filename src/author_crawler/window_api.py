@@ -387,9 +387,58 @@ class Api:
             if not runstate.has_list(run_id):
                 raise _Refused("This run stopped before its list was read. Start it again with the file.")
             self._ready_to_run()
-            self._run.resume(run_id)
-            self._watch()
+            self._continue(run_id, "resume")
         return {"run_id": run_id}
+
+    def _continue(self, run_id: int, action: str, urls=None) -> None:
+        """Start another pass over a run's list; the caller holds the lock and has checked readiness."""
+        try:
+            self._run.continue_run(run_id, action, urls)
+        except ValueError as exc:
+            raise _Refused(self._pass_refusal(str(exc))) from None
+        self._watch()
+
+    @staticmethod
+    def _pass_refusal(text: str) -> str:
+        """The runner's refusal as a sentence for the page."""
+        text = text[:1].upper() + text[1:]
+        return text if text.endswith(".") else text + "."
+
+    def _urls_arg(self, urls) -> list[str] | None:
+        if urls is None:
+            return None
+        if not isinstance(urls, (list, tuple)) or not all(isinstance(u, str) for u in urls):
+            raise _Refused("Choose websites from the list.")
+        return list(urls)
+
+    def _start_pass(self, run_id, action: str, urls) -> dict:
+        run_id = int(run_id)
+        urls = self._urls_arg(urls)
+        with self._lock:
+            row = db.get_run(run_id)
+            if row is None:
+                raise _Refused("That run no longer exists.")
+            if self._is_active(run_id) or row["state"] in ("running", "stopping"):
+                raise _Refused("This run is still going.")
+            if not runstate.has_list(run_id):
+                raise _Refused("This run stopped before its list was read. Start it again with the file.")
+            self._ready_to_run()
+            self._continue(run_id, action, urls)
+        return {"run_id": run_id}
+
+    def _is_active(self, run_id: int) -> bool:
+        state = self._run.snapshot()
+        return state["run_id"] == run_id and state["state"] in ("running", "stopping")
+
+    @_safe
+    def retry(self, run_id: int, urls: list | None = None) -> dict:
+        """Try the run's failed websites again (or those of `urls` among them)."""
+        return self._start_pass(run_id, "retry", urls)
+
+    @_safe
+    def refresh(self, run_id: int, urls: list | None = None) -> dict:
+        """Fetch the run's websites again (or those of `urls`), to get a newer result."""
+        return self._start_pass(run_id, "refresh", urls)
 
     @_safe
     def list_runs(self) -> dict:
@@ -399,7 +448,18 @@ class Api:
                                        "input_tokens", "output_tokens", "cost")}
             run["counts"] = json.loads(row["counts"]) if row["counts"] else {}
             run["problem"] = self._run_problem(row["id"], row["error"])
-            run["can_resume"] = row["state"] in ("stopped", "failed") and runstate.has_list(row["id"])
+            have = runstate.counts(row["id"])
+            listed = have["total"] > 0
+            active = self._is_active(row["id"]) or row["state"] in ("running", "stopping")
+            csv_missing = not row["csv_path"] or not Path(row["csv_path"]).is_file()
+            run["counts_detail"] = have
+            # A stopped run can always be resumed: it still has to record what it exported.
+            run["can_resume"] = listed and (row["state"] == "stopped" or (
+                row["state"] == "failed" and (have["pending"] + have["refreshing"] > 0 or csv_missing)))
+            run["can_retry"] = (listed and not active and row["state"] in ("finished", "stopped", "failed")
+                                and have["retryable"] > 0)
+            run["can_refresh"] = (listed and not active and row["state"] in ("finished", "stopped", "failed")
+                                  and have["done"] + have["refresh_failed"] > 0)
             run["history_note"] = row["history_note"]
             run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
             runs.append(run)
@@ -446,7 +506,22 @@ class Api:
             entries, list_error = None, f"Listed addresses are not marked. {exc}"
         if entries:
             _mark_listed(rows, entries, run_id)
+        self._add_site_facts(rows, run_id, entries or set())
         return {"run_id": run_id, "rows": rows, "counts": counts, "total": total, "list_error": list_error}
+
+    @staticmethod
+    def _add_site_facts(rows: list[dict], run_id: int, entries: set[str]) -> None:
+        """checked_on, refresh_error and refreshing for each row, from the run's own
+        sites; rows are matched as _mark_listed does, by the scrubbed URL."""
+        dates = runstate.snapshot_dates(run_id)
+        info = runstate.refresh_info(run_id)
+        by_url = {scrub(u, entries): u for u in dates}
+        for row in rows:
+            url = by_url.get(scrub(row["url"], entries))
+            facts = info.get(url, {})
+            row["checked_on"] = dates.get(url)
+            row["refresh_error"] = facts.get("refresh_error")
+            row["refreshing"] = bool(facts.get("refreshing"))
 
     @_safe
     def save_results(self, run_id: int, dest_path: str | None = None) -> dict:

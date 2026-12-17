@@ -18,22 +18,18 @@ async def _ok():
     return None
 
 
-class Passes(unittest.TestCase):
-    """The stages are fakes that pick rows the way the real ones do, and whose
-    outcome for a site is set in a dict."""
+class FakeStages:
+    """The stages as fakes that pick rows the way the real ones do, and whose
+    outcome for a site is set in a dict. Call install_stages() from setUp."""
 
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        for p in (patch.object(db, "DB_PATH", self.tmp / "x.db"),
-                  patch.object(runner, "OUTPUTS_DIR", self.tmp / "out"),
-                  patch.object(analyze, "check_llm", lambda: _ok()),
+    def install_stages(self):
+        for p in (patch.object(analyze, "check_llm", lambda: _ok()),
                   patch.object(crawl, "check_browser", lambda: _ok()),
                   patch.object(crawl, "crawl", self.fake_crawl),
                   patch.object(analyze, "analyze", self.fake_analyze),
                   patch.object(crawl, "rescan", self.fake_rescan)):
             p.start()
             self.addCleanup(p.stop)
-        db.init_db()
         self.crawled: list[str] = []
         self.analysed: list[str] = []
         self.crawl_fails: dict[str, str] = {}       # url -> reason
@@ -85,6 +81,16 @@ class Passes(unittest.TestCase):
 
     async def fake_rescan(self, concurrency=None, on_progress=None, batch_id=None, run_id=None):
         return 0
+
+class Passes(FakeStages, unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        for p in (patch.object(db, "DB_PATH", self.tmp / "x.db"),
+                  patch.object(runner, "OUTPUTS_DIR", self.tmp / "out")):
+            p.start()
+            self.addCleanup(p.stop)
+        db.init_db()
+        self.install_stages()
 
     # ── helpers ──
 
