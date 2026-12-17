@@ -76,3 +76,5 @@ button.choice[aria-pressed="true"] { background: var(--accent); border-color: va
 .collect-panel textarea { width: 100%; min-height: 70px; }
 .award .row { margin: 4px 0; }
 .choices input { margin-right: 6px; }
+#discovery-sample td, #discovery-sample th { text-align: left; padding: 2px 10px; overflow-wrap: anywhere; }
+#discovery-progress li { list-style: none; }

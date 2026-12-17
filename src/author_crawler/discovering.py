@@ -370,10 +370,11 @@ class Discoverer:
             return
         result = summarize(discovery) if discovery is not None else None
         token = None
-        if result is not None and result["recipe_ready"]:
+        if result is not None and discovery.recipe is not None:
             token = uuid.uuid4().hex
             self._pending = {"token": token, "award_id": award_id, "name": title, "recipe": discovery.recipe,
-                             "url": url, "tokens": tokens, "usd": cost["usd"]}
+                             "url": url, "tokens": tokens, "usd": cost["usd"], "ready": result["recipe_ready"]}
+            token = token if result["recipe_ready"] else None
         self._set(state=final, result=result, error=error, cost=cost, token=token, question=None)
 
 
@@ -409,7 +410,7 @@ def summarize(discovery) -> dict:
 def save_discovered(pending: dict | None, token: str) -> awards.Award:
     """Approve: save the discovered award as a local award ("yours") and record what finding it cost.
     Refuses without a pending recipe, with another token, or if the id is taken (a file may have appeared)."""
-    if not pending or pending["token"] != token:
+    if not pending or pending["token"] != token or not pending.get("ready"):
         raise DiscoverError("There is nothing to save. Run the search again.")
     award_id = pending["award_id"]
     if award_id in RESERVED_IDS or award_id in _taken_ids():

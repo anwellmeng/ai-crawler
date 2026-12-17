@@ -169,6 +169,7 @@ function renderStart() {
   let why = "";
   if (isBusy()) why = "A run is in progress.";
   else if (collectionBusy()) why = "A collection is in progress.";
+  else if (discoveryBusy()) why = "An award is being added.";
   else if (!setup || !setup.ready) why = "Waiting for the app to finish getting ready.";
   else if (!key || !key.set) why = "Add your API key in Settings first.";
   else if (!file) why = "Choose a list first.";
@@ -181,8 +182,9 @@ function renderStart() {
   $("start-why").textContent = why;
   $("choose").disabled = isBusy();
   for (const button of document.querySelectorAll(".collect-open, .review-again")) {
-    button.disabled = isBusy() || collectionBusy();
+    button.disabled = isBusy() || collectionBusy() || discoveryBusy();
   }
+  $("add-award").disabled = isBusy() || collectionBusy() || discoveryBusy();
   renderEstimate();
 }
 
@@ -1348,6 +1350,12 @@ let collecting = false;      // the poll loop is running
 let collectionGroup = null;  // the finished collection as list_collections gives it
 let collectionIds = null;    // the collection the review on the Run tab is of (null: a file)
 let collectionNote = "";
+let discovery = null;        // get_discovery()
+let discovering = false;     // its poll loop is running
+let shownQuestion = null;    // the id of the question on the page, so polling doesn't redraw the choices
+let discoveryOptions = null; // get_discovery_options()
+let addOpen = false;
+let chosen = {};             // the answer being made: {page: index} for extract, {index} for structure
 
 const COLLECTION_STATES = { running: "Collecting", stopping: "Stopping", finished: "Finished", stopped: "Stopped", failed: "Did not finish" };
 const EDITION_STATES = { waiting: "Waiting", running: "Collecting", complete: "Complete", partial: "Partial", failed: "Failed", stopped: "Stopped" };
@@ -1357,6 +1365,7 @@ function awardDate(iso) {
 }
 
 const collectionBusy = () => Boolean(collection && collection.busy);
+const discoveryBusy = () => Boolean(discovery && discovery.busy);
 
 function editionLine(edition) {
   const done = edition.collected_at ? `${awardDate(edition.collected_at)}, ${edition.sites ?? 0} websites` : "never collected";
@@ -1397,16 +1406,20 @@ function awardRow(award) {
   }
   const collect = el("button", "Collect…", "collect-open");
   collect.type = "button";
-  collect.disabled = isBusy() || collectionBusy();
+  collect.disabled = isBusy() || collectionBusy() || discoveryBusy();
   collect.addEventListener("click", () => {
     panel = panel && panel.id === award.id ? null : { id: award.id, picked: new Set(), message: "", text: "" };
     renderAwards();
   });
   buttons.append(collect);
+  if (award.discovered_from) {
+    const cost = award.discovery_cost ? `; finding it cost ${money(award.discovery_cost)}` : "";
+    item.append(el("div", `Added from ${award.discovered_from}${cost}`, "muted"));
+  }
   if (award.last_collection) {
     const again = el("button", "Review again", "review-again");
     again.type = "button";
-    again.disabled = isBusy() || collectionBusy();
+    again.disabled = isBusy() || collectionBusy() || discoveryBusy();
     again.title = `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`;
     again.addEventListener("click", () => previewCollection(award.last_collection.ids));
     buttons.append(again);
@@ -1473,7 +1486,7 @@ function collectPanel(award) {
   const start = el("button", "Collect", "primary");
   const cancel = el("button", "Cancel");
   for (const button of [sample, start, cancel]) button.type = "button";
-  sample.disabled = start.disabled = award.editions.length === 0 || isBusy() || collectionBusy();
+  sample.disabled = start.disabled = award.editions.length === 0 || isBusy() || collectionBusy() || discoveryBusy();
   sample.addEventListener("click", () => startCollecting(award, true));
   start.addEventListener("click", () => startCollecting(award, false));
   cancel.addEventListener("click", () => { panel = null; renderAwards(); });
@@ -1625,6 +1638,192 @@ async function exportUrls() {
   if (reply.error) $("run-error").textContent = reply.error;
 }
 
+// ── Adding an award (guided discovery) ──
+
+const DISCOVERY_STATES = { running: "Working it out", stopping: "Stopping", finished: "Done", stopped: "Stopped", failed: "Did not finish" };
+
+function usd(x) {
+  return "$" + x.toFixed(2);
+}
+
+async function openAdd() {
+  addOpen = !addOpen;
+  $("add-panel").hidden = !addOpen;
+  $("add-error").textContent = "";
+  if (!addOpen) return;
+  const reply = await call("get_discovery_options");
+  if (reply.error) { $("add-error").textContent = reply.error; return; }
+  discoveryOptions = reply;
+  $("add-claude").disabled = !reply.key_set;
+  if (!reply.key_set) $("add-claude").checked = false;
+  $("add-claude-note").textContent = reply.key_set ? "" : "Add your API key in Settings to let Claude help.";
+  renderAddCost();
+}
+
+function renderAddCost() {
+  const o = discoveryOptions;
+  $("add-cost").textContent = o && $("add-claude").checked && !$("add-claude").disabled
+    ? `Claude may be asked up to ${plural(o.questions, "question", "questions")} while working this out; each costs about ${usd(o.per_question)} (an estimate).`
+    : "";
+}
+
+async function startDiscovery(name, url, useClaude) {
+  $("add-error").textContent = "";
+  const reply = await call("start_discovery", name, url, useClaude);
+  if (reply.error) {
+    $("add-error").textContent = reply.error;
+    $("discovery-error").textContent = reply.error;
+    return false;
+  }
+  addOpen = false;
+  $("add-panel").hidden = true;
+  $("discovery-error").textContent = "";
+  shownQuestion = null;
+  pollDiscovery();
+  return true;
+}
+
+async function pollDiscovery() {
+  if (discovering) return;
+  discovering = true;
+  const ended = await watch("get_discovery", 600, (reply) => {
+    discovery = reply;
+    renderDiscovery();
+    renderStart();
+  }, (reply) => !reply.busy);
+  discovering = false;
+  if (ended) { renderDiscovery(); renderStart(); }
+}
+
+function radio(group, label, checked, onPick) {
+  const input = document.createElement("input");
+  input.type = "radio";
+  input.name = group;
+  input.checked = checked;
+  input.addEventListener("change", onPick);
+  const wrap = el("label");
+  wrap.append(input, el("span", label));
+  const item = el("li");
+  item.append(wrap);
+  return item;
+}
+
+function updateAnswerButton(question, button) {
+  button.disabled = question.kind === "extract"
+    ? question.pages.some((p) => chosen[p.page] === undefined)
+    : chosen.index === undefined;
+}
+
+function renderQuestion(question) {
+  const box = $("discovery-question");
+  box.hidden = !question;
+  if (!question) { shownQuestion = null; box.replaceChildren(); return; }
+  if (shownQuestion === question.id) return;   // the choices stay as the user left them
+  shownQuestion = question.id;
+  chosen = {};
+  box.replaceChildren();
+  box.append(el("p", question.text));
+  if (question.note) box.append(el("p", question.note, "warn"));
+  const proposal = question.proposal;
+  if (proposal) box.append(el("p", `Claude suggested the marked choices: ${proposal.reason || "no reason given"}`, "muted"));
+  const go = el("button", "Use these answers", "primary");
+  go.type = "button";
+  if (question.kind === "extract") {
+    for (const [n, page] of question.pages.entries()) {
+      const suggested = proposal && proposal.picks ? (proposal.picks[page.page] ?? -1) : undefined;
+      if (suggested !== undefined) chosen[page.page] = suggested;
+      box.append(el("h4", page.title || page.page), el("p", page.page, "muted"));
+      const list = el("ul", undefined, "choices");
+      for (const [i, link] of page.links.entries()) {
+        const text = [link.text, link.label, link.url, link.context].filter(Boolean).join(" · ");
+        list.append(radio(`q${n}`, text, suggested === i, () => { chosen[page.page] = i; updateAnswerButton(question, go); }));
+      }
+      list.append(radio(`q${n}`, "None of these", suggested === -1, () => { chosen[page.page] = -1; updateAnswerButton(question, go); }));
+      box.append(list);
+    }
+  } else {
+    box.append(el("h4", question.title || question.page), el("p", question.page, "muted"));
+    if (proposal) chosen.index = proposal.index;
+    const list = el("ul", undefined, "choices");
+    for (const [i, link] of question.links.entries()) {
+      list.append(radio("q", `${link.text || "(no text)"} · ${link.url}`, proposal && proposal.index === i,
+        () => { chosen.index = i; updateAnswerButton(question, go); }));
+    }
+    list.append(radio("q", "None of these", false, () => { chosen.index = -1; updateAnswerButton(question, go); }));
+    box.append(list);
+  }
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    const reply = await call("answer_discovery", question.id, question.kind === "extract" ? { picks: { ...chosen } } : { index: chosen.index });
+    if (reply.error) { $("discovery-error").textContent = reply.error; go.disabled = false; }
+  });
+  updateAnswerButton(question, go);
+  box.append(go);
+}
+
+function renderResult(s) {
+  const result = s.result;
+  $("discovery-result").hidden = !result;
+  if (!result) return;
+  $("discovery-findings").replaceChildren(...result.findings.map((f) =>
+    el("li", `${f.step}: ${f.choice} (${f.confidence} confidence). ${f.evidence}`)));
+  const sample = result.sample;
+  $("discovery-counts").textContent =
+    `${plural(sample.total, "author website", "author websites")} in the sample from ${plural(sample.pages_fetched, "page", "pages")}; `
+    + `${sample.failed} failed, ${sample.no_match} without a link, ${sample.ambiguous} unclear.`;
+  $("discovery-sample").querySelector("tbody").replaceChildren(...sample.rows.map((r) => {
+    const tr = el("tr");
+    tr.append(el("td", r.page), el("td", r.website));
+    return tr;
+  }));
+  const problems = [
+    ...result.unsettled.map((u) => `${u.message}${u.detail && u.detail !== u.message ? " " + u.detail : ""}`),
+    ...sample.publishers.map((p) => `Skipped ${p.link} on ${p.page}: ${p.reason}`),
+    ...result.answers.map((a) => `${a.kind}: ${a.outcome}${a.reason ? " (" + a.reason + ")" : ""}`),
+  ];
+  if (result.claude_error) problems.push(`Claude can't be asked: ${result.claude_error}`);
+  $("discovery-problems").replaceChildren(...problems.map((p) => el("li", p)));
+  $("discovery-explain").textContent = result.recipe_ready ? ""
+    : "No way to read this site could be worked out, so nothing can be saved. Nothing is guessed.";
+}
+
+function renderDiscovery() {
+  const s = discovery;
+  $("discovery").hidden = !s || s.state === "idle";
+  if ($("discovery").hidden) { shownQuestion = null; return; }
+  const busy = discoveryBusy();
+  $("discovery-title").textContent = `${s.name}: ${DISCOVERY_STATES[s.state] || s.state}`;
+  $("discovery-progress").replaceChildren(...s.progress.slice(-6).map((line) => el("li", line)));
+  $("discovery-notice").textContent = s.notice || "";
+  $("discovery-error").textContent = s.error && !busy ? s.error : $("discovery-error").textContent;
+  renderQuestion(s.question);
+  renderResult(s);
+  const c = s.cost;
+  $("discovery-cost").textContent = busy ? "" : c.input_tokens || c.output_tokens
+    ? `Claude cost for this search: ${usd(c.usd)} (${c.input_tokens} tokens in, ${c.output_tokens} out).`
+    : "Claude was not asked: no cost.";
+  const ready = !busy && s.result && s.result.recipe_ready && s.token;
+  const failedOrNone = !busy && s.state !== "idle" && !ready;
+  $("discovery-stop").hidden = !busy;
+  $("discovery-stop").disabled = s.state !== "running";
+  $("discovery-approve").hidden = !ready;
+  $("discovery-discard").hidden = !ready;
+  const canRetry = failedOrNone && s.state !== "stopped" && !s.use_claude && discoveryOptions && discoveryOptions.key_set;
+  $("discovery-retry").hidden = !canRetry;
+  $("discovery-cancel").hidden = !failedOrNone;
+}
+
+async function finishDiscovery(name) {
+  const reply = await call(name, ...(name === "save_discovered" ? [discovery.token] : []));
+  if (reply.error) { $("discovery-error").textContent = reply.error; return; }
+  discovery = null;
+  shownQuestion = null;
+  $("discovery-error").textContent = "";
+  renderDiscovery();
+  renderStart();
+  await loadAwards();
+}
+
 // ── Start ──
 
 let started = false;
@@ -1635,6 +1834,10 @@ function init() {
   watchSetup();
   poll();
   loadAwards();
+  call("get_discovery_options").then((reply) => { if (!reply.error) discoveryOptions = reply; });
+  call("get_discovery").then((reply) => {
+    if (!reply.error && reply.busy) pollDiscovery();
+  });
   call("get_collection").then((reply) => {
     if (!reply.error && reply.busy) pollCollection();
   });
@@ -1659,6 +1862,23 @@ $("collection-stop").addEventListener("click", stopCollection);
 $("collection-review").addEventListener("click", () => collectionGroup && previewCollection(collectionGroup.reviewable));
 $("collection-export").addEventListener("click", exportCollection);
 $("export-urls").addEventListener("click", exportUrls);
+$("add-award").addEventListener("click", openAdd);
+$("add-cancel").addEventListener("click", () => { addOpen = false; $("add-panel").hidden = true; });
+$("add-claude").addEventListener("change", renderAddCost);
+$("add-start").addEventListener("click", () => startDiscovery($("add-name").value, $("add-url").value.trim(), $("add-claude").checked));
+$("discovery-stop").addEventListener("click", async () => {
+  $("discovery-stop").disabled = true;
+  const reply = await call("stop_discovery");
+  if (reply.error) $("discovery-error").textContent = reply.error;
+});
+$("discovery-approve").addEventListener("click", () => finishDiscovery("save_discovered"));
+$("discovery-discard").addEventListener("click", () => finishDiscovery("discard_discovery"));
+$("discovery-cancel").addEventListener("click", () => finishDiscovery("discard_discovery"));
+$("discovery-retry").addEventListener("click", async () => {
+  const { name, url } = discovery;
+  $("discovery-error").textContent = "";
+  await startDiscovery(name, url, true);
+});
 $("pick-run").addEventListener("change", () => {
   closeRename();
   openResults($("pick-run").value);
