@@ -27,3 +27,8 @@
 
 ## Changed files
 src/author_crawler/{db,ingest,planning(new),runner,runstate,window_api}.py, ui/{app.js,index.html,style.css}; tests: new test_planning, test_settings, test_rescan_after_stop, test_review_runs; tests/ui/test_window_ui.py (5 tests added).
+
+## Review fixes
+- Choose websites with nothing ticked keeps Start off (`#start-why` text; checkbox change calls `renderStart`).
+- Blocked wording now "websites left out".
+- `start_reviewed` validates urls against the outdated set stored at preview time, then intersects with the current set (a site refreshed meanwhile is reused).

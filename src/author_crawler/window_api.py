@@ -385,7 +385,8 @@ class Api:
         review = planning.classify(plan, planning.reuse_days())
         token = uuid.uuid4().hex
         with self._lock:
-            self._preview = {"token": token, "path": str(file), "file_name": file.name, "plan": plan}
+            self._preview = {"token": token, "path": str(file), "file_name": file.name, "plan": plan,
+                             "outdated": {s.url for s in review.outdated()}}
         return {"token": token, "file_name": file.name, "total": len(review.sites), "counts": dict(review.counts),
                 "unusable": [{"line": line, "text": text[:_TEXT_LENGTH]} for line, text in review.unusable[:10]],
                 "unusable_total": len(review.unusable), "blocked": review.blocked, "repeated": review.repeated,
@@ -416,8 +417,10 @@ class Api:
             chosen = list(refresh)
         else:
             raise _Refused("Choose websites from the list.")
-        if not set(chosen) <= {s.url for s in review.outdated()}:
+        if not set(chosen) <= preview["outdated"]:   # the list as the user saw it
             raise _Refused("Choose websites from the list.")
+        now = {s.url for s in review.outdated()}
+        chosen = [u for u in chosen if u in now]     # one refreshed meanwhile is reused
         return self._begin(plan, preview["file_name"], review, chosen)
 
     @_safe

@@ -175,6 +175,7 @@ function renderStart() {
   else if (!file) why = "Choose a list first.";
   else if (!review) why = "Reading the list…";
   else if (review.outdated.length && !older) why = "Choose what to do with the older results.";
+  else if (older === "some" && picked.size === 0) why = "Tick the websites to refresh, or choose Reuse all.";
   $("start").disabled = Boolean(why) || pending;
   $("cancel-review").hidden = !file;
   $("cancel-review").disabled = pending;
@@ -407,6 +408,7 @@ function renderOlder() {
     box.addEventListener("change", () => {
       if (box.checked) picked.add(site.url);
       else picked.delete(site.url);
+      renderStart();
     });
     const label = el("label");
     label.append(box, el("span", `${site.url} · ${site.age_days === null ? "age unknown" : plural(site.age_days, "day", "days")}`));
@@ -430,7 +432,7 @@ function renderReview() {
     $("review-more").textContent = more > 0 ? `and ${more} more` : "";
   }
   const skipped = [];
-  if (review.blocked) skipped.push(`${plural(review.blocked, "address", "addresses")} left out (shops, social media, bookstores)`);
+  if (review.blocked) skipped.push(`${plural(review.blocked, "website", "websites")} left out (shops, social media, bookstores)`);
   if (review.repeated) skipped.push(`${review.repeated} repeated in the file`);
   $("review-skipped").textContent = skipped.join("; ");
   $("review-older").hidden = review.outdated.length === 0;

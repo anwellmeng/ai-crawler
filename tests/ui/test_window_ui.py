@@ -277,6 +277,12 @@ def test_start_waits_for_a_choice_about_older_results(ui):
     assert page.locator("#older-list li").count() == 2
     assert "200 days" in text(ui, "#older-list")
     assert page.locator("#older-list input:checked").count() == 0
+    assert page.locator("#start").is_disabled()
+    assert text(ui, "#start-why") == "Tick the websites to refresh, or choose Reuse all."
+    page.locator("#older-list input").first.check()
+    assert not page.locator("#start").is_disabled()
+    page.locator("#older-list input").first.uncheck()
+    assert page.locator("#start").is_disabled()
     page.click("#older-all")
     assert page.locator("#older-list").is_hidden()
     assert ui.dialogs == []

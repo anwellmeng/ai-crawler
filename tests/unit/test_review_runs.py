@@ -145,6 +145,19 @@ class Reviewed(FakeStages, Base):
             self.assertEqual(self.api_.start_reviewed(p["token"], bad), {"error": "Choose websites from the list."})
         self.assertEqual(self.q("SELECT COUNT(*) AS n FROM runs")[0]["n"], 1)   # no run was made
 
+    def test_a_chosen_site_refreshed_meanwhile_is_reused_not_refused(self):
+        from tests.unit.test_planning import stamp
+        self.first_run(ALPHA, BETA)
+        self.age(ALPHA, BETA)
+        self.write(ALPHA, BETA)
+        p = self.api_.preview_list(str(self.list))
+        with db.get_conn() as c:   # another process refreshed ALPHA
+            c.execute("UPDATE site_results SET crawled_at = ? WHERE url = ?", (stamp(1), ALPHA))
+        reply = self.api_.start_reviewed(p["token"], [ALPHA, BETA])
+        self.assertIn("run_id", reply)
+        self.api_._run.join(10)
+        self.assertEqual(self.crawled, [BETA])
+
     def test_retry_sites_are_crawled_or_analysed_again(self):
         self.crawl_fails = {ALPHA: "timed out"}
         self.analyze_fails = {BETA: "refused"}
