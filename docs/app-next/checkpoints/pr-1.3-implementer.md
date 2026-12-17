@@ -19,3 +19,8 @@
 - M1+M2: tests/unit/test_run_passes.py (21 tests). Suite 776 passed.
 - M3: Suite 783 passed. `can_resume` for stopped runs is always true (see runner deviation).
 - M4+M5: page + UI tests. Suite 786 passed. Next: mutation checks of the 3 named tests, final report.
+- Mutation checks done (each named test fails without its fix): retry no longer queues the crawl; skipped treated as analysis-only; refresh-failure rule removed from bind_results. Files restored.
+- Final: 786 passed. Nothing blocked.
+
+## Changed files
+src/author_crawler/{runstate,runner,window_api}.py, ui/{app.js,index.html,style.css}; tests: new tests/unit/test_run_passes.py, test_window_passes.py; tests/ui/harness.py (new `sites` option), test_window_ui.py (3 tests added).
