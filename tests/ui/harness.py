@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from author_crawler import analyze, crawl, db, keychain, pipeline, runner, suppress, window_api
+from author_crawler import analyze, crawl, db, keychain, pipeline, runner, runstate, suppress, window_api
 
 UI_INDEX = Path(window_api.__file__).parent / "ui" / "index.html"
 CHROMIUM_FALLBACK = "/opt/pw-browsers/chromium"
@@ -67,6 +67,8 @@ class Harness:
         self.install_error: Exception | None = None
         self.preflight_problem: str | None = None
         self.note = ""                  # in the results of a run
+        self.sites = "leave"            # what the fake pipeline does with the run's pending sites:
+                                        # "leave" them, make them "fail", or make them "ok"
         self.keyring = FakeKeyring()
         self.keyring.stored["Author Crawler", "anthropic-api-key"] = KEY
         self.list_path = self.tmp / "authors.csv"
@@ -90,6 +92,7 @@ class Harness:
     async def _pipeline(self, csv_path=None, *, out_path=None, on_stage=None, on_batch=None, **kwargs):
         if on_batch and csv_path:
             on_batch(1)
+        self._finish_sites(kwargs.get("run_id"))
         on_stage("export")
         out_path.parent.mkdir(parents=True, exist_ok=True)
         with out_path.open("w", newline="", encoding="utf-8") as f:
@@ -98,6 +101,22 @@ class Harness:
             writer.writerow(["https://a.example.com", "ok", "jo@example.com", "", "", "", self.note])
         out_path.with_name(f"{out_path.stem}-hypermail.csv").write_text("email,type\njo@example.com,author\n")
         return 0
+
+    def _finish_sites(self, run_id):
+        """Give the run's pending sites an outcome, through the functions the stages use."""
+        if run_id is None or self.sites == "leave":
+            return
+        with db.get_conn() as conn:
+            urls = [r["url"] for r in conn.execute(
+                "SELECT url FROM authors WHERE crawl_status = 'pending' AND url IN "
+                "(SELECT url FROM run_sites WHERE run_id = ?)", (run_id,))]
+        for url in urls:
+            if self.sites == "fail":
+                crawl._mark_crawl_failed(url, "timed out")
+            else:
+                crawl._mark_crawled(url, "page " * 20, None)
+                analyze._mark_done(url, ["jo@example.com"], [], [], [], "ok", "")
+        runstate.bind_results(run_id)    # the real pipeline pins just before export
 
     def _bridge(self, name, args):
         self.calls.append(name)

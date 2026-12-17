@@ -6,8 +6,8 @@
 1. runstate: site_status, counts, prepare, refresh-failure rule in bind_results, run_rows note — DONE
 2. runner: Run.continue_run (resume = wrapper) — DONE
 3. window API: list_runs fields, retry, refresh, results fields — DONE (tests/unit/test_window_passes.py)
-4. page (index.html / app.js / style.css)
-5. remaining spec §6 tests (window + UI harness)
+4. page (index.html / app.js / style.css) — DONE
+5. remaining spec §6 tests (window + UI harness) — DONE (3 UI tests; harness `sites` option)
 
 ## Decisions and deviations
 - An unpinned site whose live `authors` row is analysed (another run did it) is `failed` by the spec's table; `retry` is therefore offered and `prepare` adopts it (bind first) and queues nothing.
@@ -18,3 +18,4 @@
 ## Progress / tests
 - M1+M2: tests/unit/test_run_passes.py (21 tests). Suite 776 passed.
 - M3: Suite 783 passed. `can_resume` for stopped runs is always true (see runner deviation).
+- M4+M5: page + UI tests. Suite 786 passed. Next: mutation checks of the 3 named tests, final report.
