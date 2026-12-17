@@ -39,10 +39,12 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 | 2.1 Eligibility core, export history | merged with #17 | `specs/pr-2.1.md`, on the backup branch after `cbad37f`. |
 | 2.2 Results: Websites and Mailing List | merged with #17 | `specs/pr-2.2.md`, on the backup branch after `a149996`. Accepted deviations: a Note column (a failed refresh shows there); a run with no stored list shows its saved rows and no Mailing List; ticking doesn't re-filter, so a row doesn't vanish under the pointer. |
 | 2.3 Recipient actions and exports | merged as #18 | `specs/pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
-| 3.1 Award Library foundation | PR open, waiting for the owner | `specs/pr-3.1.md`. Accepted deviations: `ordinal`/`var_values` moved to `recipe.py` (the engine imports crawl4ai); extra strictness (recipe site on the award site, 500 editions, 2 MB); a recipe with no manifest entry is listed under its id. |
+| 3.1 Award Library foundation | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.1.md`. Accepted deviations: `ordinal`/`var_values` moved to `recipe.py` (the engine imports crawl4ai); extra strictness (recipe site on the award site, 500 editions, 2 MB); a recipe with no manifest entry is listed under its id. |
 | 3.2 Collect and the shared review | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.2.md`. Accepted deviations: `collections.job` groups one Collect's editions; `estimate` also returns one site's range; `plan_from_collections` also refuses samples and mixed awards; failed-page counts of past collections come from the stored error text. |
-| 3.3 Guided discovery | spec drafted | |
-| 3.4–3.6 | not started | |
+| 3.3 Guided discovery | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.3.md`. Accepted deviations: the structure question offers the start page's internal links (what discovery hands an asker), not the candidate groups; the discovery and collection snapshots report a job failure as `problem`, not `error` (a 3.2 latent bug: the page read it as a lost bridge); only a ready result gets a token; `award_meta` is written at Approve in the API thread (the award doesn't exist before). Prices filled in at review: 2 / 10 US dollars per million tokens. |
+| 3.4 Corrections as labels | spec drafted (`specs/pr-3.4.md`) | |
+| 3.5 Combined awards, new editions, retry | spec drafted (`specs/pr-3.5.md`) | |
+| 3.6 Share an award by file | spec drafted (`specs/pr-3.6.md`) | |
 
 ## Changed files (PR 1.1)
 - New: `src/author_crawler/diagnostics.py`, `tests/unit/test_diagnostics.py`, `tests/ui/` (harness and four
@@ -52,6 +54,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 3.3 (on top of 3.2): 1068 passed. Claude's proposal used without confirmation, Claude asked without permission, a stale question id, Approve without `recipe_ready`, a `library` or clashing id, and innerHTML for a link text each fail without their fixes; the orchestrator added a test for "Claude isn't asked again once it can't be" (it passed under the mutation before) and re-checked an answer naming a page not asked. Not checked: a real browser, a real Claude call.
 - PR 3.2 (on top of 3.1): 1020 passed. Zero yield, Stop, samples in history, `store_list` associations, unscrubbed URL export and first-wins pairs each fail without their fixes; a run starting during a collection fails without its guard (re-checked by the orchestrator). Not checked: a live award site, a real browser fetcher's Stop.
 - PR 3.1 (on `main` after #18): 962 passed. Off-site editions, version 2, history ignoring sample/partial, the frozen path, textContent, year-major order and unlisted recipes each fail without their fixes (year order re-checked by the orchestrator). Not checked: a real PyInstaller build.
 - PR 2.3 (on `main` after #17): 899 passed. One file only, preview equals written, changed-since-preview writes nothing, history only from the mailing-list export, the export file mode, exact-address blocks and the free-mail refusal before asking each fail without their fixes (free-mail re-checked by the orchestrator).
@@ -75,8 +78,8 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 - #16: first start offline (`AUTHOR_CRAWLER_HOME=/tmp/ac-test`) → Retry download → back online → retry works.
 
 ## Next steps
-1. PRs 1.2 to 2.2 were merged as #17 and 2.3 as #18; the owner tests them together on the Mac. PR 3.1
-   is open from `claude/clever-wozniak-1s2tvz` with 3.2 as its own commit.
-2. Owner asleep (2026-12-17, evening): keep building Phase 3 on the backup branch (`local/pr-1.2` in
-   the worktree). 3.0, the live recipe check, needs the owner's machine.
+1. PRs 1.2 to 2.2 were merged as #17 and 2.3 as #18; the owner tests them together on the Mac. PR #19
+   holds 3.1, 3.2 and 3.3, one commit each, from `claude/clever-wozniak-1s2tvz`.
+2. Owner asleep (2026-12-17): keep building Phase 3 on the backup branch (`local/pr-1.2` in the
+   worktree), next 3.4 from its spec. 3.0, the live recipe check, needs the owner's machine.
 3. Owner checks above, when the owner is at the Mac.
