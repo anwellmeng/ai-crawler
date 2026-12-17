@@ -27,7 +27,7 @@ from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
 from .ingest import ListError, read_list
-from .config import OUTPUTS_DIR
+from .config import FREE_MAIL_DOMAINS, OUTPUTS_DIR
 from .runner import Run
 from .suppress import listed_in, load_do_not_email, scrub
 
@@ -50,8 +50,8 @@ BUSY = "A run is in progress. Stop it or wait for it to finish first."
 
 # Sentences from runner.py and export.py that are already fit to show.
 _EMAIL_COLUMNS = ("author_emails", "rep_emails", "check_emails")
-_REMOVED_NOTE = re.compile(r"(\d+) address(?:es)? removed: on your do-not-email list")
-_OLD_NOTE = "on your do-not-email list: "  # runs from before the note stopped naming them
+_NAME_BAD = re.compile(r"[^A-Za-z0-9 _.\-]")
+_DOMAIN = re.compile(r"(?:[a-z0-9\-]+\.)+[a-z0-9\-]+")
 _PLAIN_STARTS = {"Claude refused the request": "claude_refused", "The file has no usable": "list_unreadable",
                  "Some steps had work": "nothing_succeeded", "The run stopped early": "run_incomplete"}
 # What the page offers next, by kind of problem. The rest have no button.
@@ -131,61 +131,6 @@ def _first(chosen) -> str | None:
     return str(chosen) if chosen else None
 
 
-def _mail_list(path: Path) -> Path:
-    """The mailing list export writes beside a CSV."""
-    return path.with_name(f"{path.stem}-hypermail.csv")
-
-
-def _copy_allowed(source: Path, dest: Path, entries: set[str]) -> None:
-    """Copy one of a run's CSVs without the addresses on the do-not-email list.
-    A run's files keep the list as it was when the run ended."""
-    from .export import _remove_listed, _replace_file
-
-    with source.open(newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        header = list(reader.fieldnames or [])
-        rows = list(reader)
-    lines = []
-    for row in rows:
-        if "email" in header:  # the mailing list: one address a row
-            if listed_in(row["email"], entries):
-                continue
-        else:
-            row, listed = _remove_listed(row, entries)
-            _unmention(row, listed, entries)
-        lines.append([scrub(row[name] or "", entries) for name in header])
-    _replace_file(dest, header, lines)
-
-
-def _unmention(row: dict, listed: list[str], entries: set[str]) -> None:
-    """Keep the note and status of a row truthful: a count of what was removed,
-    never the addresses, also for the note an older run wrote."""
-    from .export import removed_note
-
-    removed = len(listed)
-    notes = []
-    for note in (row.get("note") or "").split("; "):
-        counted = _REMOVED_NOTE.fullmatch(note)
-        if counted:
-            removed += int(counted[1])
-            continue
-        if note.startswith(_OLD_NOTE):
-            removed += len(note.removeprefix(_OLD_NOTE).split(", "))
-            continue
-        if note.startswith("exported before: "):  # one note, addresses joined with ", "
-            addresses = note.removeprefix("exported before: ").split(", ")
-            kept = [a for a in addresses if not listed_in(a, entries)]
-            note = f"exported before: {', '.join(kept)}" if kept else ""
-        if note:
-            notes.append(note)
-    if removed:
-        notes.append(removed_note(removed))
-    row["note"] = "; ".join(notes)
-    if listed and row["status"] in ("ok", "form only") \
-            and not (row.get("author_emails") or row.get("rep_emails")):
-        row["status"] = "check by hand" if row.get("check_emails") else "do not email"
-
-
 def _mark_listed(rows: list[dict], entries: set[str], run_id: int | None = None) -> None:
     """For the screen only: give each row "do_not_email" (column -> the listed
     addresses in it). Ones export left out of the CSV are put back in the column
@@ -239,6 +184,7 @@ class Api:
         self._setup = {"browser": "installing", "percent": None, "problem": None}
         self._setup_thread: threading.Thread | None = None
         self._logged: set[tuple] = set()
+        self._export_preview: dict | None = None   # the mailing-list export being reviewed
         self._preview: dict | None = None   # {token, path, file_name, plan} of the list being reviewed
 
     # ── For app.py, not the page ──────────────────────────────────────────────
@@ -685,91 +631,147 @@ class Api:
             row["refresh_error"] = facts.get("refresh_error")
             row["refreshing"] = bool(facts.get("refreshing"))
 
-    @_safe
-    def save_results(self, run_id: int, dest_path: str | None = None, selection: list | None = None) -> dict:
-        """Write the website report and the mailing list. For a run with a stored list both come
-        from one evaluation of the database as it is now (and record the export); `selection`
-        names the addresses to mail (None: the default selection). A run from before lists were
-        kept copies its older files, which can't take a selection."""
-        run_id = int(run_id)
-        row = self._idle_run(run_id)
-        if selection is not None and not isinstance(selection, (list, tuple)):
-            raise _Refused("The selection must be a list of addresses.")
-        if not runstate.has_list(run_id):
-            if selection is not None:
-                raise _Refused("This run has no list of websites, so a selection can't be saved.")
-            return self._save_files(run_id, dest_path)
-        chosen = dest_path or _first(self._pick_save(f"contacts-{run_id}.csv"))
+    # ── Exports ───────────────────────────────────────────────────────────────
+    # Each export writes one file and nothing else. Only export_mailing_list adds history.
+
+    @staticmethod
+    def _file_name(row, run_id: int) -> str:
+        name = row["name"] or (Path(row["file_name"]).stem if row["file_name"] else "") or f"run-{run_id}"
+        return _NAME_BAD.sub("-", name)[:80] or f"run-{run_id}"
+
+    def _export_target(self, run_id: int, row, dest_path, suggested: str) -> Path | None:
+        """Where to write: the chosen path (a .csv), or None if the dialog was cancelled."""
+        chosen = dest_path or _first(self._pick_save(suggested))
         if not chosen:
-            return {"saved": False}
+            return None
         dest = Path(chosen)
         if dest.suffix.lower() != ".csv":
             dest = dest.with_name(dest.name + ".csv")
-        mail_path = _mail_list(dest)
         own = {(Path(row["csv_path"]).parent if row["csv_path"] else OUTPUTS_DIR / "runs").resolve()}
         if dest.parent.resolve() in own:
             raise _Refused("Choose a folder outside the app's own data.")
+        return dest
+
+    def _export_run(self, run_id: int):
+        run_id = int(run_id)
+        row = self._idle_run(run_id)
+        if not runstate.has_list(run_id):
+            raise _Refused("This run has no list of websites to export.")
+        return run_id, row
+
+    @staticmethod
+    def _entries_for_export() -> set[str]:
         try:
-            entries = load_do_not_email() or set()  # as it is now
+            return load_do_not_email() or set()
         except ValueError as exc:
-            raise _Refused(f"Nothing was saved. {exc}") from None
+            raise _Refused(f"Nothing was exported. {exc}") from None
 
-        preview = eligibility.load(run_id, entries=entries)
-        wanted = ([p["address"] for p in eligibility.chosen(preview)] if selection is None
-                  else sorted({str(a).strip() for a in selection if isinstance(a, str) and a.strip()}))
-        domains = {a.rpartition("@")[2].lower() for p in eligibility.chosen(preview, wanted) for a in [p["address"]]}
-        final = eligibility.load(run_id, recheck_domains=domains, entries=entries)  # the files come from this
+    @staticmethod
+    def _summary(evaluation, wanted) -> dict:
+        chosen = eligibility.chosen(evaluation, wanted)
+        keys = {p["address"].lower() for p in chosen}
+        left = {"excluded": 0, "exported_before": 0, "unticked": 0}
+        for p in evaluation.recipients:
+            if p["address"].lower() in keys:
+                continue
+            left["excluded" if p["excluded"] else "exported_before" if p["previously_exported"] else "unticked"] += 1
+        return {"total": len(chosen), "authors": sum(p["type"] == "author" for p in chosen),
+                "reps": sum(p["type"] == "rep" for p in chosen),
+                "publisher_possible": sum(bool(p["publisher_possible"]) for p in chosen),
+                "not_included": left, "blocked": dict(evaluation.counts["blocked"])}
+
+    def _remember_preview(self, run_id: int, wanted: list[str], summary: dict, evaluation) -> dict:
+        token = uuid.uuid4().hex
+        addresses = sorted(p["address"].lower() for p in eligibility.chosen(evaluation, wanted))
+        with self._lock:
+            self._export_preview = {"token": token, "run_id": run_id, "wanted": wanted,
+                                    "summary": summary, "addresses": addresses}
+        return {"token": token, **summary}
+
+    @_safe
+    def export_preview(self, run_id: int, selection: list) -> dict:
+        """What export_mailing_list would write for this selection, from the cached domain checks.
+        Writes nothing. Keeps one preview; a new one replaces it."""
+        run_id, _ = self._export_run(run_id)
+        if not isinstance(selection, (list, tuple)):
+            raise _Refused("The selection must be a list of addresses.")
+        wanted = sorted({str(a).strip() for a in selection if isinstance(a, str) and a.strip()})
+        evaluation = eligibility.load(run_id, entries=self._entries_for_export())
+        return self._remember_preview(run_id, wanted, self._summary(evaluation, wanted), evaluation)
+
+    @_safe
+    def export_mailing_list(self, token: str, dest_path: str | None = None) -> dict:
+        """Write the previewed mailing list, if nothing changed since the preview: the do-not-email
+        list is read again and the domains of the addresses to write are checked again. If
+        anything differs, nothing is written and the new preview comes back."""
+        with self._lock:
+            preview = self._export_preview
+            if preview is None or token != preview["token"]:
+                raise _Refused("Preview the mailing list again.")
+            self._export_preview = None  # a token is used once
+        run_id, row = self._export_run(preview["run_id"])
+        entries = self._entries_for_export()
+        wanted = preview["wanted"]
+        first = eligibility.load(run_id, entries=entries)
+        domains = {a.rpartition("@")[2].lower() for a in (p["address"] for p in eligibility.chosen(first, wanted))}
+        final = eligibility.load(run_id, recheck_domains=domains, entries=entries)
+        summary = self._summary(final, wanted)
+        addresses = sorted(p["address"].lower() for p in eligibility.chosen(final, wanted))
+        if summary != preview["summary"] or addresses != preview["addresses"]:
+            return {"changed": True, "preview": self._remember_preview(run_id, wanted, summary, final)}
+        dest = self._export_target(run_id, row, dest_path, f"mailing-list-{self._file_name(row, run_id)}.csv")
+        if dest is None:
+            return {"saved": False}
+        from .export import _MAIL_COLUMNS
         mail_rows = eligibility.mailing_rows(final, wanted)
-        written = {r[0].lower() for r in mail_rows}
-        dropped = {"dead": 0, "listed": 0}
-        for name in wanted:
-            if name.lower() not in written:
-                states = final.states(name)
-                for reason in dropped:
-                    if reason in states:
-                        dropped[reason] += 1
-                        break
-
-        def clean(cells):
-            return [scrub(c, entries) for c in cells]
-
+        cells = [[scrub(c, entries) for c in r] for r in mail_rows]
         recipients = [(r[0], r[1], r[3]) for r in mail_rows]
-        report = [clean(c) for c in eligibility.report_rows(final)]
-        mail_cells = [clean(c) for c in mail_rows]
-        recorded = self._write_and_record(run_id, dest, mail_path, report, mail_cells, recipients)
-        reply = {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path),
-                 "written": len(mail_rows), "dropped": dropped}
-        if not recorded:  # the files are in place; the app records the export when it next starts
+        recorded = self._write_recorded(run_id, dest, _MAIL_COLUMNS, cells, recipients)
+        reply = {"saved": True, "path": str(dest), "written": len(cells)}
+        if not recorded:  # the file is in place; the app records the export when it next starts
             reply["history_pending"] = True
         return reply
 
-    @staticmethod
-    def _write_and_record(run_id, dest: Path, mail_path: Path, report, mail_cells, recipients) -> bool:
-        """Both files through temp files, then the export is recorded: begin, replace both, finish.
-        Nothing is recorded unless both files are in place. Returns False if they are in place but
-        the record could not be finished: the event stays pending for recover_exports."""
-        from .export import _COLUMNS, _MAIL_COLUMNS
+    @_safe
+    def export_report(self, run_id: int, dest_path: str | None = None) -> dict:
+        """Write the website report, every site, and nothing else. Records nothing."""
+        run_id, row = self._export_run(run_id)
+        entries = self._entries_for_export()
+        dest = self._export_target(run_id, row, dest_path, f"websites-{self._file_name(row, run_id)}.csv")
+        if dest is None:
+            return {"saved": False}
+        from .export import _COLUMNS
+        final = eligibility.load(run_id, entries=entries)
+        cells = [[scrub(c, entries) for c in r] for r in eligibility.report_rows(final)]
+        self._write_recorded(run_id, dest, _COLUMNS, cells, None)
+        return {"saved": True, "path": str(dest), "written": len(cells)}
 
-        temps = [dest.with_name(dest.name + ".tmp"), mail_path.with_name(mail_path.name + ".tmp")]
-        event, replaced = None, False
+    @staticmethod
+    def _write_recorded(run_id, dest: Path, header, cells, recipients) -> bool:
+        """One file through a temp file of its own beside it, then os.replace. With `recipients`
+        the export is recorded: begin before the replace, finish after it. Returns False if the
+        file is in place but the record could not be finished (recover_exports puts it right)."""
+        import tempfile
+        event, replaced, temp = None, False, None
         try:
-            for path, header, lines in ((temps[0], _COLUMNS, report), (temps[1], _MAIL_COLUMNS, mail_cells)):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("w", newline="", encoding="utf-8") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(header)
-                    writer.writerows(lines)
-            try:
-                event = history.begin_export(run_id, mail_path, recipients)
-            except Exception:
-                logger.exception("Could not record the export of run %s", run_id)
-                raise _Refused("Nothing was saved: the app could not record which addresses were exported. "
-                               "The details are in the log file.") from None
-            # An older list at this path must not survive a failed save.
-            mail_path.unlink(missing_ok=True)
-            os.replace(temps[0], dest)
-            os.replace(temps[1], mail_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=dest.parent, prefix=".export-", suffix=".tmp")
+            temp = Path(name)
+            with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+                writer.writerows(cells)
+            if recipients is not None:
+                try:
+                    event = history.begin_export(run_id, dest, recipients)
+                except Exception:
+                    logger.exception("Could not record the export of run %s", run_id)
+                    raise _Refused("Nothing was saved: the app could not record which addresses were exported. "
+                                   "The details are in the log file.") from None
+            os.replace(temp, dest)
             replaced = True
+            if event is None:
+                return True
             try:
                 history.finish_export(event)
             except Exception:
@@ -777,43 +779,14 @@ class Api:
                 return False
             return True
         except OSError:
-            logger.exception("Could not save results to %s", dest)
-            raise _Refused("The files could not be saved there. Close them if they are open, "
+            logger.exception("Could not save the export to %s", dest)
+            raise _Refused("The file could not be saved there. Close it if it is open, "
                            "or choose another folder.") from None
         finally:
             if event is not None and not replaced:
                 history.drop_export(event)
-            for path in temps:
-                path.unlink(missing_ok=True)
-
-    def _save_files(self, run_id: int, dest_path: str | None) -> dict:
-        """A run with no stored list: copy its two files, without listed addresses."""
-        source = self._csv_of(run_id)
-        if not _mail_list(source).is_file():
-            raise _Refused("This run has no mailing list to save.")
-        chosen = dest_path or _first(self._pick_save(f"contacts-{run_id}.csv"))
-        if not chosen:
-            return {"saved": False}
-        dest = Path(chosen)
-        if dest.suffix.lower() != ".csv":
-            dest = dest.with_name(dest.name + ".csv")
-        mail_path = _mail_list(dest)
-        if dest.parent.resolve() == source.parent.resolve():
-            raise _Refused("Choose a folder outside the app's own data.")
-        try:
-            entries = load_do_not_email() or set()  # as it is now, not as at the run
-        except ValueError as exc:
-            raise _Refused(f"Nothing was saved. {exc}") from None
-        try:
-            # First, so a failed save can't leave an older list to be sent.
-            mail_path.unlink(missing_ok=True)
-            _copy_allowed(source, dest, entries)
-            _copy_allowed(_mail_list(source), mail_path, entries)
-        except OSError:
-            logger.exception("Could not save results to %s", dest)
-            raise _Refused("The files could not be saved there. Close them if they are open, "
-                           "or choose another folder.") from None
-        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path)}
+            if temp is not None:
+                temp.unlink(missing_ok=True)
 
     # ── Do-not-email list ─────────────────────────────────────────────────────
     # Allowed during a run: the file is replaced whole, and export reads it at the end.
@@ -856,6 +829,26 @@ class Api:
     @_safe
     def add_do_not_email(self, text: str) -> dict:
         return self._add_to_list(lambda: suppress.typed_entries(str(text or "")))
+
+    @_safe
+    def block_addresses(self, addresses: list) -> dict:
+        """Put exact addresses on the do-not-email list. Writes nothing if the list can't be read."""
+        if not isinstance(addresses, (list, tuple)):
+            raise _Refused("No addresses were given.")
+        chosen = [a.strip() for a in addresses if isinstance(a, str) and a.strip()]
+        if not chosen or any(a.startswith("@") for a in chosen):
+            raise _Refused("Nothing was added. Give email addresses.")
+        return self._add_to_list(lambda: suppress.typed_entries(" ".join(chosen)))
+
+    @_safe
+    def block_domain(self, domain: str) -> dict:
+        """Put @domain on the do-not-email list. Refuses a shared mail service."""
+        name = str(domain or "").strip().lower().lstrip("@")
+        if not _DOMAIN.fullmatch(name):
+            raise _Refused("Nothing was added. Give a domain such as example.com.")
+        if name in FREE_MAIL_DOMAINS:
+            raise _Refused(f"{name} is shared by many people. Block single addresses instead.")
+        return self._add_to_list(lambda: suppress.typed_entries("@" + name))
 
     @_safe
     def import_do_not_email(self) -> dict:

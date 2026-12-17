@@ -46,6 +46,15 @@ class ApiBase(Base):
         with open(path, newline="", encoding="utf-8") as f:
             return list(csv.DictReader(f))
 
+    def ticked(self, run_id):
+        """The page's starting selection."""
+        return [p["address"] for p in self.api.review(run_id)["recipients"] if p["selected_by_default"]]
+
+    def export(self, run_id, selection=None, name="out.csv", **kwargs):
+        """Preview, then export to a file in the desk folder. Returns (preview, reply)."""
+        preview = self.api.export_preview(run_id, self.ticked(run_id) if selection is None else selection)
+        return preview, self.api.export_mailing_list(preview["token"], self.dest(name), **kwargs)
+
     def history_state(self):
         return (self.q("SELECT * FROM export_events"), self.q("SELECT address FROM exported ORDER BY address"))
 
@@ -73,28 +82,27 @@ class TestTheReportedBug(ApiBase):
         self.assertEqual([r["address"] for r in review["recipients"]], ["joe@b.test"])
         self.assertEqual(review["counts"]["blocked"]["listed"], 1)
 
-        saved = self.api.save_results(run_id, self.dest())
-        self.assertEqual([r["email"] for r in self.read(saved["mail_list_path"])], ["joe@b.test"])
-        report = {r["url"]: r["status"] for r in self.read(saved["csv_path"])}
-        self.assertEqual(report, {A: "do not email", B: "ok"})
-        self.assertNotIn("jane@a.test", Path(saved["csv_path"]).read_text() + Path(saved["mail_list_path"]).read_text())
+        _, saved = self.export(run_id)
+        self.assertEqual([r["email"] for r in self.read(saved["path"])], ["joe@b.test"])
+        report = self.api.export_report(run_id, self.dest("report.csv"))
+        self.assertEqual({r["url"]: r["status"] for r in self.read(report["path"])}, {A: "do not email", B: "ok"})
+        self.assertNotIn("jane@a.test", Path(saved["path"]).read_text() + Path(report["path"]).read_text())
 
-    def test_preview_equals_saved_after_a_list_change(self):
-        run_id = make_run([{"url": A, "author": ["a1@a.test", "a2@a.test"], "rep": ["agent@a.test"]},
-                           {"url": B, "author": ["b1@b.test"]}])
-        self.listed("a2@a.test")
-        shown = self.api.review(run_id)
-        self.listed("a2@a.test", "b1@b.test")  # the list changes after the preview
-        later = self.api.review(run_id)
-        saved = self.api.save_results(run_id, self.dest())
-        rows = self.read(saved["mail_list_path"])
-        self.assertEqual(later["counts"]["recipients"]["selected"], len(rows))
-        self.assertEqual(sorted(r["address"] for r in later["recipients"] if r["selected_by_default"]),
-                         sorted(r["email"] for r in rows))
-        self.assertEqual(shown["counts"]["recipients"]["selected"], 3)  # the earlier preview was stale
+    def test_preview_equals_written_after_an_exclusion_a_list_add_and_a_domain_block(self):
+        run_id = make_run([{"url": A, "author": ["a1@a.test", "a2@a.test", "a3@a.test"], "rep": ["agent@a.test"]},
+                           {"url": B, "author": ["b1@b.test", "b2@bad.test"]}])
+        self.api.exclude(run_id, ["a1@a.test"])
+        self.api.block_addresses(["a2@a.test"])
+        self.api.block_domain("bad.test")
+        wanted = [p["address"] for p in self.api.review(run_id)["recipients"]]
+        preview = self.api.export_preview(run_id, wanted)
+        saved = self.api.export_mailing_list(preview["token"], self.dest())
+        rows = self.read(saved["path"])
+        self.assertEqual(preview["total"], len(rows))
         self.assertEqual(saved["written"], len(rows))
-        statuses = {r["url"]: r["status"] for r in self.read(saved["csv_path"])}
-        self.assertEqual(statuses, {r["url"]: r["status"] for r in self.api.results(run_id)["rows"]})
+        self.assertEqual(sorted(r["email"] for r in rows), ["a1@a.test", "a3@a.test", "agent@a.test", "b1@b.test"])
+        self.assertEqual((preview["authors"], preview["reps"]), (3, 1))
+        self.assertEqual(preview["blocked"]["listed"], 2)
 
 
 class TestHistory(ApiBase):
@@ -102,18 +110,24 @@ class TestHistory(ApiBase):
         super().setUp()
         self.run_id = make_run([{"url": A, "author": ["jane@a.test"]}, {"url": B, "rep": ["agent@b.test"]}])
 
-    def test_nothing_but_a_save_adds_history(self):
+    def test_nothing_but_a_mailing_list_export_adds_history(self):
         before = self.history_state()
         self.api.results(self.run_id)
         self.api.review(self.run_id)
         self.api.exclude(self.run_id, ["jane@a.test"])
         self.api.include(self.run_id, ["jane@a.test"])
-        self.assertEqual(self.api.save_results(self.run_id)["saved"], False)  # dialog cancelled
+        self.api.export_report(self.run_id, self.dest("report.csv"))
+        self.api.block_addresses(["nobody@a.test"])
         self.assertEqual(self.history_state(), before)
+        preview = self.api.export_preview(self.run_id, self.ticked(self.run_id))
+        self.assertEqual(self.api.export_mailing_list(preview["token"]), {"saved": False})  # dialog cancelled
+        self.assertEqual(self.history_state(), before)
+        preview = self.api.export_preview(self.run_id, self.ticked(self.run_id))
         with patch.object(os, "replace", side_effect=OSError("disk full")):
-            self.assertIn("could not be saved", self.api.save_results(self.run_id, self.dest())["error"])
+            reply = self.api.export_mailing_list(preview["token"], self.dest())
+        self.assertIn("could not be saved", reply["error"])
         self.assertEqual(self.history_state(), before)
-        self.assertEqual(list((self.tmp / "desk").glob("*")) if (self.tmp / "desk").exists() else [], [])
+        self.assertEqual([p.name for p in (self.tmp / "desk").glob("*")], ["report.csv"])  # no temp file left
 
     def test_a_run_export_records_nothing_but_the_terminal_export_does(self):
         out = runner.OUTPUTS_DIR / "runs" / "run.csv"
@@ -126,26 +140,28 @@ class TestHistory(ApiBase):
         self.assertEqual(export.export(batch_id=9, out_path=self.tmp / "cli.csv"), 0)
         self.assertEqual([r["address"] for r in self.history_state()[1]], ["agent@b.test", "jane@a.test"])
 
-    def test_a_save_records_exactly_the_written_addresses(self):
-        saved = self.api.save_results(self.run_id, self.dest())
-        self.assertEqual((saved["saved"], saved["written"], saved["dropped"]), (True, 2, {"dead": 0, "listed": 0}))
+    def test_an_export_records_exactly_the_written_addresses(self):
+        _, saved = self.export(self.run_id)
+        self.assertEqual((saved["saved"], saved["written"]), (True, 2))
         (event,) = self.q("SELECT * FROM export_events")
-        self.assertEqual((event["status"], event["run_id"], event["path"]), ("done", self.run_id, saved["mail_list_path"]))
+        self.assertEqual((event["status"], event["run_id"], event["path"]), ("done", self.run_id, saved["path"]))
         self.assertEqual([r["address"] for r in self.q("SELECT address FROM export_recipients ORDER BY address")],
                          ["agent@b.test", "jane@a.test"])
         self.assertEqual([r["address"] for r in self.history_state()[1]], ["agent@b.test", "jane@a.test"])
 
     def test_a_second_save_leaves_out_what_was_saved_unless_selected(self):
-        self.api.save_results(self.run_id, self.dest("one.csv"))
+        self.export(self.run_id, name="one.csv")
         review = self.api.review(self.run_id)
         self.assertEqual(review["counts"]["recipients"]["previously_exported"], 2)
         self.assertEqual(review["counts"]["recipients"]["selected"], 0)
-        second = self.api.save_results(self.run_id, self.dest("two.csv"))
+        _, second = self.export(self.run_id, name="two.csv")
         self.assertEqual(second["written"], 0)
-        third = self.api.save_results(self.run_id, self.dest("three.csv"), ["JANE@a.test"])
-        self.assertEqual([r["email"] for r in self.read(third["mail_list_path"])], ["jane@a.test"])
+        _, third = self.export(self.run_id, ["JANE@a.test"], name="three.csv")
+        self.assertEqual([r["email"] for r in self.read(third["path"])], ["jane@a.test"])
         self.assertEqual(len(self.q("SELECT * FROM export_events WHERE status = 'done'")), 3)
-        self.assertEqual(self.read(third["mail_list_path"])[0]["exported_before"][:2], "20")
+        self.assertEqual(self.read(third["path"])[0]["exported_before"][:2], "20")
+        shown = {p["address"]: p["previously_exported"] for p in self.api.review(self.run_id)["recipients"]}
+        self.assertTrue(all(shown.values()))
 
     def test_legacy_rows_from_another_batch_and_the_runs_own_are_previously_exported(self):
         with db.get_conn() as conn:
@@ -170,9 +186,9 @@ class TestHistory(ApiBase):
 
     def test_files_in_place_but_the_record_failing_leaves_a_pending_event_that_recovery_finishes(self):
         with patch.object(history, "finish_export", side_effect=sqlite3.OperationalError("locked")):
-            saved = self.api.save_results(self.run_id, self.dest())
+            _, saved = self.export(self.run_id)
         self.assertTrue(saved["saved"] and saved["history_pending"])
-        self.assertTrue(Path(saved["csv_path"]).is_file() and Path(saved["mail_list_path"]).is_file())
+        self.assertTrue(Path(saved["path"]).is_file())
         self.assertEqual([e["status"] for e in self.q("SELECT status FROM export_events")], ["pending"])
         self.assertEqual(history.recover_exports(), (1, 0))
         self.assertEqual([e["status"] for e in self.q("SELECT status FROM export_events")], ["done"])
@@ -180,10 +196,16 @@ class TestHistory(ApiBase):
 
     def test_if_the_history_cannot_be_recorded_nothing_is_written(self):
         with patch.object(history, "begin_export", side_effect=sqlite3.OperationalError("locked")):
-            reply = self.api.save_results(self.run_id, self.dest())
+            _, reply = self.export(self.run_id)
         self.assertIn("could not record", reply["error"])
         self.assertFalse((self.tmp / "desk").exists() and list((self.tmp / "desk").iterdir()))
         self.assertEqual(self.history_state(), ([], []))
+
+    def test_a_move_that_fails_drops_the_event(self):
+        with patch.object(os, "replace", side_effect=OSError("disk full")):
+            _, reply = self.export(self.run_id)
+        self.assertIn("could not be saved", reply["error"])
+        self.assertEqual(self.q("SELECT * FROM export_events"), [])
 
 
 class TestExclusions(ApiBase):
@@ -196,9 +218,13 @@ class TestExclusions(ApiBase):
         self.assertEqual(reply["counts"]["recipients"]["excluded"], 1)
         self.assertEqual(reply["counts"]["recipients"]["selected"], 1)
         self.assertEqual(self.q("SELECT address FROM run_exclusions"), [{"address": "jane@a.test"}])
-        saved = self.api.save_results(self.run_id, self.dest())
-        self.assertEqual([r["email"] for r in self.read(saved["mail_list_path"])], ["joe@a.test"])
+        _, saved = self.export(self.run_id)
+        self.assertEqual([r["email"] for r in self.read(saved["path"])], ["joe@a.test"])
         self.assertEqual(self.api.include(self.run_id, ["jane@a.test"])["counts"]["recipients"]["excluded"], 0)
+        people = {p["address"]: p for p in self.api.review(self.run_id)["recipients"]}
+        self.assertTrue(people["jane@a.test"]["selected_by_default"])    # undone: back to the default
+        self.assertFalse(people["joe@a.test"]["selected_by_default"])    # joe was exported
+        self.assertEqual(people["jane@a.test"]["excluded"], None)
 
     def test_they_survive_a_new_api_and_a_refresh(self):
         self.api.exclude(self.run_id, ["jane@a.test"])
@@ -233,41 +259,49 @@ class TestProtections(ApiBase):
                                 "check": ["maybe@a.test"]},
                                {"url": B, "rep": ["good@a.test"]}])
             self.listed("listed@a.test")
-            saved = self.api.save_results(run_id, self.dest(), ["good@a.test", "listed@a.test", "dead@gone.test",
-                                                                "maybe@a.test", "stranger@x.test"])
+            preview, saved = self.export(run_id, ["good@a.test", "listed@a.test", "dead@gone.test",
+                                                  "maybe@a.test", "stranger@x.test"])
+            report = self.api.export_report(run_id, self.dest("report.csv"))
         self.assertEqual(saved["written"], 1)
-        self.assertEqual(saved["dropped"], {"dead": 1, "listed": 1})
-        both = Path(saved["csv_path"]).read_text() + Path(saved["mail_list_path"]).read_text()
-        self.assertEqual([r["email"] for r in self.read(saved["mail_list_path"])], ["good@a.test"])
+        self.assertEqual((preview["total"], preview["blocked"]["listed"], preview["blocked"]["dead"]), (1, 1, 1))
+        both = Path(saved["path"]).read_text() + Path(report["path"]).read_text()
+        self.assertEqual([r["email"] for r in self.read(saved["path"])], ["good@a.test"])
         self.assertNotIn("listed@a.test", both)
-        self.assertNotIn("dead@gone.test", Path(saved["mail_list_path"]).read_text())
-        self.assertNotIn("maybe@a.test", Path(saved["mail_list_path"]).read_text())
+        self.assertNotIn("dead@gone.test", Path(saved["path"]).read_text())
+        self.assertNotIn("maybe@a.test", Path(saved["path"]).read_text())
         self.assertEqual([r["address"] for r in self.q("SELECT address FROM export_recipients")], ["good@a.test"])
 
     def test_a_listed_address_in_a_web_address_is_scrubbed_from_the_report(self):
         run_id = make_run([{"url": "https://a.test/?e=jane%40a.test", "author": ["joe@a.test"]}])
         self.listed("jane@a.test")
-        saved = self.api.save_results(run_id, self.dest())
-        self.assertNotIn("jane", Path(saved["csv_path"]).read_text().lower())
+        saved = self.api.export_report(run_id, self.dest())
+        self.assertNotIn("jane", Path(saved["path"]).read_text().lower())
 
-    def test_an_unreadable_list_saves_nothing_and_review_has_no_recipients(self):
+    def test_an_unreadable_list_exports_nothing_and_review_has_no_recipients(self):
         run_id = make_run([{"url": A, "author": ["jane@a.test"]}])
         suppress.DO_NOT_EMAIL.write_text("no addresses in here\n")
-        self.assertIn("Nothing was saved", self.api.save_results(run_id, self.dest())["error"])
+        self.assertIn("Nothing was exported", self.api.export_preview(run_id, ["jane@a.test"])["error"])
+        self.assertIn("Nothing was exported", self.api.export_report(run_id, self.dest())["error"])
+        self.assertIn("Nothing was added", self.api.block_addresses(["x@a.test"])["error"])
+        self.assertIn("Nothing was added", self.api.block_domain("a.test")["error"])
+        self.assertFalse((self.tmp / "desk").exists())
         review = self.api.review(run_id)
         self.assertEqual((review["recipients"], review["websites"]), ([], []))
         self.assertIn("Nothing can be reviewed", review["list_error"])
         self.assertIn("not marked", self.api.results(run_id)["list_error"])
         self.assertEqual(self.history_state(), ([], []))
 
-    def test_saving_over_the_apps_own_files_is_refused(self):
+    def test_exporting_into_the_apps_own_folder_is_refused(self):
         run_id = self.run_with_csv([{"url": A, "author": ["jane@a.test"]}])
-        reply = self.api.save_results(run_id, str(runner.OUTPUTS_DIR / "runs" / "mine.csv"))
-        self.assertIn("outside the app's own data", reply["error"])
+        own = str(runner.OUTPUTS_DIR / "runs" / "mine.csv")
+        preview = self.api.export_preview(run_id, ["jane@a.test"])
+        self.assertIn("outside the app's own data", self.api.export_mailing_list(preview["token"], own)["error"])
+        self.assertIn("outside the app's own data", self.api.export_report(run_id, own)["error"])
+        self.assertFalse(Path(own).exists())
 
 
 class TestCache(ApiBase):
-    def test_save_rechecks_exactly_the_selected_domains_and_drops_a_dead_one(self):
+    def test_export_rechecks_exactly_the_selected_domains_and_asks_again_if_one_went_dead(self):
         run_id = make_run([{"url": A, "author": ["jane@a.test", "joe@b.test", "jim@c.test"]}])
         asked = []
 
@@ -281,13 +315,21 @@ class TestCache(ApiBase):
             self.assertEqual(asked, [{"a.test", "b.test", "c.test"}])
             self.api.review(run_id)                      # nothing new to look up
             self.assertEqual(len(asked), 1)
+            preview = self.api.export_preview(run_id, ["jane@a.test", "joe@b.test"])
+            self.assertEqual(preview["total"], 2)
             self.dead_now = True
-            saved = self.api.save_results(run_id, self.dest(), ["jane@a.test", "joe@b.test"])
-        self.assertEqual(asked[1:], [{"a.test", "b.test"}])
-        self.assertEqual([r["email"] for r in self.read(saved["mail_list_path"])], ["joe@b.test"])
-        self.assertEqual((saved["written"], saved["dropped"]), (1, {"dead": 1, "listed": 0}))
+            changed = self.api.export_mailing_list(preview["token"], self.dest())
+            self.assertEqual(asked[1:], [{"a.test", "b.test"}])
+            self.assertTrue(changed["changed"])
+            self.assertFalse((self.tmp / "desk").exists())            # nothing written
+            self.assertEqual(self.history_state(), ([], []))
+            self.assertEqual((changed["preview"]["total"], changed["preview"]["blocked"]["dead"]), (1, 1))
+            self.assertIn("error", self.api.export_mailing_list(preview["token"], self.dest()))  # the old token is spent
+            saved = self.api.export_mailing_list(changed["preview"]["token"], self.dest())
+        self.assertEqual([r["email"] for r in self.read(saved["path"])], ["joe@b.test"])
+        self.assertEqual(saved["written"], 1)
         self.assertEqual([r["address"] for r in self.q("SELECT address FROM export_recipients")], ["joe@b.test"])
-        report = {r["url"]: r for r in self.read(saved["csv_path"])}
+        report = {r["url"]: r for r in self.read(self.api.export_report(run_id, self.dest("r.csv"))["path"])}
         self.assertEqual(report[A]["status"], "ok")  # joe@b.test and jim@c.test stay sendable
         self.assertIn("jane@a.test", report[A]["check_emails"])
 
@@ -306,3 +348,84 @@ class TestUnansweredDomain(ApiBase):
                 review = self.api.review(run_id)
                 self.assertEqual([p["address"] for p in review["recipients"]], ["joe@b.test"])
         self.assertEqual(asked, [{"slow.test", "b.test"}])
+
+
+class TestExportRules(ApiBase):
+    def setUp(self):
+        super().setUp()
+        self.run_id = make_run([{"url": A, "author": ["jane@a.test", "joe@a.test"]}, {"url": B, "rep": ["agent@b.test"]}],
+                               name="My: run/1")
+
+    def test_one_file_only_in_each_direction(self):
+        desk = self.tmp / "desk"
+        desk.mkdir()
+        (desk / "x-hypermail.csv").write_text("keep me")
+        self.api.export_report(self.run_id, str(desk / "x.csv"))
+        self.assertEqual((desk / "x-hypermail.csv").read_text(), "keep me")
+        self.assertEqual(sorted(p.name for p in desk.iterdir()), ["x-hypermail.csv", "x.csv"])
+        (desk / "y.csv").write_text("keep me too")
+        preview = self.api.export_preview(self.run_id, self.ticked(self.run_id))
+        self.api.export_mailing_list(preview["token"], str(desk / "y-hypermail.csv"))
+        self.assertEqual((desk / "y.csv").read_text(), "keep me too")
+        self.assertEqual(sorted(p.name for p in desk.iterdir()), ["x-hypermail.csv", "x.csv", "y-hypermail.csv", "y.csv"])
+        self.assertIn("email,", (desk / "y-hypermail.csv").read_text())
+        self.assertEqual(self.history_state()[1][0]["address"], "agent@b.test")
+
+    def test_the_report_records_nothing_and_has_every_site(self):
+        reply = self.api.export_report(self.run_id, self.dest("r.csv"))
+        self.assertEqual((reply["saved"], reply["written"]), (True, 2))
+        self.assertEqual(self.history_state(), ([], []))
+        self.assertEqual([r["url"] for r in self.read(reply["path"])], [A, B])
+
+    def test_the_suggested_file_names_are_safe(self):
+        asked = []
+        api = self.api_for(pick_save=lambda name: asked.append(name))
+        preview = api.export_preview(self.run_id, ["jane@a.test"])
+        self.assertEqual(api.export_mailing_list(preview["token"]), {"saved": False})
+        api.export_report(self.run_id)
+        self.assertEqual(asked, ["mailing-list-My- run-1.csv", "websites-My- run-1.csv"])
+
+    def test_the_preview_counts_each_address_once_and_a_token_is_used_once(self):
+        self.api.exclude(self.run_id, ["jane@a.test"])
+        preview = self.api.export_preview(self.run_id, ["agent@b.test"])
+        self.assertEqual((preview["total"], preview["authors"], preview["reps"]), (1, 0, 1))
+        self.assertEqual(preview["not_included"], {"excluded": 1, "exported_before": 0, "unticked": 1})
+        self.assertIn("error", self.api.export_mailing_list("nonsense", self.dest()))
+        self.assertTrue(self.api.export_mailing_list(preview["token"], self.dest())["saved"])
+        self.assertIn("error", self.api.export_mailing_list(preview["token"], self.dest("b.csv")))
+        newer = self.api.export_preview(self.run_id, ["joe@a.test"])
+        self.assertIn("error", self.api.export_mailing_list(preview["token"], self.dest("c.csv")))
+        self.api.export_preview(self.run_id, ["joe@a.test"])  # a newer preview replaces the older
+        self.assertIn("error", self.api.export_mailing_list(newer["token"], self.dest("d.csv")))
+
+    def test_an_address_put_on_the_list_after_the_preview_is_not_written(self):
+        preview = self.api.export_preview(self.run_id, ["jane@a.test", "joe@a.test"])
+        self.listed("jane@a.test")
+        changed = self.api.export_mailing_list(preview["token"], self.dest())
+        self.assertTrue(changed["changed"])
+        self.assertFalse((self.tmp / "desk").exists())
+        self.assertEqual(changed["preview"]["total"], 1)
+        saved = self.api.export_mailing_list(changed["preview"]["token"], self.dest())
+        self.assertEqual([r["email"] for r in self.read(saved["path"])], ["joe@a.test"])
+
+    def test_a_running_run_refuses_exports(self):
+        with patch.object(self.api._run, "snapshot", lambda: {"run_id": self.run_id, "state": "running"}):
+            self.assertIn("still going", self.api.export_preview(self.run_id, [])["error"])
+            self.assertIn("still going", self.api.export_report(self.run_id, self.dest())["error"])
+
+    def test_block_domain_refuses_free_mail_and_nonsense_and_lists_the_domain(self):
+        for bad in ("gmail.com", "@Gmail.com", "nonsense", "a b.test", ""):
+            self.assertIn("error", self.api.block_domain(bad), bad)
+        self.assertIn("shared by many people", self.api.block_domain("gmail.com")["error"])
+        self.assertFalse(suppress.DO_NOT_EMAIL.with_suffix(".txt").exists())
+        run2 = make_run([{"url": "https://c.test/", "author": ["z@a.test"]}])
+        self.assertEqual(self.api.block_domain("@A.test")["added"], 1)
+        for run in (self.run_id, run2):
+            self.assertNotIn("a.test", " ".join(p["address"] for p in self.api.review(run)["recipients"]))
+        self.assertEqual(self.api.get_do_not_email()["entries"], ["@a.test"])
+
+    def test_block_addresses_takes_addresses_only(self):
+        self.assertIn("error", self.api.block_addresses(["@a.test"]))
+        self.assertIn("error", self.api.block_addresses([]))
+        self.assertEqual(self.api.block_addresses(["Jane@a.test"])["added"], 1)
+        self.assertEqual([p["address"] for p in self.api.review(self.run_id)["recipients"]], ["joe@a.test", "agent@b.test"])
