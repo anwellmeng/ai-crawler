@@ -32,12 +32,13 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Status
 | PR | State | Notes |
 |---|---|---|
-| 1.1 Window recovery | PR #16 open, waiting for the owner | Implementer restarted at medium effort (the first launch had no effort set and was stopped; the second one reviewed and kept the Python files the first had begun). |
-| 1.2 Schema v2, run membership | reviewed; waiting for #16 to merge | Spec: `specs/pr-1.2.md`. Built in the worktree `/home/user/ai-crawler-1.2` (local branch `local/pr-1.2`), pushed for safety to `claude/app-pr-1.2-wip` with the owner's OK (no PR). Carried onto the main branch after #16 merges. |
+| 1.1 Window recovery | merged as #16 | |
+| 1.2 Schema v2, run membership | PR #17 open, waiting for the owner | Spec: `specs/pr-1.2.md`. Built in the worktree `/home/user/ai-crawler-1.2` (local branch `local/pr-1.2`), pushed for safety to `claude/app-pr-1.2-wip` with the owner's OK. Carried onto the main branch as one commit (`b22a1b6`). |
 | 1.3 Resume / Retry / Refresh | reviewed; waits for 1.2 to merge | `specs/pr-1.3.md`. Built on top of 1.2 in the same worktree; commits after `eda8c92` on `claude/app-pr-1.2-wip` are PR 1.3's. |
 | 1.4 Pre-run review, reuse age | reviewed; waits for 1.3 to merge | `specs/pr-1.4.md` (with §3b: the rescan after a stop, a PR 1.2/1.3 gap). Built on top of 1.3 in the same worktree; commits after `df95235` on `claude/app-pr-1.2-wip` are PR 1.4's. |
 | 2.1 Eligibility core, export history | reviewed; waits for 1.4 to merge | `specs/pr-2.1.md`, on the backup branch after `cbad37f`. |
-| 2.2–2.3 Review and export UI | specs drafted | `specs/pr-2.1.md`, `pr-2.2.md`, `pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
+| 2.2 Results: Websites and Mailing List | reviewed; waits for 2.1 to merge | `specs/pr-2.2.md`, on the backup branch after `a149996`. Accepted deviations: a Note column (a failed refresh shows there); a run with no stored list shows its saved rows and no Mailing List; ticking doesn't re-filter, so a row doesn't vanish under the pointer. |
+| 2.3 Recipient actions and exports | spec drafted | `specs/pr-2.3.md`. Owner decision (2026-12-17): old `exported` records count as previously exported (option A); old runs need no special care. |
 | Phase 3 | not started | |
 
 ## Changed files (PR 1.1)
@@ -48,6 +49,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 2.2 (local, on top of 2.1): 886 passed. View website highlights both sites, Back restores filters and scroll, and Save sends only the ticked addresses: each fails without its fix (Save re-checked by the orchestrator).
 - PR 2.1 (local, on top of 1.4): 876 passed. The reported bug, "runs record nothing", the protections and preview-equals-saved fail without their fixes ("runs record nothing" re-checked by the orchestrator).
 - PR 1.4 (local, on top of 1.3): 828 passed. The 180/181 boundary, "none never crawls outdated", the narrower scope and the three §3b tests fail without their fixes (scope and §3b re-checked by the orchestrator).
 - PR 1.3 (local, on top of 1.2): 786 passed. Retry-visits-failures, skipped-is-recrawled and failed-refresh-keeps-pin tests fail without their fixes.
@@ -60,13 +62,14 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Blockers
 - None. Owner-only checks later: real pywebview window on a Mac, any paid run.
 
-## Owner checks waiting (owner away from the Mac, 2026-12-17)
-Do these together when back at the Mac; none blocks merging #16 on review alone.
+## Owner checks waiting (owner back at the Mac, 2026-12-17)
+- Install the app extra first (`python3 -m pip install -e ".[app]" -c packaging/constraints.txt`): the window failed with `No module named 'webview'` without it.
+- #17: `data/backups/` holds a `pipeline-<time>-before-v2.db`; `PRAGMA user_version` is 2; `status` works (369 authors, seen).
 - #16: wrong key → run ends with Open Settings → save the right key → start again.
-- #16: first start offline → Retry download → back online → retry works.
+- #16: first start offline (`AUTHOR_CRAWLER_HOME=/tmp/ac-test`) → Retry download → back online → retry works.
 
 ## Next steps
-1. PRs 1.2, 1.3 and 1.4 are built, reviewed and documented (worktree; backup branch `claude/app-pr-1.2-wip`; 1.2 ends at `eda8c92`, 1.3 at `df95235`). 2.1 is built and reviewed too. Next to build: 2.2 from `specs/pr-2.2.md`, on top. PR 1.2 is open as #17 (1.1 merged as #16).
-2. After the owner merges #16: restart `claude/clever-wozniak-1s2tvz` from `main`, carry the PR 1.2
-   commits over (squashed), push, open the PR.
+1. PRs 1.2 to 2.2 are built, reviewed and documented (worktree; backup branch `claude/app-pr-1.2-wip`; 1.2 ends at `eda8c92`, 1.3 at `df95235`, 1.4 at `cbad37f`, 2.1 at `a149996`). Next to build: 2.3 from `specs/pr-2.3.md`, on top.
+2. After the owner merges #17: restart `claude/clever-wozniak-1s2tvz` from `main`, carry PR 1.3
+   (`git diff eda8c92 df95235`) over as one commit, push, open its PR. Then 1.4, 2.1 and 2.2 the same way.
 3. Owner checks above, when the owner is at the Mac.
