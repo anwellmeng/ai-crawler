@@ -222,6 +222,63 @@ def retryable_urls(run_id: int, urls=None) -> list[str]:
                 if (wanted is None or r["url"] in wanted) and _is_retryable(r, _status_of(r))]
 
 
+def _requeue_failed(conn, r) -> str:
+    """Put an unpinned failed site back in the queue: "analyze" for a failed
+    analysis, else "crawl" (the crawl failed, the analysis was skipped for too
+    little text, or it is an old-model row)."""
+    if r["crawl_status"] == "crawled" and r["analyze_status"] == "failed":
+        conn.execute("UPDATE authors SET analyze_status = 'pending' WHERE url = ?", (r["url"],))
+        return "analyze"
+    conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (r["url"],))
+    return "crawl"
+
+
+def apply_review(run_id: int, kinds: dict[str, str], refresh_urls=()) -> dict:
+    """What a run does with the sites of a reviewed list (see planning.classify),
+    once its list is stored. `kinds` maps page_key -> kind; `refresh_urls` are the
+    outdated sites the user chose to refresh. Sites are matched to the run's
+    sites by page_key, not by the url as written in the list.
+
+    - reuse, and outdated sites not chosen: pinned to their latest snapshot now.
+    - outdated sites chosen: pinned the same way, with a refresh request and the
+      row set to pending (as prepare("refresh") does).
+    - retry: queued as prepare("retry") queues an unpinned failed site.
+    - new: nothing; the row is pending already.
+    Returns {"pinned", "refresh", "crawl", "analyze"} counts.
+    """
+    from .ingest import _key
+    wanted = {k for k in map(_key, refresh_urls) if k is not None}
+    done = {"pinned": 0, "refresh": 0, "crawl": 0, "analyze": 0}
+    with get_conn() as conn:
+        rows = {}
+        for r in conn.execute(_site_rows(), (run_id,)).fetchall():
+            key = _key(r["url"])
+            if key is not None:
+                rows.setdefault(key, r)
+        for key, kind in kinds.items():
+            r = rows.get(key)
+            if r is None or kind == "new":
+                continue
+            url = r["url"]
+            if kind == "retry":
+                if r["result_id"] is None and _status_of(r) == "failed":
+                    done[_requeue_failed(conn, r)] += 1
+                continue
+            if kind not in ("reuse", "outdated") or r["result_id"] is not None:
+                continue
+            latest = conn.execute("SELECT MAX(id) FROM site_results WHERE url = ?", (url,)).fetchone()[0]
+            if latest is None:
+                continue
+            conn.execute("UPDATE run_sites SET result_id = ? WHERE run_id = ? AND url = ?", (latest, run_id, url))
+            done["pinned"] += 1
+            if kind == "outdated" and key in wanted:
+                conn.execute("UPDATE run_sites SET refresh_requested_at = datetime('now'), refresh_error = NULL "
+                             "WHERE run_id = ? AND url = ?", (run_id, url))
+                conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (url,))
+                done["refresh"] += 1
+    return done
+
+
 def prepare(run_id: int, action: str, urls=None) -> dict:
     """Queue what a pass of `action` ("resume", "retry", "refresh") works on.
 
@@ -253,12 +310,7 @@ def prepare(run_id: int, action: str, urls=None) -> dict:
             if not _is_retryable(r, status):
                 continue
             if status == "failed":
-                if r["crawl_status"] == "crawled" and r["analyze_status"] == "failed":
-                    conn.execute("UPDATE authors SET analyze_status = 'pending' WHERE url = ?", (url,))
-                    queued["analyze"] += 1
-                else:  # crawl failed, analysis skipped (too little text), or an old-model row
-                    conn.execute("UPDATE authors SET crawl_status = 'pending' WHERE url = ?", (url,))
-                    queued["crawl"] += 1
+                queued[_requeue_failed(conn, r)] += 1
                 continue
             # a pinned site with a sub-page problem or a failed refresh
             better = conn.execute(

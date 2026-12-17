@@ -18,10 +18,11 @@ import logging
 import os
 import re
 import threading
+import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import db, keychain, runstate, suppress
+from . import db, keychain, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 _INPUT_TYPES = (".csv", ".xlsx")
 _NAME_LENGTH = 80  # of a run's name
+_TEXT_LENGTH = 200  # of a list's cell shown in the review
 
 MISSING_KEY = "No API key is set. Add your Anthropic API key in Settings."
 BAD_KEY = "Claude did not accept the API key. Check it in Settings."
@@ -236,6 +238,7 @@ class Api:
         self._setup = {"browser": "installing", "percent": None, "problem": None}
         self._setup_thread: threading.Thread | None = None
         self._logged: set[tuple] = set()
+        self._preview: dict | None = None   # {token, path, file_name, plan} of the list being reviewed
 
     # ── For app.py, not the page ──────────────────────────────────────────────
 
@@ -353,22 +356,76 @@ class Api:
         path = _first(self._pick_file())
         return {"path": path, "name": Path(path).name if path else None}
 
-    @_safe
-    def start(self, path: str) -> dict:
+    def _read_checked(self, path):
+        """The list in the file at `path`, as start has always checked it."""
         file = Path(str(path or ""))
         if file.suffix.lower() not in _INPUT_TYPES:
             raise _Refused("Choose a .csv or .xlsx file.")
         if not file.is_file():
             raise _Refused("That file could not be found. Choose it again.")
         try:
-            plan = read_list(file)  # here, so a list that can't be used creates no run
+            return file, read_list(file)  # here, so a list that can't be used creates no run
         except ListError as exc:
             raise _Refused(exc.message) from None
+
+    def _begin(self, plan, file_name: str, review, refresh) -> dict:
         with self._lock:
             self._ready_to_run()
-            run_id = self._run.start(plan, file.name)
+            run_id = self._run.start(plan, file_name,
+                                     kinds={s.key: s.kind for s in review.sites}, refresh=refresh)
+            self._preview = None
             self._watch()
         return {"run_id": run_id}
+
+    @_safe
+    def preview_list(self, path: str) -> dict:
+        """Read a list and say what a run on it would do. Writes nothing; keeps
+        the list in memory (one at a time) for start_reviewed."""
+        file, plan = self._read_checked(path)
+        review = planning.classify(plan, planning.reuse_days())
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._preview = {"token": token, "path": str(file), "file_name": file.name, "plan": plan}
+        return {"token": token, "file_name": file.name, "total": len(review.sites), "counts": dict(review.counts),
+                "unusable": [{"line": line, "text": text[:_TEXT_LENGTH]} for line, text in review.unusable[:10]],
+                "unusable_total": len(review.unusable), "blocked": review.blocked, "repeated": review.repeated,
+                "outdated": [{"url": s.url, "age_days": s.age_days} for s in review.outdated()],
+                "reuse_days": review.reuse_days}
+
+    @_safe
+    def cancel_preview(self) -> dict:
+        with self._lock:
+            self._preview = None
+        return {}
+
+    @_safe
+    def start_reviewed(self, token: str, refresh) -> dict:
+        """Start the run for the previewed list. `refresh`: "all", "none" or a
+        list of the preview's outdated urls to fetch again; the rest are reused."""
+        with self._lock:
+            preview = self._preview
+        if preview is None or token != preview["token"]:
+            raise _Refused("Choose the list again.")
+        plan = preview["plan"]
+        review = planning.classify(plan, planning.reuse_days())  # the database as it is now
+        if refresh == "all":
+            chosen = [s.url for s in review.outdated()]
+        elif refresh == "none":
+            chosen = []
+        elif isinstance(refresh, (list, tuple)) and all(isinstance(u, str) for u in refresh):
+            chosen = list(refresh)
+        else:
+            raise _Refused("Choose websites from the list.")
+        if not set(chosen) <= {s.url for s in review.outdated()}:
+            raise _Refused("Choose websites from the list.")
+        return self._begin(plan, preview["file_name"], review, chosen)
+
+    @_safe
+    def start(self, path: str) -> dict:
+        """A preview and a start that reuses every older result."""
+        file, plan = self._read_checked(path)
+        review = planning.classify(plan, planning.reuse_days())
+        return self._begin(plan, file.name, review, [])
 
     @_safe
     def stop(self) -> dict:
