@@ -358,6 +358,8 @@ class Run:
         if not exported and has_list(run_id):
             try:
                 from .export import export
+                from .runstate import bind_results
+                await _in_thread(bind_results, run_id)  # a stopped run shows pinned results too
                 if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
                                     out_path=out_path, record=record) != 0:
                     # No CSV, also after a stop or another failure: say why.

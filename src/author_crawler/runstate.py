@@ -19,13 +19,16 @@ def has_list(run_id: int) -> bool:
 
 def has_work(run_id: int) -> bool:
     """True if a site of the run still needs the browser or the model: its
-    `authors` row is waiting to be crawled, or crawled and waiting for analysis."""
+    `authors` row is waiting to be crawled, or crawled and waiting for analysis,
+    or is one the rescan would fetch a contact page for."""
+    from .crawl import RESCAN_CANDIDATE
     with get_conn() as conn:
         return conn.execute(
-            """SELECT 1 FROM authors
+            f"""SELECT 1 FROM authors
                WHERE url IN (SELECT url FROM run_sites WHERE run_id = ?)
                  AND (crawl_status = 'pending'
-                      OR (crawl_status = 'crawled' AND analyze_status = 'pending'))
+                      OR (crawl_status = 'crawled' AND analyze_status = 'pending')
+                      OR ({RESCAN_CANDIDATE}))
                LIMIT 1""",
             (run_id,),
         ).fetchone() is not None

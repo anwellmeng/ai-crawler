@@ -323,7 +323,7 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
         run = get_run(run_id)
         if run is not None and run["batch_id"] is not None:
             exported_batch = run["batch_id"]
-    earlier = exported_before(exported_batch)
+    earlier = exported_before(exported_batch, any_other_batch=run_id is not None)
 
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
     # stored: a domain can come back or go, so every export looks again.

@@ -225,6 +225,9 @@ class TestRuns(Base):
         self.assertEqual(reply["counts"], {"ok": 1, "form only": 1})
         run = api.list_runs()["runs"][0]
         self.assertEqual((run["state"], run["has_results"], run["can_resume"]), ("finished", True, False))
+        self.assertIsNone(run["history_note"])
+        db.update_run(run_id, history_note="Rebuilt from older records.")
+        self.assertEqual(api.list_runs()["runs"][0]["history_note"], "Rebuilt from older records.")
 
         reply = api.save_results(run_id)
         self.assertEqual(reply["mail_list_path"], str(saved.parent / "mine-hypermail.csv"))
@@ -290,7 +293,9 @@ class TestRuns(Base):
         run_id = self.finished(api)
         with db.get_conn() as conn:  # the run's CSV: j@ (author), old@ (check)
             conn.execute(
-                "INSERT INTO authors (url, author_emails, rep_emails, check_emails) VALUES (?, ?, ?, ?)",
+                "INSERT INTO authors (url, author_emails, rep_emails, check_emails) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(url) DO UPDATE SET author_emails = excluded.author_emails, "
+                "rep_emails = excluded.rep_emails, check_emails = excluded.check_emails",
                 ("https://a.example.com", "j@a.example.com; gone@a.example.com",
                  "Agent@no.test; dead@a.example.com", "old@a.example.com"))
         suppress.DO_NOT_EMAIL.write_text("j@a.example.com\ngone@a.example.com\n@no.test\n")

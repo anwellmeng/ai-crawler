@@ -26,12 +26,15 @@ Milestones per the brief: (1) schema/migration/snapshots/reconcile/crawled_at/re
 - [x] M5 rebuild of pre-v2 runs + v1 fixture migration tests
 - [x] M6 remaining tests (test_schema_v2, test_run_membership, test_migration_v2, test_runstate)
 
+## Review fixes (round 2)
+1. test_window_api test now upserts its authors row (approved edit, nothing else changed).
+2. `suppress.exported_before(batch, any_other_batch=True)` used only by run exports (`batch_id != ?`); CLI unchanged.
+3. `crawl.RESCAN_CANDIDATE` SQL constant shared by `rescan()` and `runstate.has_work`.
+4. Fallback export in `Run._execute` binds results first (worker thread).
+5. `history_note` shown in Previous runs (`ui/app.js`), `list_runs` assertion, one UI test.
+
 ## Existing tests
-- Only fakes in tests/unit/test_runner.py were edited (accept `run_id=None`).
-- ONE existing test fails and is left unchanged: `tests/unit/test_window_api.py::TestRuns::test_results_mark_listed_addresses_and_put_back_those_left_out_of_the_run`.
-  It inserts `authors` row `https://a.example.com` itself after a run with a faked `run_pipeline`; the run now stores its list
-  (real `store_list`) before the pipeline, so the row already exists (UNIQUE). Suggested edit: `INSERT OR REPLACE` / UPDATE.
+- Edits: fakes in tests/unit/test_runner.py (`run_id=None`) and the approved upsert in test_window_api.py.
 
 ## Test results
-Full suite: 750 passed, 1 failed (the test above).
-Acceptance test (tests/unit/test_run_membership.py) verified to FAIL against PR 1.1 code (git archive of cdff2e1 in the scratchpad + this test file): A shows only Alpha.
+Full suite: 755 passed, 0 failed. Tests for 2, 3 and 4 were each confirmed to fail with their fix reverted.

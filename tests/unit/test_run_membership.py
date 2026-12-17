@@ -120,6 +120,34 @@ class Membership(unittest.TestCase):
         self.assertEqual(db.get_run(run_a)["sites"], 2)
         self.assertEqual(list(self.csv_of(run_b)), [BETA, GAMMA])
 
+    def test_a_resumed_older_run_flags_addresses_a_later_run_exported(self):
+        _, run_a = self.run_list(self.write_list("a.csv", ALPHA, BETA), hang_after=ALPHA)
+        _, run_b = self.run_list(self.write_list("b.csv", BETA, GAMMA))
+        beta_address = self.csv_of(run_b)[BETA]["author_emails"]
+        with db.get_conn() as c:   # B's export recorded it, under B's (later) batch
+            self.assertEqual([r["address"] for r in c.execute("SELECT address FROM exported "
+                                                              "WHERE batch_id = ?", (db.get_run(run_b)["batch_id"],))
+                              if r["address"] == beta_address], [beta_address])
+        r = runner.Run()
+        r.resume(run_a)
+        r.join(10)
+        path = Path(db.get_run(run_a)["csv_path"])
+        with path.with_name(f"{path.stem}-hypermail.csv").open(newline="") as f:
+            flags = {row["email"]: row["exported_before"] for row in csv.DictReader(f)}
+        self.assertTrue(flags[beta_address])                       # B exported it first
+        (alpha_address,) = [a for a in flags if a.startswith("alpha")]
+        self.assertEqual(flags[alpha_address], "")                 # A's own export is not "before"
+
+    def test_a_stopped_run_pins_its_sites_before_writing_its_csv(self):
+        _, first = self.run_list(self.write_list("b.csv", BETA))   # Beta analysed by an earlier run
+        self.assertEqual(db.get_run(first)["state"], "finished")
+        _, run_a = self.run_list(self.write_list("a.csv", ALPHA, BETA), hang_after=ALPHA)
+        self.assertEqual(db.get_run(run_a)["state"], "stopped")
+        with db.get_conn() as c:
+            pins = {r["url"]: r["result_id"] for r in c.execute("SELECT * FROM run_sites WHERE run_id = ?", (run_a,))}
+        self.assertIsNotNone(pins[BETA])
+        self.assertIsNone(pins[ALPHA])      # not analysed yet: nothing to pin
+
 
 class ListStorage(unittest.TestCase):
     """read_list and store_list: what the file says, and what the database keeps."""

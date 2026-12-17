@@ -142,6 +142,21 @@ class PinningTest(unittest.TestCase):
             conn.execute("UPDATE authors SET analyze_status = 'done'")
         self.assertFalse(runstate.has_work(run_id))
 
+    def test_a_site_the_rescan_would_fetch_is_work(self):
+        run_id = self.make_run(ALPHA)
+        with db.get_conn() as conn:
+            conn.execute("""UPDATE authors SET crawl_status = 'crawled', analyze_status = 'done',
+                            author_emails = '', rep_emails = '', check_emails = '', rescanned = 0,
+                            page_status = 'contact_page_missing',
+                            contact_page_url = 'https://alpha.example.com/contact'""")
+        self.assertTrue(runstate.has_work(run_id))
+        with db.get_conn() as conn:
+            conn.execute("UPDATE authors SET rescanned = 1")
+        self.assertFalse(runstate.has_work(run_id))
+        with db.get_conn() as conn:   # an address was found: nothing to rescan
+            conn.execute("UPDATE authors SET rescanned = 0, author_emails = 'a@alpha.example.com'")
+        self.assertFalse(runstate.has_work(run_id))
+
 
 class WindowTest(Base):
     def setUp(self):

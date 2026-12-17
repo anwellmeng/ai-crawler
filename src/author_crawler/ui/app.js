@@ -211,6 +211,7 @@ function renderRuns() {
       fillCounts(counts, run.counts);
       item.append(counts);
       if (run.sites) item.append(el("p", `${run.sites} websites · Claude cost: ${money(run.cost)}`, "muted"));
+      if (run.history_note) item.append(el("p", run.history_note, "muted"));
       if (run.problem) {
         const problem = el("div", undefined, "problem");
         renderProblem(problem, run.problem);

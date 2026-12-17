@@ -511,6 +511,16 @@ async def _rescan_one(crawler, job, run_config, semaphore):
         return url, ((final, markdown) if gained else None), None
 
 
+# Which rows rescan() may fetch a contact page for. One definition: runstate.has_work
+# uses it too, to know whether a run still needs the browser and the model.
+RESCAN_CANDIDATE = """crawl_status = 'crawled' AND analyze_status = 'done'
+                 AND rescanned = 0 AND page_status = 'contact_page_missing'
+                 AND COALESCE(contact_page_url, '') != ''
+                 AND COALESCE(author_emails, '') = ''
+                 AND COALESCE(rep_emails, '') = ''
+                 AND COALESCE(check_emails, '') = ''"""
+
+
 async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
                  run_id: int | None = None) -> int:
     """Fetch, once, the contact page the model said it could not see.
@@ -521,13 +531,8 @@ async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int
     where, params = scope(run_id, batch_id)
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT url, markdown, contact_page_url, crawl_error FROM authors
-               WHERE crawl_status = 'crawled' AND analyze_status = 'done'
-                 AND rescanned = 0 AND page_status = 'contact_page_missing'
-                 AND COALESCE(contact_page_url, '') != ''
-                 AND COALESCE(author_emails, '') = ''
-                 AND COALESCE(rep_emails, '') = ''
-                 AND COALESCE(check_emails, '') = ''""" + where,
+            "SELECT url, markdown, contact_page_url, crawl_error FROM authors WHERE "
+            + RESCAN_CANDIDATE + where,
             params,
         ).fetchall()
 
