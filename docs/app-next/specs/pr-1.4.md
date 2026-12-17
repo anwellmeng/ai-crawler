@@ -84,6 +84,37 @@ Move the matching into an ingest helper both can use (e.g. `ingest.stored_urls(c
   use. Make sure PR 1.3's actions still reach every site they prepare: retry and refresh set a
   request or leave the site unpinned.
 
+## 3b. The rescan after a stop (fixes a PR 1.2/1.3 gap)
+Today a stopped run is bound at the stop (`_execute`'s fallback) and again by `prepare()` on Resume,
+so every site analysed before the stop is pinned. Resume then runs the rescan over those pinned
+sites: it fetches the contact page, analyses it again (Claude cost) and makes a newer snapshot, which
+`bind_results` never adopts because the pin has no refresh request. With §3's narrower scope the
+rescan wouldn't run at all, and those sites would lose it for good. Fix:
+- `bind_results(run_id, *, final=True)`. With `final=False`, an **unpinned** site whose `authors`
+  row matches `crawl.RESCAN_CANDIDATE` is left unpinned: its rescan hasn't been tried. With
+  `final=True` everything is bound as today.
+- `final=True` only in `run_pipeline`'s bind at the end of a pass (after the rescan stage, so a
+  candidate still unrescanned there has no usable contact link and is pinned). `final=False` in
+  `_execute`'s stop/failure fallback and in `prepare()` (all actions).
+- `_status_of`: an unpinned site whose row is crawled, analysed (`analyze_status = 'done'`) and has
+  `author_emails IS NOT NULL` is **pending**, not failed. (Only a deferred candidate can be in that
+  state.) So it counts toward Resume, isn't retryable, and Retry never crawls it again.
+- Such a site is unpinned, so it is in the run's scope and `has_work` sees it.
+- `run_rows` already shows an unpinned site from its live row; no change.
+
+Tests (each must fail on the PR 1.3 code, and say how you checked):
+- stop after analyze, before the rescan → Resume → the rescan runs once for that site, and the run's
+  CSV shows the rescanned result;
+- a deferred site counts as pending, `can_resume` is true, `can_retry` is false for it, and Retry
+  doesn't call the fake crawl for it;
+- a candidate whose contact link isn't usable is pinned by the end-of-pass bind, so `has_work` is
+  false afterwards.
+
+## 3c. One worker step
+`store_list(plan, run_id)` and `apply_review(...)` run in **one** `_in_thread` call, so a stop can't
+fall between them (a thread can't be cancelled; a stop waits for it). `apply_review` matches the
+review's sites to `run_sites` rows by `page_key`, not by the url as written in the file.
+
 ## 4. Page
 All text goes in with `textContent`; no native dialogs.
 - **After Choose list**, the page calls `preview_list` and shows a review card in place of the bare
