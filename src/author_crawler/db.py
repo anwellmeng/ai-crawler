@@ -153,7 +153,7 @@ def init_db() -> None:
 
 # ── Schema versions ───────────────────────────────────────────────────────────
 # PRAGMA user_version: 0 for a database made before schema v2 (or a new file),
-# 2 after the v2 step of _migrate, 3 after the v3 step 4 after the v4 step and 5 after the v5 step (only new, empty tables). Older code ignores the version and keeps working on a
+# 2 after the v2 step of _migrate, 3 after the v3 step, 4 after the v4 step and 5 after the v5 step (v3 to v5 only add new, empty tables). Older code ignores the version and keeps working on a
 # v2 database: nothing it uses was renamed or dropped.
 
 _V2_TABLES = (

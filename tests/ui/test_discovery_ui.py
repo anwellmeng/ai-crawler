@@ -75,7 +75,7 @@ def test_the_panel_offers_claude_with_its_cost_when_a_key_is_set(ui):
     assert ui.page.locator("#add-cost").inner_text() == ""
     box.check()
     assert ui.page.locator("#add-cost").inner_text() == (
-        "Claude may be asked up to 2 questions while working this out; each costs about $0.12 (an estimate).")
+        "Claude may be asked up to 2 questions while working this out; each costs about $0.08 (an estimate).")
     box.uncheck()
     assert ui.page.locator("#add-cost").inner_text() == ""
     ui.page.click("#add-cancel")

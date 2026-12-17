@@ -363,6 +363,47 @@ class ChainAskerTest(Case):
         self.job.stop()
         self.finish()
 
+    def test_once_claude_cannot_be_asked_the_next_question_goes_to_the_user_only(self):
+        from author_crawler.scrapers.discover import AskAborted, ExtractAnswer, StructureAnswer, Unsettled
+
+        class Claude:
+            model = "claude-test"
+            calls = []
+
+            async def author_links(self, unsettled):
+                self.calls.append("extract")
+                raise AskAborted("HTTP 402: no credit")
+
+            async def listing_link(self, unsettled):
+                self.calls.append("structure")
+                return StructureAnswer("https://example.com/list", 0, "a guess")
+
+        class Window:
+            model = "you"
+            proposals = []
+
+            async def author_links(self, unsettled, proposal=None, note=""):
+                self.proposals.append(proposal)
+                return ExtractAnswer({}, "Labelled by you.")
+
+            async def listing_link(self, unsettled, proposal=None, note=""):
+                self.proposals.append(proposal)
+                return StructureAnswer(None, -1, "You found no link to a list.")
+
+        notices = []
+        claude, window = Claude(), Window()
+        chain = discovering.ChainAsker(window, claude, notices.append)
+        question = Unsettled("extract", "Which link?", [], [])
+
+        async def both():
+            await chain.author_links(question)
+            await chain.listing_link(Unsettled("structure", "Which page?", [], []))
+
+        asyncio.run(both())
+        self.assertEqual(claude.calls, ["extract"])           # no second request after the first was refused
+        self.assertEqual(len(notices), 1)                     # said once
+        self.assertEqual(window.proposals, [None, None])      # the user was asked both times, with no proposal
+
     def test_usage_is_recorded_per_reply_and_priced_even_when_the_answer_is_not_used(self):
         q = self.run_with(fake_anthropic(side_effect=counted(label_authors())))
         self.job.answer(q["id"], {"picks": {p["page"]: -1 for p in q["pages"]}})
@@ -399,7 +440,7 @@ class ChainAskerTest(Case):
             self.finish()
             self.assertEqual(self.claude_calls(), 0)
 
-    def test_the_price_placeholders_are_positive_numbers(self):
+    def test_the_prices_are_positive_numbers(self):
         for value in (config.DISCOVER_LLM_PRICE_INPUT, config.DISCOVER_LLM_PRICE_OUTPUT):
             self.assertIsInstance(value, (int, float))
             self.assertGreater(value, 0)
