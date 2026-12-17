@@ -41,8 +41,10 @@ backup first. Older code ignores the new tables. Running `init_db` twice changes
   `check_domains`: only bad domains are in the result.
   - It looks up only the domains with no cache row, or every domain when `recheck` is true, and
     stores definite answers (takes mail, or a definite problem) with `checked_at`.
-  - "could not be checked" is **never cached**. It is still returned as a problem, so the address
-    goes to check by hand, as now.
+  - "could not be checked" is stored with its time but treated as unknown: it is looked up again
+    only after 15 minutes (`RETRY_UNANSWERED_MINUTES`; changed in review so an offline screen isn't
+    slow on every open). Until it is answered it is returned as a problem, so the address goes to
+    check by hand, as now.
 - `export(run_id=…)` (the run's own files at the end of a pass) fills the cache from its check.
   The CLI export doesn't use the cache and is unchanged.
 - The views use the cache and look up only the domains never checked. An explicit save rechecks
