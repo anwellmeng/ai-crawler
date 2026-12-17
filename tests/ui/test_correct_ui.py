@@ -26,6 +26,40 @@ def browser():
         found.close()
 
 
+def mixed_site():
+    """Five books. The author's link says "Visit the author" on books 0 to 2 and "Homepage" on books 3 and 4."""
+    pages = sites.static_pages()
+    pages[f"{sites.HOST}/books/"] = sites.page("Books", "<h1>Books</h1>" + sites.cards([sites.NAMES[i] for i in range(5)]))
+    for i in range(5):
+        text = "Visit the author" if i < 3 else "Homepage"
+        pages[f"{sites.HOST}/book/{sites.NAMES[i]}/"] = sites.page(sites.title_of(i), (
+            f'<div class="entry"><h1>{sites.title_of(i)}</h1><p class="byline"><a href="{sites.author_site(i)}">{text}</a></p>'
+            f'<p class="imprint"><a href="{sites.publisher_site(i)}">Publisher</a></p></div>'))
+    return sites.Site(pages, f"{sites.HOST}/books/", {sites.author_site(i) for i in range(5)})
+
+
+def reach_flawed_result(harness):
+    """Answer the question with the author link on books 0 to 2 and None of these on 3 and 4: a result that took
+    three rows and nothing on two pages."""
+    harness.site_url = harness.site.start
+    open_add(harness)
+    fill_and_start(harness)
+    harness.page.wait_for_selector("#discovery-question button.primary")
+    box = harness.page.locator("#discovery-question")
+    for n in range(box.locator("ul.choices").count()):
+        group = box.locator("ul.choices").nth(n)
+        page = box.locator("p.muted").nth(n).inner_text()
+        book = int(next(str(i) for i in range(5) if f"/book/{sites.NAMES[i]}/" in page))
+        wanted = "-books.test" if book < 3 else "None of these"
+        group.locator("li", has_text=wanted).first.locator("input").check()
+    box.locator("button.primary").click()
+    harness.page.wait_for_selector("#discovery-approve", state="visible")
+
+
+def untaken(harness, n):
+    return harness.page.locator("#discovery-untaken > li").nth(n)
+
+
 def reach_result(harness):
     """Add the byline site, answer its question with the author links, and wait for the result card."""
     harness.site_url = harness.site.start
@@ -48,46 +82,61 @@ def first_row_correct(harness):
     harness.page.wait_for_selector("#discovery-sample ul.choices")
 
 
-def change_and_back(harness):
-    """Choose None of these, then the author's link again: the row is as it was, but it has been answered."""
-    pick(harness, "None of these")
-    pick(harness, "-books.test")
-
-
 def pick(harness, text):
     harness.page.locator("#discovery-sample ul.choices li", has_text=text).first.locator("input").check()
 
 
-def test_correcting_a_row_and_checking_shows_the_revised_sample_with_its_marks(browser):
-    harness = make_ui(browser, site=SITE)
+def test_correcting_pages_where_nothing_was_taken_gives_a_revised_sample_with_new_rows(browser):
+    harness = make_ui(browser, site=mixed_site())
     with run(harness):
-        reach_result(harness)
+        reach_flawed_result(harness)
+        assert harness.page.locator("#discovery-sample tbody tr").count() == 3
+        assert harness.page.locator("#discovery-untaken > li").count() == 2
         assert harness.page.locator("#discovery-check").is_disabled()
-        before = harness.page.locator("#discovery-sample tbody tr").count()
-        first_row_correct(harness)
-        # the current link is the one chosen, "None of these" is last
-        options = harness.page.locator("#discovery-sample ul.choices li")
-        assert options.last.inner_text() == "None of these"
-        assert options.locator("input:checked").count() == 1
-        assert "-books.test" in options.locator("input:checked").locator("xpath=../..").inner_text()
-        pick(harness, "None of these")
-        first = harness.page.locator("#discovery-sample tbody tr").first.locator("td")
-        assert first.nth(1).inner_text() == "(none of these)" and first.nth(2).inner_text() == "Corrected"
-        pick(harness, "-books.test")                      # back to the author's link: answered, as it was
-        assert first.nth(2).inner_text() == ""
+        assert harness.page.locator("#discovery-approve").is_visible()
+        for n in range(2):
+            untaken(harness, n).locator("button", has_text="Correct").click()
+            untaken(harness, n).locator("li", has_text="-books.test").first.locator("input").check()
+        # a correction is pending: the old rule can't be saved until it has been checked
+        assert harness.page.locator("#discovery-approve").is_hidden()
+        assert harness.page.locator("#discovery-unchecked").inner_text() == (
+            "Check your corrections first, or put the rows back as they were.")
         assert harness.page.locator("#discovery-check").is_enabled()
         harness.page.click("#discovery-check")
-        harness.page.wait_for_selector("#discovery-check", state="visible")
         harness.page.wait_for_function("document.getElementById('discovery-title').textContent.includes('Done')")
+        assert harness.page.locator("#discovery-sample tbody tr").count() == 5
+        marks = harness.page.locator("#discovery-sample tbody tr td:nth-child(3)").all_inner_texts()
+        assert marks.count("New") == 2
         assert "Rule:" in harness.page.locator("#discovery-rule").inner_text()
-        assert harness.page.locator("#discovery-sample tbody tr").count() >= 1
-        assert harness.page.locator("#discovery-approve").is_visible()
-        assert harness.page.locator("#discovery-again").is_visible()
         assert any("Your corrections" in t for t in harness.page.locator("#discovery-findings li").all_inner_texts())
+        assert harness.page.locator("#discovery-approve").is_visible()
+        assert harness.page.locator("#discovery-unchecked").inner_text() == ""
         assert create_of(harness.client).await_count == 0
         harness.page.click("#discovery-approve")
         harness.page.wait_for_selector("#discovery", state="hidden")
         assert (harness.tmp / "awards").exists()
+
+
+def test_putting_a_row_back_as_it_was_is_no_correction_and_approve_returns(browser):
+    harness = make_ui(browser, site=mixed_site())
+    with run(harness):
+        reach_flawed_result(harness)
+        untaken(harness, 0).locator("button", has_text="Correct").click()
+        untaken(harness, 0).locator("li", has_text="-books.test").first.locator("input").check()
+        assert harness.page.locator("#discovery-approve").is_hidden()
+        untaken(harness, 0).locator("li", has_text="None of these").locator("input").check()   # as it was
+        assert harness.page.locator("#discovery-check").is_disabled()
+        assert harness.page.locator("#discovery-approve").is_visible()
+        assert harness.page.locator("#discovery-unchecked").inner_text() == ""
+        # the same for a row that took a link
+        first_row_correct(harness)
+        pick(harness, "None of these")
+        first = harness.page.locator("#discovery-sample tbody tr").first.locator("td")
+        assert first.nth(2).inner_text() == "Corrected" and harness.page.locator("#discovery-approve").is_hidden()
+        pick(harness, "-books.test")
+        assert first.nth(2).inner_text() == ""
+        assert harness.page.locator("#discovery-check").is_disabled()
+        assert harness.page.locator("#discovery-approve").is_visible()
 
 
 def test_none_of_these_stops_with_the_reason_and_the_page_and_correct_again_keeps_the_answer(browser):
@@ -132,18 +181,17 @@ def test_candidate_text_with_html_is_shown_as_text(browser):
 
 
 def test_stop_during_a_check_keeps_the_earlier_result(browser):
-    harness = make_ui(browser, site=SITE)
+    harness = make_ui(browser, site=mixed_site())
     with run(harness):
-        reach_result(harness)
-        row_page = harness.page.locator("#discovery-sample tbody tr").first.locator("td").first.inner_text()
-        harness.fetcher = Hang(SITE.pages, hang_on=row_page)
-        first_row_correct(harness)
-        change_and_back(harness)
+        reach_flawed_result(harness)
+        harness.fetcher = Hang(mixed_site().pages, hang_on=f"{sites.HOST}/book/{sites.NAMES[3]}/")
+        untaken(harness, 0).locator("button", has_text="Correct").click()
+        untaken(harness, 0).locator("li", has_text="-books.test").first.locator("input").check()
         harness.page.click("#discovery-check")
         harness.page.wait_for_selector("#discovery-stop", state="visible")
         assert harness.fetcher.reached.wait(10)
         harness.page.click("#discovery-stop")
         harness.page.wait_for_selector("#discovery-stop", state="hidden")
         assert "earlier result is kept" in harness.page.locator("#discovery-notice").inner_text()
-        assert harness.page.locator("#discovery-approve").is_visible()
-        assert harness.page.locator("#discovery-check").is_enabled()
+        assert harness.page.locator("#discovery-sample tbody tr").count() == 3
+        assert harness.page.locator("#discovery-check").is_enabled()          # the answer is still there

@@ -1784,10 +1784,20 @@ function candidateList(entry, current, onPick) {
   return list;
 }
 
+function originalChoice(result, page) {
+  const row = result.sample.rows.find((r) => r.page === page);
+  const entry = result.pages.find((p) => p.page === page);
+  return row ? row.website : entry ? entry.current : null;
+}
+
+// Choosing what the row already had is no correction: the answer is dropped.
 function pickAnswer(page, value) {
-  corrections[page] = value;
+  if (value === originalChoice(discovery.result, page)) delete corrections[page];
+  else corrections[page] = value;
   renderDiscovery();
 }
+
+const hasCorrections = () => Object.keys(corrections).length > 0;
 
 function changeMark(result, row) {
   const many = result.per_page === "many";
@@ -1901,7 +1911,9 @@ function renderResult(s) {
     $("discovery-check-unchecked").replaceChildren(...check.unchecked.map((u) => el("li", u)));
   }
   $("discovery-check").hidden = !editable;
-  $("discovery-check").disabled = Object.keys(corrections).length === 0;
+  $("discovery-check").disabled = !hasCorrections();
+  $("discovery-unchecked").textContent = editable && hasCorrections()
+    ? "Check your corrections first, or put the rows back as they were." : "";
 }
 
 function answersToSend(result) {
@@ -1954,7 +1966,7 @@ function renderDiscovery() {
   const failedOrNone = !busy && s.state !== "idle" && !ready;
   $("discovery-stop").hidden = !busy;
   $("discovery-stop").disabled = s.state !== "running";
-  $("discovery-approve").hidden = !ready;
+  $("discovery-approve").hidden = !ready || hasCorrections();
   $("discovery-discard").hidden = busy || !s.token;
   const canRetry = failedOrNone && s.state !== "stopped" && !s.use_claude && discoveryOptions && discoveryOptions.key_set;
   $("discovery-retry").hidden = !canRetry;

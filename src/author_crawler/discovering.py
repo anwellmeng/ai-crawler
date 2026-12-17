@@ -345,31 +345,42 @@ class Discoverer:
         user was shown for that page (matched by page_key). Nothing is changed if any label is bad."""
         if not isinstance(labels, dict) or not labels:
             raise DiscoverError("Choose the author's website on at least one page first.")
+        def key_of(url) -> str:
+            try:
+                return page_key(str(url))
+            except ValueError:
+                raise DiscoverError("One of the web addresses is not usable.") from None
+
         known = {page_key(p["page"]): p for p in pending.get("pages", [])}
         many = pending.get("per_page") == "many"
-        merged = {k: dict(v) for k, v in session.items()}
+        # A session label of the wrong shape for this kind of recipe is ignored, and replaced below.
+        merged = {k: dict(v) for k, v in session.items()
+                  if isinstance(v.get("value"), dict) == many and (many or v.get("value") is None or isinstance(v["value"], str))}
+        checked = {}
         for page, value in labels.items():
-            entry = known.get(page_key(str(page))) if isinstance(page, str) else None
+            entry = known.get(key_of(page)) if isinstance(page, str) else None
             if entry is None:
                 raise DiscoverError("That page is not part of this result.")
-            links = {page_key(l["url"]): l["url"] for l in entry["links"]}
+            links = {key_of(l["url"]): l["url"] for l in entry["links"]}
             if many:
                 if not isinstance(value, dict) or not value or not all(isinstance(ok, bool) for ok in value.values()):
                     raise DiscoverError("Mark each link of a listing as an author website or not.")
-                if any(page_key(str(u)) not in links for u in value):
+                if any(key_of(u) not in links for u in value):
                     raise DiscoverError("One of the links is not on that page's list.")
-                value = {links[page_key(u)]: ok for u, ok in value.items()}
+                value = {links[key_of(u)]: ok for u, ok in value.items()}
             elif value is not None:
-                if not isinstance(value, str) or page_key(value) not in links:
+                if not isinstance(value, str) or key_of(value) not in links:
                     raise DiscoverError("That link is not one of the links offered for the page.")
-                value = links[page_key(value)]
-            merged[page_key(entry["page"])] = {"page": entry["page"], "value": value}
+                value = links[key_of(value)]
+            checked[page_key(entry["page"])] = {"page": entry["page"], "value": value}
+        merged.update(checked)
         # Rows the user left unchanged are approved, so they are labels too, whether or not the caller sent them.
         for entry in pending.get("pages", []):
             key = page_key(entry["page"])
             if many:
                 shown = {l["url"]: True for l in entry["links"]}
-                merged[key] = {"page": entry["page"], "value": {**shown, **(merged.get(key) or {}).get("value", {})}}
+                earlier = (merged.get(key) or {}).get("value")
+                merged[key] = {"page": entry["page"], "value": {**shown, **(earlier if isinstance(earlier, dict) else {})}}
             elif key not in merged and entry["current"]:
                 merged[key] = {"page": entry["page"], "value": entry["current"]}
         return merged

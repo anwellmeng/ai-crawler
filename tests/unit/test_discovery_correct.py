@@ -212,6 +212,23 @@ def snap_rule(pending):
     return pending["recipe"]["extract"]["rule"]
 
 
+class TestApiRefusals(DiscoveryApi):
+    def test_a_malformed_address_in_labels_is_a_refusal_and_nothing_starts(self):
+        self.site = BYLINE
+        self.api_.start_discovery("Demo", self.site.start)
+        from tests.unit.test_discovering import right_picks as picks
+        q = wait_for(lambda: self.api_.get_discovery()["question"], "question")
+        self.api_.answer_discovery(q["id"], {"picks": picks(q)})
+        snap = self.finish()
+        page = snap["result"]["pages"][0]["page"]
+        for labels in ({"http://[bad": None}, {page: "http://[bad"}):
+            reply = self.api_.correct_discovery(snap["token"], labels)
+            self.assertIn("error", reply)
+            self.assertNotIn("bridge", reply)
+            self.assertFalse(self.api_.get_discovery()["busy"])
+        self.assertEqual(self.api_.get_discovery()["token"], snap["token"])
+
+
 class TestApi(DiscoveryApi):
     def setUp(self):
         super().setUp()
@@ -279,3 +296,79 @@ class TestChanges(unittest.TestCase):
         after = [("https://a.test/", "https://p.test/"), ("https://c.test/", "https://p.test/")]
         statuses = sorted((c["status"], c["old"] or c["new"]) for c in discovering.compute_changes(before, after, True))
         self.assertEqual(statuses, [("new", "https://c.test/"), ("removed", "https://b.test/"), ("unchanged", "https://a.test/")])
+
+
+def pending_of(pages, per_page="one"):
+    return {"pages": pages, "per_page": per_page}
+
+
+def entry(page, links, current=None):
+    return {"page": page, "title": "T", "current": current, "links": [{"url": u, "text": "", "label": "", "context": ""} for u in links]}
+
+
+class TestShapes(unittest.TestCase):
+    A, B = "https://award.test/book/a/", "https://award.test/book/b/"
+
+    def test_a_session_label_of_the_wrong_shape_is_ignored_then_overwritten_never_a_crash(self):
+        many = pending_of([entry(self.A, ["https://x.test/", "https://y.test/"])], "many")
+        for bad in ("https://x.test/", None):
+            session = {dsc.page_key(self.A): {"page": self.A, "value": bad}}
+            merged = Discoverer._validated(many, {self.A: {"https://x.test/": False}}, session)
+            self.assertEqual(merged[dsc.page_key(self.A)]["value"], {"https://x.test/": False, "https://y.test/": True})
+            # and when the caller sends nothing for that page: the old shape is gone, the rows count as approved
+            merged = Discoverer._validated(pending_of([entry(self.A, ["https://x.test/"]), entry(self.B, ["https://y.test/"])], "many"),
+                                           {self.B: {"https://y.test/": True}}, session)
+            self.assertEqual(merged[dsc.page_key(self.A)]["value"], {"https://x.test/": True})
+        one = pending_of([entry(self.A, ["https://x.test/", "https://y.test/"], "https://x.test/")])
+        session = {dsc.page_key(self.A): {"page": self.A, "value": {"https://x.test/": True}}}
+        merged = Discoverer._validated(one, {self.A: "https://y.test/"}, session)
+        self.assertEqual(merged[dsc.page_key(self.A)]["value"], "https://y.test/")
+        merged = Discoverer._validated(one, {self.A: None}, session)
+        self.assertIsNone(merged[dsc.page_key(self.A)]["value"])
+        unlabelled = Discoverer._validated(pending_of([entry(self.A, ["https://x.test/"], "https://x.test/"), entry(self.B, ["https://x.test/"])]),
+                                           {self.B: None}, session)
+        self.assertEqual(unlabelled[dsc.page_key(self.A)]["value"], "https://x.test/")
+
+    def test_a_malformed_address_is_a_refusal_not_a_crash(self):
+        one = pending_of([entry(self.A, ["https://x.test/"], "https://x.test/")])
+        for labels in ({"http://[bad": None}, {self.A: "http://[bad"}):
+            with self.assertRaises(DiscoverError):
+                Discoverer._validated(one, labels, {})
+        many = pending_of([entry(self.A, ["https://x.test/"])], "many")
+        with self.assertRaises(DiscoverError):
+            Discoverer._validated(many, {self.A: {"http://[bad": True}}, {})
+
+
+class TestAnAuthorOnEveryPage(Case):
+    """The same author on every sampled detail page: chrome by the sample-wide rule, yet each row can be sent back."""
+
+    def test_unchanged_rows_plus_a_correction_elsewhere_are_accepted_and_checked(self):
+        from author_crawler.scrapers.engine import run_recipe
+        from author_crawler.scrapers.recipe import load_recipe
+        from tests.unit.test_relabel import SHARED as TEXT, recipe_dict
+        import asyncio
+        shared = "https://series-author.test/"
+        pages = sites.static_pages()
+        pages[BOOKS] = sites.page("Books", "<h1>Books</h1>" + sites.cards([sites.NAMES[i] for i in range(5)]))
+        for i in range(5):
+            pages[book_url(i)] = sites.page(sites.title_of(i), (
+                f'<div class="entry"><h1>{sites.title_of(i)}</h1><p class="byline"><a href="{shared}">{TEXT}</a></p>'
+                f'<p class="imprint"><a href="{sites.publisher_site(i)}">Publisher</a></p></div>'))
+        self.site = sites.Site(pages, BOOKS, {shared})
+        cache = dsc.CachingFetcher(FakeFetcher(pages), dsc.FetchBudget(100))
+        recipe = recipe_dict({"type": "link_text", "text": TEXT.lower()})
+        result = asyncio.run(run_recipe(load_recipe(recipe), cache, sample=5, progress=lambda l: None))
+        entries = asyncio.run(dsc.sample_pages(recipe, result, cache, "award.test"))
+        self.assertEqual(len(entries), 5)
+        self.job._pending = {"token": "t", "recipe": recipe, "pages": entries, "per_page": "one", "findings": [],
+                             "pairs": list(result.pairs), "award_id": "series", "name": "S", "url": BOOKS, "ready": True,
+                             "tokens": (0, 0), "usd": 0.0}
+        self.job._state.update(state="finished", result={}, token="t")
+        labels = {e["page"]: e["current"] for e in entries}                       # every row unchanged ...
+        one = entries[0]
+        labels[one["page"]] = next(l["url"] for l in one["links"] if l["url"] != shared)   # ... and one correction
+        self.job.check("t", labels)                       # accepted: not refused for a link the page never offered
+        snap = self.finish()
+        self.assertEqual(snap["state"], "finished")
+        self.assertTrue(snap["check"] or snap["result"])
+        self.assertEqual(self.claude_calls(), 0)

@@ -205,6 +205,82 @@ class RelabelOneTest(unittest.TestCase):
             self.assertNotEqual(rel.recipe["extract"]["rule"]["type"], "first_external")
 
 
+class SamplePagesTest(unittest.TestCase):
+    """The page's own pick is always among its links, so an unchanged row can be sent back as a label."""
+
+    def sample(self, pages, rule=None, urls=None):
+        fetcher = FakeFetcher(pages)
+        cache = dsc.CachingFetcher(fetcher, dsc.FetchBudget(100))
+        recipe = recipe_dict(rule or {"type": "link_text", "text": "visit the author"})
+        result = run(run_recipe(load_recipe(recipe), cache, sample=5, progress=lambda l: None))
+        return result, run(dsc.sample_pages(recipe, result, cache, "award.test")), fetcher
+
+    def test_an_author_on_every_sampled_page_is_still_offered_as_the_current_link(self):
+        shared = "https://series-author.test/"
+        pages = sites.static_pages()
+        pages[BOOKS] = sites.page("Books", "<h1>Books</h1>" + sites.cards([sites.NAMES[i] for i in range(5)]))
+        for i in range(5):
+            pages[book_url(i)] = sites.page(sites.title_of(i), (
+                f'<div class="entry"><h1>{sites.title_of(i)}</h1><p class="byline"><a href="{shared}">{SHARED}</a></p>'
+                f'<p class="imprint"><a href="{sites.publisher_site(i)}">Publisher</a></p></div>'))
+        result, got, _ = self.sample(pages)
+        infos = [parse_page(Page(url=u, final_url=u, status=200, html=pages[u]), "award.test") for u in (book_url(i) for i in range(5))]
+        self.assertIn(dsc.page_key(shared), dsc.sample_chrome(infos))        # the premise: chrome by the sample-wide rule
+        self.assertEqual(len(got), 5)
+        for entry in got:
+            self.assertEqual(entry["current"], shared)
+            self.assertEqual(entry["links"][0]["url"], shared)               # put first, built from the page's own link
+            self.assertEqual(entry["links"][0]["text"], SHARED)
+            self.assertIn(sites.publisher_site(next(i for i in range(5) if book_url(i) == entry["page"])), [l["url"] for l in entry["links"]])
+
+    def test_a_current_link_past_the_cap_is_put_first_and_the_list_stays_capped(self):
+        author = "https://last-link-author.test/"
+        pages = sites.static_pages()
+        pages[BOOKS] = sites.page("Books", "<h1>Books</h1>" + sites.cards([sites.NAMES[i] for i in range(3)]))
+        for i in range(3):
+            others = "".join(f'<li><a href="https://filler-{i}-{n}.test/">Filler {n}</a></li>' for n in range(24))
+            pages[book_url(i)] = sites.page(sites.title_of(i), (
+                f'<div class="entry"><h1>{sites.title_of(i)}</h1><ul>{others}</ul>'
+                f'<p class="byline"><a href="{author}x{i}">{SHARED}</a></p></div>'))
+        result, got, _ = self.sample(pages)
+        self.assertEqual(len(got), 3)
+        for entry in got:
+            self.assertEqual(len(entry["links"]), dsc.ASK_MAX_LINKS)
+            self.assertEqual(entry["links"][0]["url"], entry["current"])
+            self.assertTrue(entry["current"].startswith(author))
+            self.assertEqual(len({l["url"] for l in entry["links"]}), dsc.ASK_MAX_LINKS)
+
+    def test_a_current_link_already_offered_stays_where_it_is(self):
+        result, got, _ = self.sample(book_site())
+        for entry in got:
+            self.assertEqual([l["url"] for l in entry["links"]].count(entry["current"]), 1)
+        self.assertEqual(got[0]["links"][0]["url"], got[0]["current"])      # the author link comes first on this page anyway
+
+
+class JudgeManyTest(unittest.TestCase):
+    def result(self, rows):
+        return RunResult(rows=list(rows), pairs=list(rows))
+
+    def test_a_rejected_link_that_is_still_taken_is_a_conflict(self):
+        page = f"{HOST}/winners/"
+        labels = {page: {"https://a.test/": True, "https://b.test/": False}}
+        conflicts = dsc.judge_many(labels, self.result([("https://a.test/", page), ("https://b.test/", page)]))
+        self.assertEqual([c["problem"] for c in conflicts], ["A link you rejected is still taken: https://b.test/"])
+        self.assertEqual(conflicts[0]["page"], page)
+
+    def test_a_kept_link_missing_from_a_visited_page_is_a_conflict(self):
+        page = f"{HOST}/winners/"
+        labels = {page: {"https://a.test/": True, "https://c.test/": True, "https://b.test/": False}}
+        conflicts = dsc.judge_many(labels, self.result([("https://a.test/", page)]))
+        self.assertEqual([c["problem"] for c in conflicts], ["A link you kept was not taken: https://c.test/"])
+
+    def test_agreeing_samples_and_unvisited_pages_are_fine(self):
+        page, other = f"{HOST}/winners/", f"{HOST}/more/"
+        labels = {page: {"https://a.test/": True, "https://b.test/": False}, other: {"https://z.test/": True}}
+        self.assertEqual(dsc.judge_many(labels, self.result([("https://a.test/", page)])), [])
+        self.assertEqual(dsc.judge_many(labels, self.result([])), [])
+
+
 class JudgeSampleTest(unittest.TestCase):
     """The derivation rules these out; they mean a page changed between the check and the sample."""
 
