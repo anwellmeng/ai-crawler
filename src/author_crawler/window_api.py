@@ -22,7 +22,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import db, keychain, planning, runstate, suppress
+from . import db, history, keychain, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
@@ -255,6 +255,7 @@ class Api:
             db.DB_PATH.parent.mkdir(parents=True, exist_ok=True)  # nothing else creates it
             db.init_db()
             db.stop_orphaned_runs()
+            history.recover_exports()
         except Exception as exc:
             logger.exception("Could not open the database")
             self._set_setup(browser="failed", problem=_problem(

@@ -352,13 +352,6 @@ class Run:
             self._set(done=done, total=total, input_tokens=usage.input_tokens,
                       output_tokens=usage.output_tokens, cost=usage.cost)
 
-        # What the exports listed, recorded only once the final state is known:
-        # a stop can arrive while an export is already running on its thread.
-        listed: list[tuple[list[str], int]] = []
-
-        def record(addresses: list[str], batch: int) -> None:
-            listed.append((addresses, batch))
-
         state, error, exported = "finished", None, False
         try:
             rc = 0
@@ -394,7 +387,7 @@ class Run:
                 rc = await run_pipeline(
                     None, ingest_first=False, scoped=True, batch_id=known["batch_id"], run_id=run_id,
                     concurrency=self.concurrency, out_path=out_path, on_stage=on_stage,
-                    on_progress=on_progress, on_batch=on_batch, usage=usage, record=record)
+                    on_progress=on_progress, on_batch=on_batch, usage=usage)
                 exported = known["stage"] == "export"
                 if rc != 0:
                     refused = self._list_problem() if exported else None
@@ -413,22 +406,13 @@ class Run:
                 # A stopped run shows pinned results too; a site whose rescan is still to try stays unpinned.
                 await _in_thread(bind_results, run_id, final=False)
                 if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
-                                    out_path=out_path, record=record) != 0:
+                                    out_path=out_path) != 0:
                     # No CSV, also after a stop or another failure: say why.
                     error = " ".join(filter(None, [error, self._list_problem()])) or None
             except asyncio.CancelledError:  # stop() during this export; it has finished
                 pass
             except Exception:
                 logger.exception("Run %s: could not write the CSV", run_id)
-        # A stopped run records nothing, so later lists don't say "exported before".
-        if state != "stopped":
-            try:
-                from .suppress import record_exported
-                for addresses, batch in listed:
-                    record_exported(addresses, batch)
-            except Exception as exc:
-                logger.exception("Run %s: could not record the exported addresses", run_id)
-                state, error = "failed", f"Something went wrong: {exc}"
         counts = self._count_statuses(out_path)
         self._save_usage(run_id, usage)
         db.update_run(run_id, state=state, error=error, ended_at=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"), counts=json.dumps(counts),

@@ -124,10 +124,9 @@ class Membership(unittest.TestCase):
         _, run_a = self.run_list(self.write_list("a.csv", ALPHA, BETA), hang_after=ALPHA)
         _, run_b = self.run_list(self.write_list("b.csv", BETA, GAMMA))
         beta_address = self.csv_of(run_b)[BETA]["author_emails"]
-        with db.get_conn() as c:   # B's export recorded it, under B's (later) batch
-            self.assertEqual([r["address"] for r in c.execute("SELECT address FROM exported "
-                                                              "WHERE batch_id = ?", (db.get_run(run_b)["batch_id"],))
-                              if r["address"] == beta_address], [beta_address])
+        # PR 2.1: a run records nothing; B's explicit save is what recorded it, under B's (later) batch.
+        from author_crawler.suppress import record_exported
+        record_exported([beta_address], db.get_run(run_b)["batch_id"])
         r = runner.Run()
         r.resume(run_a)
         r.join(10)

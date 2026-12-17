@@ -37,8 +37,9 @@ from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
+from . import history
 from .db import get_conn, get_run
-from .mail import check_domains
+from .mail import check_domains, store_problems
 from .runstate import run_rows
 from .suppress import exported_before, listed_in, load_do_not_email, record_exported, scrub
 from .utils import is_blocked_url, site
@@ -281,8 +282,10 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
     out_path the list is "<name>-hypermail.csv" beside that file.
 
     The listed addresses are recorded as exported. With `record`, they are
-    handed to it (with their batch) instead: the app's run records them only
-    if it is not stopped."""
+    handed to it (with their batch) instead. The run's own export (`run_id`)
+    never records unless given a `record`: the app records only an explicit
+    save (history.py). It fills the mail-domain cache from its check.
+    "Exported before" there comes from history.previously_exported."""
     if out_path:
         out_path = Path(out_path)
         mail_list = out_path.with_name(f"{out_path.stem}-hypermail.csv")
@@ -323,12 +326,18 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
         run = get_run(run_id)
         if run is not None and run["batch_id"] is not None:
             exported_batch = run["batch_id"]
-    earlier = exported_before(exported_batch, any_other_batch=run_id is not None)
+    if run_id is None:
+        earlier = exported_before(exported_batch, any_other_batch=False)
+    else:
+        mentioned = {a.lower() for r, _ in filtered for c in ("author_emails", "rep_emails") for a in _split(r[c])}
+        earlier = {k: v["date"] for k, v in history.previously_exported(mentioned).items()}
 
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
     # stored: a domain can come back or go, so every export looks again.
     domains = {_domain(a) for r, _ in filtered for c in ("author_emails", "rep_emails") for a in _split(r[c])}
     problems = check_domains(domains - {""})
+    if run_id is not None:
+        store_problems(domains - {""}, problems)
 
     counts = dict.fromkeys(_STATUSES, 0)
     moved = repeated = 0
@@ -375,7 +384,10 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
     _replace_file(mail_list, _MAIL_COLUMNS,
                   [clean([*entry, earlier.get(key, "")]) for key, entry in recipients.items()])
     # Only now: an address counts as exported once both files hold it.
-    (record or record_exported)(list(recipients), exported_batch)
+    if record:
+        record(list(recipients), exported_batch)
+    elif run_id is None:
+        record_exported(list(recipients), exported_batch)
 
     print(f"Exported {len(rows)} row(s) to {out_path} ({scope})")
     for status in _STATUSES:
