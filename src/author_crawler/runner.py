@@ -28,7 +28,7 @@ from typing import Callable
 from . import db
 from .config import OUTPUTS_DIR
 from .ingest import ListPlan
-from .runstate import has_list, has_work
+from .runstate import counts, has_list, has_work, prepare, retryable_urls, site_status
 
 logger = logging.getLogger(__name__)
 
@@ -233,18 +233,51 @@ class Run:
 
     def resume(self, run_id: int) -> None:
         """Continue a stopped or failed run: the pending sites of its list."""
+        self.continue_run(run_id, "resume")
+
+    def continue_run(self, run_id: int, action: str, urls=None) -> None:
+        """Another pass over a finished, stopped or failed run's list, without
+        reading the file again. `action`: "resume" (the sites that never
+        finished), "retry" (the failed ones, or `urls` among them) or "refresh"
+        (fetch again, `urls` or every site that has a result). Raises ValueError,
+        in words fit to show, when the pass would do nothing."""
         if self.busy:
             raise RuntimeError("A run is already in progress.")
+        if action not in ("resume", "retry", "refresh"):
+            raise ValueError(f"unknown action {action!r}")
         row = db.get_run(run_id)
         if row is None:
             raise ValueError(f"no run {run_id}")
-        if row["state"] not in ("stopped", "failed"):
-            raise ValueError(f"run {run_id} is {row['state']}; only a stopped or failed run can be resumed")
+        if row["state"] in ("running", "stopping"):
+            raise ValueError("this run is still going")
+        allowed = ("stopped", "failed") if action == "resume" else ("finished", "stopped", "failed")
+        if row["state"] not in allowed:
+            raise ValueError(f"run {run_id} is {row['state']}; only a stopped or failed run can be resumed"
+                             if action == "resume" else f"run {run_id} is {row['state']}")
         if not has_list(run_id):
             raise ValueError("this run stopped before its list was read; start it again with the file")
+        wanted = None if urls is None else [str(u) for u in urls]
+        have = counts(run_id)
+        if action == "resume":
+            csv_path = row["csv_path"]
+            # A stopped run always has the recording of its exported addresses
+            # left, so it can always be resumed; a failed one only if it has sites left.
+            if (row["state"] == "failed" and have["pending"] + have["refreshing"] == 0
+                    and not has_work(run_id) and csv_path and Path(csv_path).is_file()):
+                raise ValueError("every website in this run has finished; there is nothing to resume")
+        elif action == "retry":
+            if not retryable_urls(run_id, wanted):
+                raise ValueError("no website in this run needs another try")
+        else:
+            status = site_status(run_id)
+            retryable = set(retryable_urls(run_id, wanted))
+            if not any((wanted is None or u in wanted) and (s in ("done", "refresh_failed", "refreshing")
+                                                             or u in retryable)
+                       for u, s in status.items()):
+                raise ValueError("no website in this run has a result to refresh")
         db.update_run(run_id, state="running", ended_at=None, error=None)
         self._launch(run_id, None, row["batch_id"], row["file_name"],
-                     row["input_tokens"], row["output_tokens"])
+                     row["input_tokens"], row["output_tokens"], action=action, urls=wanted)
 
     def stop(self) -> None:
         """Ask the run to stop. Returns at once; watch snapshot()['state']."""
@@ -262,7 +295,8 @@ class Run:
         if thread:
             thread.join(timeout)
 
-    def _launch(self, run_id, source, batch_id, file_name, input_tokens, output_tokens) -> None:
+    def _launch(self, run_id, source, batch_id, file_name, input_tokens, output_tokens,
+                action=None, urls=None) -> None:
         from .analyze import Usage
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -270,7 +304,7 @@ class Run:
             usage = Usage(input_tokens, output_tokens)
             self._state = dict(self._blank(), run_id=run_id, file_name=file_name, state="running")
             loop = asyncio.new_event_loop()
-            task = loop.create_task(self._execute(run_id, source, batch_id, usage))
+            task = loop.create_task(self._execute(run_id, source, batch_id, usage, action, urls))
             self._loop, self._task = loop, task
             self._thread = threading.Thread(
                 target=self._work, args=(loop, task), name=f"run-{run_id}", daemon=True)
@@ -291,9 +325,10 @@ class Run:
         db.update_run(run_id, input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
                       cost=usage.cost)
 
-    async def _execute(self, run_id: int, source, batch_id, usage) -> None:
+    async def _execute(self, run_id: int, source, batch_id, usage, action=None, urls=None) -> None:
         """`source` is the list a new run reads (a ListPlan or a path); None when
-        a run is resumed, whose list is stored already."""
+        a run is continued, whose list is stored already. `action` and `urls` say
+        how: see continue_run."""
         out_path = OUTPUTS_DIR / "runs" / f"run-{run_id}.csv"
         known = {"batch_id": batch_id, "stage": ""}
         db.update_run(run_id, csv_path=str(out_path))
@@ -334,6 +369,9 @@ class Run:
                     run_id=run_id, on_batch=on_batch)
                 if rc != 0:
                     state, error = "failed", self._explain(rc, "ingest")
+            if action:
+                queued = await _in_thread(prepare, run_id, action, urls)
+                logger.info("Run %s: %s queued %s", run_id, action, queued)
             # Only a run with work for the browser or the model needs them to be
             # working: one whose list is done already can still be exported.
             problem = await preflight() if rc == 0 and has_work(run_id) else None
