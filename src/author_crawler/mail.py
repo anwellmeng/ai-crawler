@@ -13,6 +13,7 @@ import dns.resolver
 _LIFETIME = 5.0  # seconds per query
 _WORKERS = 10
 _UNCHECKED = "could not be checked"
+RETRY_UNANSWERED_MINUTES = 15  # views look an unanswered domain up again after this long
 
 
 def _problem(domain: str) -> str | None:
@@ -44,10 +45,11 @@ def check_domains(domains: set[str]) -> dict[str, str]:
 
 
 def store_problems(checked: set[str], problems: dict[str, str]) -> None:
-    """Remember definite answers for `checked` (a domain not in `problems` takes
-    mail). "could not be checked" is never stored: the next look asks again."""
+    """Remember the answers for `checked` (a domain not in `problems` takes mail).
+    "could not be checked" is stored too, but cached_problems asks again once it
+    is older than RETRY_UNANSWERED_MINUTES."""
     from .db import get_conn
-    rows = [(d, problems.get(d, "")) for d in checked if problems.get(d) != _UNCHECKED]
+    rows = [(d, problems.get(d, "")) for d in checked]
     if rows:
         with get_conn() as conn:
             conn.executemany(
@@ -70,7 +72,9 @@ def cached_problems(domains: set[str], *, recheck: bool = False) -> dict[str, st
             for chunk in _chunks(sorted(domains)):
                 marks = ",".join("?" * len(chunk))
                 known.update({r["domain"]: r["problem"] for r in conn.execute(
-                    f"SELECT domain, problem FROM domain_checks WHERE domain IN ({marks})", chunk)})
+                    f"""SELECT domain, problem FROM domain_checks WHERE domain IN ({marks})
+                        AND NOT (problem = ? AND checked_at <= datetime('now', ?))""",
+                    (*chunk, _UNCHECKED, f"-{RETRY_UNANSWERED_MINUTES} minutes"))})
     fresh = domains - set(known)
     found = check_domains(fresh) if fresh else {}  # looked up in this module, so a test can patch it
     store_problems(fresh, found)
@@ -78,7 +82,7 @@ def cached_problems(domains: set[str], *, recheck: bool = False) -> dict[str, st
 
 
 def checked_at(domains: set[str]) -> str | None:
-    """The oldest stored check among `domains`, or None if any has none."""
+    """The oldest stored check among `domains`, or None if any has none (an unanswered one is none)."""
     from .db import get_conn
     if not domains:
         return None
@@ -87,7 +91,8 @@ def checked_at(domains: set[str]) -> str | None:
         for chunk in _chunks(sorted(domains)):
             marks = ",".join("?" * len(chunk))
             stamps += [r[0] for r in conn.execute(
-                f"SELECT checked_at FROM domain_checks WHERE domain IN ({marks})", chunk)]
+                f"SELECT checked_at FROM domain_checks WHERE domain IN ({marks}) AND problem != ?",
+                (*chunk, _UNCHECKED))]
     return min(stamps) if len(stamps) == len(domains) else None
 
 

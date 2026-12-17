@@ -41,3 +41,8 @@ Full suite: 872 passed.
 ## Not checked / next
 - No real DB, DNS, API or crawl. The page (ui/) is unchanged except for one test; PR 2.2 builds the views.
 - `results`/`review` for a very large run do DNS lookups for never-checked domains on first view.
+
+## Review fixes (suite 876 passed)
+1. `_write_and_record` tracks `replaced`; a failing `finish_export` after both files are in place keeps the event pending, logs, and `save_results` replies `history_pending: true`.
+2. `recover_exports` finishes a pending event only if the file's mtime >= the event's `created_at` minus 2 s; else drops it.
+3. `store_problems` stores "could not be checked" too; `cached_problems` (no recheck) looks it up again only after `mail.RETRY_UNANSWERED_MINUTES` (15); `checked_at` ignores unanswered rows. The old "never cached" test was rewritten for this.

@@ -1,6 +1,8 @@
 """Export history: events, recovery, legacy rows."""
 
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -73,3 +75,13 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(self.q("SELECT id, status FROM export_events"), [{"id": a, "status": "done"}])
         self.assertEqual([r["address"] for r in self.q("SELECT address FROM exported")], ["a@x.test"])
         self.assertEqual(history.recover_exports(), (0, 0))
+
+    def test_an_older_file_at_the_path_does_not_finish_an_event(self):
+        old = self.tmp / "old.csv"
+        old.write_text("email\n")
+        stale = time.time() - 3600
+        os.utime(old, (stale, stale))
+        history.begin_export(self.run, old, [("a@x.test", "rep", "u")])
+        self.assertEqual(history.recover_exports(), (0, 1))
+        self.assertEqual(self.q("SELECT * FROM export_events"), [])
+        self.assertEqual(self.q("SELECT * FROM exported"), [])

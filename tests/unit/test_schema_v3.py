@@ -78,12 +78,23 @@ class CacheTest(Base):
         rows = {r["domain"]: r["problem"] for r in self.q("SELECT * FROM domain_checks")}
         self.assertEqual(rows, {"gone.test": "domain does not exist", "ok.test": "", "new.test": ""})
 
-    def test_could_not_be_checked_is_returned_but_never_cached(self):
+    def test_could_not_be_checked_is_retried_at_most_every_fifteen_minutes(self):
         with self.fake({"slow.test": "could not be checked"}):
             self.assertEqual(mail.cached_problems({"slow.test"}), {"slow.test": "could not be checked"})
-        self.assertEqual(self.q("SELECT * FROM domain_checks"), [])
+            self.assertEqual(mail.cached_problems({"slow.test"}), {"slow.test": "could not be checked"})
+        self.assertEqual(self.asked, [{"slow.test"}])      # the second call did not look it up
+        self.assertIsNone(mail.checked_at({"slow.test"}))  # and it does not count as checked
+        with db.get_conn() as conn:
+            conn.execute("UPDATE domain_checks SET checked_at = datetime('now', '-16 minutes')")
         with self.fake({}):
             self.assertEqual(mail.cached_problems({"slow.test"}), {})  # asked again, now fine
+        self.assertEqual(self.asked, [{"slow.test"}, {"slow.test"}])
+        self.assertIsNotNone(mail.checked_at({"slow.test"}))
+
+    def test_recheck_always_looks_up_an_unanswered_domain(self):
+        with self.fake({"slow.test": "could not be checked"}):
+            mail.cached_problems({"slow.test"})
+            mail.cached_problems({"slow.test"}, recheck=True)
         self.assertEqual(self.asked, [{"slow.test"}, {"slow.test"}])
 
     def test_recheck_asks_again_and_replaces_the_answer(self):

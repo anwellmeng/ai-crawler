@@ -736,18 +736,22 @@ class Api:
         recipients = [(r[0], r[1], r[3]) for r in mail_rows]
         report = [clean(c) for c in eligibility.report_rows(final)]
         mail_cells = [clean(c) for c in mail_rows]
-        self._write_and_record(run_id, dest, mail_path, report, mail_cells, recipients)
-        return {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path),
-                "written": len(mail_rows), "dropped": dropped}
+        recorded = self._write_and_record(run_id, dest, mail_path, report, mail_cells, recipients)
+        reply = {"saved": True, "csv_path": str(dest), "mail_list_path": str(mail_path),
+                 "written": len(mail_rows), "dropped": dropped}
+        if not recorded:  # the files are in place; the app records the export when it next starts
+            reply["history_pending"] = True
+        return reply
 
     @staticmethod
-    def _write_and_record(run_id, dest: Path, mail_path: Path, report, mail_cells, recipients) -> None:
+    def _write_and_record(run_id, dest: Path, mail_path: Path, report, mail_cells, recipients) -> bool:
         """Both files through temp files, then the export is recorded: begin, replace both, finish.
-        Nothing is recorded unless both files are in place."""
+        Nothing is recorded unless both files are in place. Returns False if they are in place but
+        the record could not be finished: the event stays pending for recover_exports."""
         from .export import _COLUMNS, _MAIL_COLUMNS
 
         temps = [dest.with_name(dest.name + ".tmp"), mail_path.with_name(mail_path.name + ".tmp")]
-        event = None
+        event, replaced = None, False
         try:
             for path, header, lines in ((temps[0], _COLUMNS, report), (temps[1], _MAIL_COLUMNS, mail_cells)):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -765,14 +769,19 @@ class Api:
             mail_path.unlink(missing_ok=True)
             os.replace(temps[0], dest)
             os.replace(temps[1], mail_path)
-            history.finish_export(event)
-            event = None
+            replaced = True
+            try:
+                history.finish_export(event)
+            except Exception:
+                logger.exception("Export %s is saved but could not be recorded yet", event)
+                return False
+            return True
         except OSError:
             logger.exception("Could not save results to %s", dest)
             raise _Refused("The files could not be saved there. Close them if they are open, "
                            "or choose another folder.") from None
         finally:
-            if event is not None:
+            if event is not None and not replaced:
                 history.drop_export(event)
             for path in temps:
                 path.unlink(missing_ok=True)

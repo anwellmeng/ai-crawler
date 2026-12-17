@@ -80,14 +80,25 @@ def drop_export(event_id: int) -> None:
         conn.execute("DELETE FROM export_events WHERE id = ? AND status = 'pending'", (event_id,))
 
 
+def _written_since(path, made: int | None) -> bool:
+    """The file exists and is no older than the event (2 s of slack): an older
+    list left at the path by an earlier save doesn't count."""
+    try:
+        return bool(path) and made is not None and Path(path).stat().st_mtime >= made - 2
+    except OSError:
+        return False
+
+
 def recover_exports() -> tuple[int, int]:
     """At app start: a pending event whose mailing list exists is finished, one
-    whose list is missing is dropped. Returns (finished, dropped)."""
+    whose list is missing or older than the event is dropped. Returns (finished, dropped)."""
     with get_conn() as conn:
-        pending = conn.execute("SELECT id, path FROM export_events WHERE status = 'pending'").fetchall()
+        pending = conn.execute(
+            "SELECT id, path, CAST(strftime('%s', created_at) AS INTEGER) AS made "
+            "FROM export_events WHERE status = 'pending'").fetchall()
     finished = dropped = 0
     for event in pending:
-        if event["path"] and Path(event["path"]).is_file():
+        if _written_since(event["path"], event["made"]):
             finish_export(event["id"])
             finished += 1
         else:

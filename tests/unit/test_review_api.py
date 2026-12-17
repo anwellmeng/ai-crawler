@@ -168,6 +168,16 @@ class TestHistory(ApiBase):
         self.assertEqual([(e["status"]) for e in self.q("SELECT status FROM export_events")], ["done"])
         self.assertEqual([r["address"] for r in self.history_state()[1]], ["jane@a.test"])
 
+    def test_files_in_place_but_the_record_failing_leaves_a_pending_event_that_recovery_finishes(self):
+        with patch.object(history, "finish_export", side_effect=sqlite3.OperationalError("locked")):
+            saved = self.api.save_results(self.run_id, self.dest())
+        self.assertTrue(saved["saved"] and saved["history_pending"])
+        self.assertTrue(Path(saved["csv_path"]).is_file() and Path(saved["mail_list_path"]).is_file())
+        self.assertEqual([e["status"] for e in self.q("SELECT status FROM export_events")], ["pending"])
+        self.assertEqual(history.recover_exports(), (1, 0))
+        self.assertEqual([e["status"] for e in self.q("SELECT status FROM export_events")], ["done"])
+        self.assertEqual(len(self.history_state()[1]), 2)
+
     def test_if_the_history_cannot_be_recorded_nothing_is_written(self):
         with patch.object(history, "begin_export", side_effect=sqlite3.OperationalError("locked")):
             reply = self.api.save_results(self.run_id, self.dest())
@@ -280,3 +290,19 @@ class TestCache(ApiBase):
         report = {r["url"]: r for r in self.read(saved["csv_path"])}
         self.assertEqual(report[A]["status"], "ok")  # joe@b.test and jim@c.test stay sendable
         self.assertIn("jane@a.test", report[A]["check_emails"])
+
+
+class TestUnansweredDomain(ApiBase):
+    def test_the_address_stays_out_of_recipients_and_the_lookup_is_not_repeated(self):
+        run_id = make_run([{"url": A, "author": ["jane@slow.test", "joe@b.test"]}])
+        asked = []
+
+        def check(domains):
+            asked.append(set(domains))
+            return {d: "could not be checked" for d in domains if d == "slow.test"}
+
+        with patch.object(mail, "check_domains", check):
+            for _ in range(2):
+                review = self.api.review(run_id)
+                self.assertEqual([p["address"] for p in review["recipients"]], ["joe@b.test"])
+        self.assertEqual(asked, [{"slow.test", "b.test"}])
