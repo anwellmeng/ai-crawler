@@ -124,3 +124,20 @@ def test_a_note_with_html_is_shown_as_text(ui):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_a_history_note_is_shown_in_previous_runs_as_text(ui):
+    from author_crawler import db
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    ui.choose_list()
+    ui.wait("!document.getElementById('start').disabled")
+    page.click("#start")
+    ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
+    ui.wait("document.querySelectorAll('#runs > li').length === 1")
+    note = "This run's list was rebuilt from older records: <b>bold</b>."
+    db.update_run(1, history_note=note)
+    page.evaluate("refreshRuns()")
+    ui.wait("document.getElementById('runs').textContent.includes('rebuilt from older records')")
+    assert note in text(ui, "#runs")
+    assert page.locator("#runs b").count() == 0

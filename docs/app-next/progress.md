@@ -32,11 +32,12 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Status
 | PR | State | Notes |
 |---|---|---|
-| 1.1 Window recovery | PR open, waiting for the owner | Implementer restarted at medium effort (the first launch had no effort set and was stopped; the second one reviewed and kept the Python files the first had begun). |
-| 1.2 Schema v2, run membership | not started | |
-| 1.3 Resume / Retry / Refresh | not started | |
-| 1.4 Pre-run review, reuse age | not started | |
-| Phases 2–3 | not started | |
+| 1.1 Window recovery | merged (#16, 2026-12-17) | |
+| 1.2 Schema v2, run membership | PR open | Spec: `specs/pr-1.2.md`. Built in a separate worktree and carried onto `claude/clever-wozniak-1s2tvz` as one commit after #16 merged. |
+| 1.3 Resume / Retry / Refresh | reviewed; waits for 1.2 to merge | `specs/pr-1.3.md`. Kept on the backup branch `claude/app-pr-1.2-wip` (owner's OK; no PR). |
+| 1.4 Pre-run review, reuse age | reviewed; waits for 1.3 to merge | `specs/pr-1.4.md`, on the backup branch. |
+| 2.1–2.3 Review and export | 2.1 being built; 2.2–2.3 specs drafted | Specs on the backup branch. |
+| Phase 3 | not started | |
 
 ## Changed files (PR 1.1)
 - New: `src/author_crawler/diagnostics.py`, `tests/unit/test_diagnostics.py`, `tests/ui/` (harness and four
@@ -46,6 +47,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- PR 1.2 (local): 755 passed, 238 subtests. The acceptance test (overlapping lists) fails on the PR 1.1 code; so do the exported-before, rescan-work, bind-before-fallback and history-note tests without their fixes.
 - Baseline 702 passed (2026-12-17).
 - PR 1.1: 719 passed, 238 subtests (full suite, about 31 s; `tests/ui` about 18 s).
 - Checked that the new UI tests fail on the old page and API: 3 of 4 fail (download retry, rejected key,
@@ -54,7 +56,12 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 ## Blockers
 - None. Owner-only checks later: real pywebview window on a Mac, any paid run.
 
+## Owner checks waiting (owner away from the Mac, 2026-12-17)
+Do these together when back at the Mac; none blocks merging #16 on review alone.
+- #16: wrong key → run ends with Open Settings → save the right key → start again.
+- #16: first start offline → Retry download → back online → retry works.
+
 ## Next steps
-1. Owner reviews and merges PR 1.1; owner checks it in the real pywebview window on a Mac (failed key →
-   Open Settings; offline first start → Retry download).
-2. Restart `claude/clever-wozniak-1s2tvz` from `main`; implementer builds PR 1.2 (spec: `plan.md` §4 PR 1.2).
+1. PR 1.2 is open from `claude/clever-wozniak-1s2tvz`. After it merges: restart the branch from `main`, carry PR 1.3 over (squashed), push, open its PR; then the same for 1.4 and the Phase 2 PRs.
+2. The full history of 1.3 onwards, with its specs, checkpoints and this file kept current, is on `claude/app-pr-1.2-wip`.
+3. Owner checks above, when the owner is at the Mac.

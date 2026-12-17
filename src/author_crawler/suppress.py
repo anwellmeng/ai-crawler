@@ -226,13 +226,15 @@ def _write_list(path: Path, text: str) -> None:
 
 # ── Exported before ───────────────────────────────────────────────────────────
 
-def exported_before(batch_id: int) -> dict[str, str]:
+def exported_before(batch_id: int, *, any_other_batch: bool = False) -> dict[str, str]:
     """address -> date it was first exported, for those first exported by an
-    earlier batch than this one."""
+    earlier batch than this one. A run's export (any_other_batch) counts every
+    batch but its own: a run resumed after a later one exported still knows."""
+    condition = "batch_id != ?" if any_other_batch else "batch_id < ?"
     with get_conn() as conn:
         rows = conn.execute(
-            """SELECT address, date(first_exported_at, 'localtime') AS day
-               FROM exported WHERE batch_id < ?""",
+            f"""SELECT address, date(first_exported_at, 'localtime') AS day
+                FROM exported WHERE {condition}""",
             (batch_id,),
         ).fetchall()
     return {r["address"]: r["day"] for r in rows}

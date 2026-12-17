@@ -37,8 +37,9 @@ from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 from .config import AUTHORS_CONTACTS_CSV, BLOCKED_LINK_DOMAINS, OUTPUTS_DIR
-from .db import get_conn
+from .db import get_conn, get_run
 from .mail import check_domains
+from .runstate import run_rows
 from .suppress import exported_before, listed_in, load_do_not_email, record_exported, scrub
 from .utils import is_blocked_url, site
 
@@ -51,6 +52,27 @@ _MAIL_COLUMNS = ["email", "type", "publisher_possible", "website", "award", "awa
 
 
 # ── CSV export ────────────────────────────────────────────────────────────────
+
+def _batch_rows(all_batches: bool, batch_id: int | None) -> tuple[list, str]:
+    """The rows of one ingestion (or all), and the words for it. The CLI's scope."""
+    query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
+                      author_emails, rep_emails, check_emails, contact_links, page_status,
+                      email_pages, source_award, source_url, batch_id
+               FROM authors"""
+    params: tuple = ()
+    if batch_id is not None:
+        query += " WHERE batch_id = ?"
+        params = (batch_id,)
+        scope = f"batch {batch_id}"
+    elif all_batches:
+        scope = "all batches"
+    else:
+        # Scope to the most recent ingestion only.
+        query += " WHERE batch_id = (SELECT MAX(batch_id) FROM authors)"
+        scope = "latest ingestion"
+    with get_conn() as conn:
+        return conn.execute(query + " ORDER BY rowid", params).fetchall(), scope
+
 
 def _join(value: str | None) -> str:
     """Re-join a stored list with one "; " separator, dropping blanks."""
@@ -251,9 +273,10 @@ def _add_recipients(recipients: dict[str, list[str]], row: dict) -> None:
 
 
 def export(all_batches: bool = False, batch_id: int | None = None, out_path: Path | None = None,
-           record: Callable[[list[str], int], None] | None = None) -> int:
-    """Write the CSV and the mailing list. Scope: `batch_id` if given, else every
-    batch with all_batches, else the latest ingestion. out_path defaults to
+           record: Callable[[list[str], int], None] | None = None, run_id: int | None = None) -> int:
+    """Write the CSV and the mailing list. Scope: the run's list (its sites as
+    pinned, see runstate) if `run_id` is given, else `batch_id` if given, else
+    every batch with all_batches, else the latest ingestion. out_path defaults to
     export.csv, with the mailing list in hypermail.csv beside it; with another
     out_path the list is "<name>-hypermail.csv" beside that file.
 
@@ -283,23 +306,11 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
         print(f"Do-not-email list: {len(do_not_email)} "
               f"entr{'y' if len(do_not_email) == 1 else 'ies'} applied.")
 
-    query = """SELECT url, crawl_status, crawl_error, analyze_status, analyze_error,
-                      author_emails, rep_emails, check_emails, contact_links, page_status,
-                      email_pages, source_award, source_url, batch_id
-               FROM authors"""
-    params: tuple = ()
-    if batch_id is not None:
-        query += " WHERE batch_id = ?"
-        params = (batch_id,)
-        scope = f"batch {batch_id}"
-    elif all_batches:
-        scope = "all batches"
+    if run_id is not None:
+        rows = run_rows(run_id)
+        scope = f"run {run_id}"
     else:
-        # Scope to the most recent ingestion only.
-        query += " WHERE batch_id = (SELECT MAX(batch_id) FROM authors)"
-        scope = "latest ingestion"
-    with get_conn() as conn:
-        rows = conn.execute(query + " ORDER BY rowid", params).fetchall()
+        rows, scope = _batch_rows(all_batches, batch_id)
 
     if not rows:
         print(f"No authors to export ({scope}).")
@@ -308,7 +319,11 @@ def export(all_batches: bool = False, batch_id: int | None = None, out_path: Pat
 
     filtered = [_remove_listed(r, do_not_email or set()) for r in rows]
     exported_batch = max(r["batch_id"] for r in rows)
-    earlier = exported_before(exported_batch)
+    if run_id is not None:
+        run = get_run(run_id)
+        if run is not None and run["batch_id"] is not None:
+            exported_batch = run["batch_id"]
+    earlier = exported_before(exported_batch, any_other_batch=run_id is not None)
 
     # Dead mail domains bounce and hurt the sender's reputation. Checked now, not
     # stored: a domain can come back or go, so every export looks again.

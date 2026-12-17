@@ -8,11 +8,18 @@ The `exported` table is export's history of the addresses it has listed.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
 from typing import Generator
 
 from .config import DB_PATH
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 2
 
 
 # Columns added after the first release; init_db adds any an old database lacks.
@@ -27,6 +34,9 @@ _ADDED_COLUMNS = {
     "rescanned": "INTEGER DEFAULT 0",
     "source_award": "TEXT",
     "source_url": "TEXT",
+    "contact_links": "TEXT",
+    "crawl_error": "TEXT",
+    "crawled_at": "TEXT",   # set by a successful crawl only (crawl._mark_crawled)
 }
 
 
@@ -49,6 +59,7 @@ def get_conn() -> Generator[sqlite3.Connection, None, None]:
 
 def init_db() -> None:
     """Create schema if it doesn't exist.  Safe to call on every startup."""
+    backup_before_migration()
     with get_conn() as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS authors (
@@ -131,11 +142,168 @@ def init_db() -> None:
         """)
         if "name" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
             conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
+    _migrate()
+    reconcile_snapshots()
+
+
+# ── Schema versions ───────────────────────────────────────────────────────────
+# PRAGMA user_version: 0 for a database made before schema v2 (or a new file),
+# 2 once _migrate has run. Older code ignores the version and keeps working on a
+# v2 database: nothing it uses was renamed or dropped.
+
+_V2_TABLES = (
+    """CREATE TABLE IF NOT EXISTS site_results (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        url             TEXT NOT NULL,             -- authors.url, exactly
+        created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+        crawled_at      TEXT,                      -- authors.crawled_at at analysis time; NULL if legacy
+        analyzed_at     TEXT,                      -- when this analysis finished; NULL if legacy
+        legacy          INTEGER NOT NULL DEFAULT 0,
+        author_emails   TEXT, rep_emails TEXT, check_emails TEXT, contact_links TEXT,
+        page_status     TEXT, contact_page_url TEXT, email_pages TEXT,
+        email_sources   TEXT,                      -- JSON {address: page url}; NULL if legacy
+        crawl_note      TEXT,                      -- authors.crawl_error at analysis time
+        input_tokens    INTEGER, output_tokens INTEGER
+    )""",
+    "CREATE INDEX IF NOT EXISTS site_results_by_url ON site_results(url, id)",
+    """CREATE TABLE IF NOT EXISTS run_sites (
+        run_id               INTEGER NOT NULL,
+        url                  TEXT NOT NULL,        -- authors.url, exactly
+        position             INTEGER NOT NULL,     -- order in the list, from 0
+        result_id            INTEGER,              -- pinned site_results.id; NULL = none yet
+        refresh_requested_at TEXT,
+        refresh_error        TEXT,
+        PRIMARY KEY (run_id, url)
+    )""",
+    """CREATE TABLE IF NOT EXISTS run_sources (
+        run_id       INTEGER NOT NULL,
+        url          TEXT NOT NULL,
+        source_url   TEXT NOT NULL DEFAULT '',
+        source_award TEXT NOT NULL DEFAULT '',
+        award_id     TEXT NOT NULL DEFAULT '',     -- empty until phase 3
+        edition      TEXT NOT NULL DEFAULT '',     -- empty until phase 3
+        position     INTEGER NOT NULL,             -- order within the site, from 0
+        PRIMARY KEY (run_id, url, source_url, source_award, award_id, edition)
+    )""",
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+)
+
+
+def backup_db(suffix: str = "") -> Path:
+    """Copy the database with SQLite's backup API, which includes WAL contents.
+    The copy goes to backups/pipeline-<time><suffix>.db beside the database."""
+    backup_dir = DB_PATH.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / ".gitignore").write_text("*\n")  # keep backups out of git
+    target = backup_dir / f"pipeline-{datetime.now():%Y%m%d-%H%M%S-%f}{suffix}.db"
+    source = sqlite3.connect(DB_PATH)
+    copy = sqlite3.connect(target)
+    try:
+        source.backup(copy)
+    finally:
+        copy.close()
+        source.close()
+    return target
+
+
+def _holds_rows() -> bool:
+    """True if the database file below schema v2 has any row in authors or runs."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            return False
+        for table in ("authors", "runs"):
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                            (table,)).fetchone() and conn.execute(f"SELECT 1 FROM {table}").fetchone():
+                return True
+        return False
+    finally:
+        conn.close()
+
+
+def backup_before_migration() -> Path | None:
+    """Called first thing in init_db: the database as it was, if it is old and not empty."""
+    if DB_PATH.exists() and _holds_rows():
+        return backup_db("-before-v2")
+    return None
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, name: str, decl: str) -> None:
+    if name not in {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+def _migrate() -> None:
+    """Bring the schema to v2. A fresh file gets it directly. Runs on its own
+    connection in one transaction; if anything fails nothing changes (the
+    backup stays) and the error is raised."""
+    conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=30)
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # Another process may have migrated while this one waited for the lock.
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                conn.execute("ROLLBACK")
+                return
+            _ensure_column(conn, "authors", "crawled_at", "TEXT")
+            _ensure_column(conn, "runs", "history_note", "TEXT")
+            for statement in _V2_TABLES:
+                conn.execute(statement)
+            _insert_legacy_snapshots(conn)
+            from .rebuild import rebuild_runs
+            rebuild_runs(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+
+_SNAPSHOT_COLUMNS = ("author_emails", "rep_emails", "check_emails", "contact_links",
+                     "page_status", "contact_page_url", "email_pages")
+
+
+def _insert_legacy_snapshots(conn: sqlite3.Connection) -> int:
+    """One statement: a legacy snapshot for every analyzed row that has none, or
+    whose latest one differs (older code wrote it). Returns how many."""
+    differs = " OR ".join(f"s.{c} IS NOT a.{c}" for c in _SNAPSHOT_COLUMNS)
+    return conn.execute(
+        f"""INSERT INTO site_results (url, legacy, {', '.join(_SNAPSHOT_COLUMNS)}, crawl_note)
+            SELECT a.url, 1, {', '.join('a.' + c for c in _SNAPSHOT_COLUMNS)}, a.crawl_error
+            FROM authors a
+            LEFT JOIN site_results s
+                   ON s.id = (SELECT MAX(id) FROM site_results WHERE url = a.url)
+            WHERE a.analyze_status = 'done' AND a.author_emails IS NOT NULL
+              AND (s.id IS NULL OR {differs})"""
+    ).rowcount
+
+
+def reconcile_snapshots() -> int:
+    """Every init_db: a done row the snapshots don't show gets a legacy one. This
+    covers the first migration and any return from older code, which writes
+    results to `authors` only."""
+    with get_conn() as conn:
+        return _insert_legacy_snapshots(conn)
+
+
+def scope(run_id: int | None = None, batch_id: int | None = None) -> tuple[str, tuple]:
+    """A condition to append to a WHERE on `authors` that already has one: the
+    run's sites (they win), else the batch, else nothing (every row, as the CLI)."""
+    if run_id is not None:
+        return " AND url IN (SELECT url FROM run_sites WHERE run_id = ?)", (run_id,)
+    if batch_id is not None:
+        return " AND batch_id = ?", (batch_id,)
+    return "", ()
 
 
 # ── Runs ──────────────────────────────────────────────────────────────────────
 
-_RUN_COLUMNS = {"batch_id", "state", "ended_at", "sites", "counts", "input_tokens",
+_RUN_COLUMNS = {"batch_id", "history_note", "state", "ended_at", "sites", "counts", "input_tokens",
                 "output_tokens", "cost", "csv_path", "error", "name"}
 
 
