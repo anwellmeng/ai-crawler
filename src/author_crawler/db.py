@@ -291,11 +291,18 @@ def reconcile_snapshots() -> int:
         return _insert_legacy_snapshots(conn)
 
 
+# The run's sites that still need work: unpinned, or with a refresh request. A
+# pinned site shows its snapshot whatever its `authors` row says (another run may
+# be refreshing it), so this run must not spend the browser or the model on it.
+WORK_SITES = "SELECT url FROM run_sites WHERE run_id = ? AND (result_id IS NULL OR refresh_requested_at IS NOT NULL)"
+
+
 def scope(run_id: int | None = None, batch_id: int | None = None) -> tuple[str, tuple]:
     """A condition to append to a WHERE on `authors` that already has one: the
-    run's sites (they win), else the batch, else nothing (every row, as the CLI)."""
+    run's sites that need work (they win), else the batch, else nothing (every
+    row, as the CLI)."""
     if run_id is not None:
-        return " AND url IN (SELECT url FROM run_sites WHERE run_id = ?)", (run_id,)
+        return f" AND url IN ({WORK_SITES})", (run_id,)
     if batch_id is not None:
         return " AND batch_id = ?", (batch_id,)
     return "", ()

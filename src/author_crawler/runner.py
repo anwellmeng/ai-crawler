@@ -161,7 +161,7 @@ async def run_pipeline(
     keep = {"record": record} if record else {}
     if run_id is not None:
         from .runstate import bind_results
-        await _in_thread(bind_results, run_id)
+        await _in_thread(bind_results, run_id, final=True)
         rc = await _in_thread(export, batch_id=batch_id, run_id=run_id, out_path=out_path, **keep)
     elif batch_id is not None:
         rc = await _in_thread(export, batch_id=batch_id, out_path=out_path, **keep)
@@ -397,7 +397,8 @@ class Run:
             try:
                 from .export import export
                 from .runstate import bind_results
-                await _in_thread(bind_results, run_id)  # a stopped run shows pinned results too
+                # A stopped run shows pinned results too; a site whose rescan is still to try stays unpinned.
+                await _in_thread(bind_results, run_id, final=False)
                 if await _in_thread(export, batch_id=known["batch_id"], run_id=run_id,
                                     out_path=out_path, record=record) != 0:
                     # No CSV, also after a stop or another failure: say why.
