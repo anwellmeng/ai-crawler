@@ -1301,6 +1301,60 @@ async function addToList(name, ...args) {
   await refreshList();
 }
 
+// ── Award Library (read-only) ──
+
+function awardDate(iso) {
+  return String(iso || "").slice(0, 10);
+}
+
+function awardRow(award) {
+  const item = el("li", undefined, "award");
+  const head = el("div");
+  head.append(el("strong", award.name), el("span", ` · ${award.site}`, "muted"), el("span", ` ${award.origin}`, "badge"));
+  if (award.built_in_changed) head.append(el("span", " The app's version has changed since you copied it.", "muted"));
+  item.append(head);
+  const count = award.editions.length;
+  let editions = "";
+  if (award.needs_start_pages) editions = "Needs its start pages.";
+  else if (count === 1) editions = `1 edition: ${award.editions[0].label}`;
+  else if (count > 1) editions = `${count} editions: ${award.editions[0].label} to ${award.editions[count - 1].label}`;
+  const collected = award.last_collected
+    ? `Last collected ${awardDate(award.last_collected)}, ${award.last_yield ?? 0} websites`
+    : "Never collected";
+  item.append(el("div", `${award.verified ? "Sampled on the live site" : "Not checked yet"} · ${editions} · ${collected}`, "muted"));
+  if (count > 0) {
+    const more = el("button", "Editions");
+    more.type = "button";
+    more.setAttribute("aria-expanded", "false");
+    const list = el("ul", undefined, "editions");
+    list.hidden = true;
+    for (const edition of award.editions) {
+      const done = edition.collected_at ? `${awardDate(edition.collected_at)}, ${edition.sites ?? 0} websites` : "never collected";
+      list.append(el("li", `${edition.label}: ${done}`));
+    }
+    more.addEventListener("click", () => {
+      list.hidden = !list.hidden;
+      more.setAttribute("aria-expanded", String(!list.hidden));
+    });
+    item.append(more, list);
+  }
+  return item;
+}
+
+async function loadAwards() {
+  const reply = await call("list_awards");
+  const empty = $("awards-empty");
+  if (reply.error) {
+    empty.textContent = reply.error;
+    empty.hidden = false;
+    return;
+  }
+  empty.hidden = reply.awards.length > 0;
+  empty.textContent = "No awards.";
+  $("award-list").replaceChildren(...reply.awards.map(awardRow));
+  $("award-problems").replaceChildren(...reply.problems.map((p) => el("li", `${p.file}: ${p.message}`, "warn")));
+}
+
 // ── Start ──
 
 let started = false;
@@ -1310,6 +1364,7 @@ function init() {
   started = true;
   watchSetup();
   poll();
+  loadAwards();
 }
 
 for (const tab of document.querySelectorAll(".tab")) {

@@ -40,7 +40,7 @@ class SchemaTest(Base):
         self.assertFalse(V3_TABLES & self.tables())
         db.init_db()
         self.assertLessEqual(V3_TABLES, self.tables())
-        self.assertEqual(self.q("PRAGMA user_version")[0]["user_version"], 3)
+        self.assertEqual(self.q("PRAGMA user_version")[0]["user_version"], 4)
         self.assertFalse((self.tmp / "backups").exists())
         self.assertEqual(len(self.q("SELECT * FROM authors")), 1)
 

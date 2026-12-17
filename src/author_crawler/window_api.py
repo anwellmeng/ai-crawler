@@ -22,7 +22,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import db, eligibility, history, keychain, mail, planning, runstate, suppress
+from . import awards, db, eligibility, history, keychain, mail, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
@@ -473,6 +473,27 @@ class Api:
             run["has_results"] = bool(row["csv_path"]) and Path(row["csv_path"]).is_file()
             runs.append(run)
         return {"runs": runs}
+
+    @_safe
+    def list_awards(self) -> dict:
+        """The Award Library: every award with its editions and what was last collected. Reads only."""
+        found = awards.library()
+        collected = awards.history([a.id for a in found.awards])
+        listed = []
+        for award in found.awards:
+            done = collected.get(award.id, {})
+            editions = [{"key": e.key, "label": e.label,
+                         "collected_at": done.get(e.key, {}).get("collected_at"),
+                         "sites": done.get(e.key, {}).get("sites")} for e in award.editions]
+            latest = max((e for e in editions if e["collected_at"]), key=lambda e: e["collected_at"], default=None)
+            listed.append({
+                "id": award.id, "name": award.name, "site": award.site, "origin": award.origin,
+                "built_in_changed": award.built_in_changed, "verified": award.verified,
+                "needs_start_pages": award.needs_start_pages, "editions": editions,
+                "last_collected": latest["collected_at"] if latest else None,
+                "last_yield": latest["sites"] if latest else None,
+            })
+        return {"awards": listed, "problems": [dict(p) for p in found.problems]}
 
     @_safe
     def rename_run(self, run_id: int, name: str) -> dict:
