@@ -119,7 +119,18 @@
         <ul id="discovery-findings"></ul>
         <h3>A sample</h3>
         <p id="discovery-counts" class="muted"></p>
-        <table id="discovery-sample"><thead><tr><th>Page</th><th>Author's website</th></tr></thead><tbody></tbody></table>
+        <p id="discovery-rule"></p>
+        <p id="discovery-weak" class="warn"></p>
+        <table id="discovery-sample"><thead><tr><th>Page</th><th>Author's website</th><th>Change</th><th></th></tr></thead><tbody></tbody></table>
+        <h4 id="discovery-untaken-title">Pages where nothing was taken</h4>
+        <ul id="discovery-untaken" class="choices"></ul>
+        <ul id="discovery-warnings" class="problems"></ul>
+        <div id="discovery-check-box" class="panel" hidden>
+          <p id="discovery-check-reason" class="error"></p>
+          <ul id="discovery-check-conflicts" class="problems"></ul>
+          <p id="discovery-check-unchecked-title" class="muted">Not checked this time</p>
+          <ul id="discovery-check-unchecked" class="problems"></ul>
+        </div>
         <ul id="discovery-problems" class="problems"></ul>
         <p id="discovery-explain"></p>
       </div>
@@ -127,7 +138,9 @@
       <p id="discovery-error" class="error" role="alert"></p>
       <div class="row">
         <button type="button" id="discovery-stop">Stop</button>
+        <button type="button" id="discovery-check" hidden disabled>Check my corrections</button>
         <button type="button" id="discovery-approve" class="primary" hidden>Approve and save</button>
+        <button type="button" id="discovery-again" hidden>Correct again</button>
         <button type="button" id="discovery-discard" hidden>Discard</button>
         <button type="button" id="discovery-retry" hidden>Try again with Claude</button>
         <button type="button" id="discovery-cancel" hidden>Cancel</button>

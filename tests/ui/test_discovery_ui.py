@@ -112,7 +112,7 @@ def test_a_settled_site_shows_findings_a_sample_and_approve_adds_the_award(ui):
     assert any(f.startswith("A trial run on a sample:") for f in findings)
     rows = ui.page.locator("#discovery-sample tbody tr")
     assert rows.count() == 4
-    assert rows.nth(0).locator("td").all_inner_texts() == ["https://award.test/book/jane-doe/", "https://jane-doe-books.test/"]
+    assert rows.nth(0).locator("td").all_inner_texts()[:2] == ["https://award.test/book/jane-doe/", "https://jane-doe-books.test/"]
     assert ui.page.locator("#discovery-sample a").count() == 0       # plain text, not links
     assert ui.page.locator("#discovery-stop").is_hidden() and ui.page.locator("#discovery-retry").is_hidden()
     ui.page.click("#discovery-approve")
