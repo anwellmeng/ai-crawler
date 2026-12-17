@@ -19,7 +19,8 @@ from .config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_V2 = 2   # below this a database is migrated by rebuild_runs and backed up first
 
 
 # Columns added after the first release; init_db adds any an old database lacks.
@@ -148,7 +149,7 @@ def init_db() -> None:
 
 # ── Schema versions ───────────────────────────────────────────────────────────
 # PRAGMA user_version: 0 for a database made before schema v2 (or a new file),
-# 2 once _migrate has run. Older code ignores the version and keeps working on a
+# 2 after the v2 step of _migrate, 3 after the v3 step (only new, empty tables). Older code ignores the version and keeps working on a
 # v2 database: nothing it uses was renamed or dropped.
 
 _V2_TABLES = (
@@ -188,6 +189,35 @@ _V2_TABLES = (
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 
+# Schema v3: additive. Older code ignores these tables.
+_V3_TABLES = (
+    """CREATE TABLE IF NOT EXISTS run_exclusions (
+        run_id      INTEGER NOT NULL,
+        address     TEXT NOT NULL,                 -- lowercase
+        excluded_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (run_id, address)
+    )""",
+    """CREATE TABLE IF NOT EXISTS domain_checks (
+        domain     TEXT PRIMARY KEY,
+        problem    TEXT NOT NULL,                  -- '' = takes mail, else mail._problem's reason
+        checked_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )""",
+    """CREATE TABLE IF NOT EXISTS export_events (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id     INTEGER NOT NULL,
+        path       TEXT NOT NULL,                  -- the mailing list written
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        status     TEXT NOT NULL DEFAULT 'pending' -- pending, done
+    )""",
+    """CREATE TABLE IF NOT EXISTS export_recipients (
+        event_id INTEGER NOT NULL,
+        address  TEXT NOT NULL,                    -- lowercase
+        type     TEXT,
+        site_url TEXT,
+        PRIMARY KEY (event_id, address)
+    )""",
+)
+
 
 def backup_db(suffix: str = "") -> Path:
     """Copy the database with SQLite's backup API, which includes WAL contents.
@@ -210,7 +240,7 @@ def _holds_rows() -> bool:
     """True if the database file below schema v2 has any row in authors or runs."""
     conn = sqlite3.connect(DB_PATH)
     try:
-        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _V2:
             return False
         for table in ("authors", "runs"):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -234,9 +264,9 @@ def _ensure_column(conn: sqlite3.Connection, table: str, name: str, decl: str) -
 
 
 def _migrate() -> None:
-    """Bring the schema to v2. A fresh file gets it directly. Runs on its own
-    connection in one transaction; if anything fails nothing changes (the
-    backup stays) and the error is raised."""
+    """Bring the schema to the current version. A fresh file gets it directly.
+    Runs on its own connection in one transaction; if anything fails nothing
+    changes (the backup stays) and the error is raised."""
     conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=30)
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
@@ -244,16 +274,20 @@ def _migrate() -> None:
         conn.execute("BEGIN IMMEDIATE")
         try:
             # Another process may have migrated while this one waited for the lock.
-            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version >= SCHEMA_VERSION:
                 conn.execute("ROLLBACK")
                 return
-            _ensure_column(conn, "authors", "crawled_at", "TEXT")
-            _ensure_column(conn, "runs", "history_note", "TEXT")
-            for statement in _V2_TABLES:
+            if version < _V2:
+                _ensure_column(conn, "authors", "crawled_at", "TEXT")
+                _ensure_column(conn, "runs", "history_note", "TEXT")
+                for statement in _V2_TABLES:
+                    conn.execute(statement)
+                _insert_legacy_snapshots(conn)
+                from .rebuild import rebuild_runs
+                rebuild_runs(conn)
+            for statement in _V3_TABLES:
                 conn.execute(statement)
-            _insert_legacy_snapshots(conn)
-            from .rebuild import rebuild_runs
-            rebuild_runs(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
