@@ -42,7 +42,7 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 | 3.1 Award Library foundation | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.1.md`. Accepted deviations: `ordinal`/`var_values` moved to `recipe.py` (the engine imports crawl4ai); extra strictness (recipe site on the award site, 500 editions, 2 MB); a recipe with no manifest entry is listed under its id. |
 | 3.2 Collect and the shared review | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.2.md`. Accepted deviations: `collections.job` groups one Collect's editions; `estimate` also returns one site's range; `plan_from_collections` also refuses samples and mixed awards; failed-page counts of past collections come from the stored error text. |
 | 3.3 Guided discovery | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.3.md`. Accepted deviations: the structure question offers the start page's internal links (what discovery hands an asker), not the candidate groups; the discovery and collection snapshots report a job failure as `problem`, not `error` (a 3.2 latent bug: the page read it as a lost bridge); only a ready result gets a token; `award_meta` is written at Approve in the API thread (the award doesn't exist before). Prices filled in at review: 2 / 10 US dollars per million tokens. |
-| 3.4 Corrections as labels | spec drafted (`specs/pr-3.4.md`) | |
+| 3.4 Corrections as labels | in PR #19 (its own commit), waiting for the owner | `specs/pr-3.4.md`. Accepted deviations: a listing's labels are `{page: {link: bool}}` and a rejection drops that exact address (via `exclude_urls`); `check` adds the unchanged rows itself; a check with no rule keeps the previous token, its reason in `snapshot.check`; the blocking-conflict rules are tested on `judge_sample`/`judge_many` directly (the check and its sample share one cache, so a page can't change between them). Review fixes: Approve hidden while a correction is unchecked; the taken link always offered (a prolific author counted as chrome, or past the 20-link cap, refused every check); malformed addresses refused; wrong-shaped session labels ignored; `judge_many`. |
 | 3.5 Combined awards, new editions, retry | spec drafted (`specs/pr-3.5.md`) | |
 | 3.6 Share an award by file | spec drafted (`specs/pr-3.6.md`) | |
 
@@ -54,6 +54,8 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
   `tests/unit/test_window_api.py`, `CLAUDE.md`, `README.md`.
 
 ## Test results
+- 2026-12-18: three pre-run-review tests (`test_review_runs.py`, from PR 1.4, already on `main`) failed from the day after their fixed date: they dated results from 2026-12-17 while the preview ages them from the real clock. The tests now date from the real local day (passes as if on 2026-12-17, 2026-12-18 and 2027-03-01); the app was right.
+- PR 3.4 (on top of 3.3): 1126 passed. Unchanged rows ignored, a non-candidate link accepted, "None" ignored, a positive left in chrome, a rule that fits only the corrected pages, the taken link not offered, malformed addresses, wrong-shaped labels, a picked-back link counted as a correction and Approve shown with unchecked corrections each fail without their fixes. The orchestrator's own mutations (Stop not restoring labels, no new token, a "None" page with a row, a rejected or kept link in a listing) each fail a test; the rejected-link one didn't at first, hence `judge_many`. No correction test makes a Claude request. Not checked: a real browser, live award sites.
 - PR 3.3 (on top of 3.2): 1068 passed. Claude's proposal used without confirmation, Claude asked without permission, a stale question id, Approve without `recipe_ready`, a `library` or clashing id, and innerHTML for a link text each fail without their fixes; the orchestrator added a test for "Claude isn't asked again once it can't be" (it passed under the mutation before) and re-checked an answer naming a page not asked. Not checked: a real browser, a real Claude call.
 - PR 3.2 (on top of 3.1): 1020 passed. Zero yield, Stop, samples in history, `store_list` associations, unscrubbed URL export and first-wins pairs each fail without their fixes; a run starting during a collection fails without its guard (re-checked by the orchestrator). Not checked: a live award site, a real browser fetcher's Stop.
 - PR 3.1 (on `main` after #18): 962 passed. Off-site editions, version 2, history ignoring sample/partial, the frozen path, textContent, year-major order and unlisted recipes each fail without their fixes (year order re-checked by the orchestrator). Not checked: a real PyInstaller build.
@@ -76,10 +78,11 @@ paid run from the window, second-Mac trial); confirm "unknown-age results count 
 - #17: `data/backups/` holds a `pipeline-<time>-before-v2.db`; `PRAGMA user_version` is 2; `status` works (369 authors, seen).
 - #16: wrong key → run ends with Open Settings → save the right key → start again.
 - #16: first start offline (`AUTHOR_CRAWLER_HOME=/tmp/ac-test`) → Retry download → back online → retry works.
+- 3.4: Add a new award (no Claude) on a site with a book page per author → **Correct** one row to another link and one to **None of these** → **Approve and save** is hidden until **Check my corrections** → the revised sample marks the changes → Approve → Collect. Then contradict two rows on purpose: the card names the page that doesn't fit, and **Correct again** keeps your answers.
 
 ## Next steps
 1. PRs 1.2 to 2.2 were merged as #17 and 2.3 as #18; the owner tests them together on the Mac. PR #19
-   holds 3.1, 3.2 and 3.3, one commit each, from `claude/clever-wozniak-1s2tvz`.
+   holds 3.1, 3.2, 3.3 and 3.4, one commit each, from `claude/clever-wozniak-1s2tvz`.
 2. Owner asleep (2026-12-17): keep building Phase 3 on the backup branch (`local/pr-1.2` in the
-   worktree), next 3.4 from its spec. 3.0, the live recipe check, needs the owner's machine.
+   worktree), 3.4 done; next 3.5, then 3.6, from their specs. 3.0, the live recipe check, needs the owner's machine.
 3. Owner checks above, when the owner is at the Mac.
