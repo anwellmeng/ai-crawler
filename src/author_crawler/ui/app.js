@@ -1461,6 +1461,10 @@ function awardRow(award) {
   } else {
     item.append(buttons);
   }
+  const share = el("button", "Share…", "share-open");
+  share.type = "button";
+  share.addEventListener("click", () => shareAward(award));
+  buttons.append(share);
   const collect = el("button", "Collect…", "collect-open");
   collect.type = "button";
   collect.disabled = isBusy() || collectionBusy() || discoveryBusy();
@@ -1570,6 +1574,84 @@ async function startCollecting(award, sample) {
   collectionNote = "";
   renderAwards();
   pollCollection();
+}
+
+// ── Sharing an award by file ──
+
+let importing = null;      // preview_import(): the award file being looked at
+
+async function shareAward(award) {
+  const reply = await call("export_award", award.id);
+  if (reply.error) { $("share-note").textContent = reply.error; return; }
+  if (reply.cancelled) { return; }
+  const name = String(reply.saved).split(/[\\/]/).pop();
+  $("share-note").textContent = `Saved ${name}. Anyone with the app can add it with Import award file….`;
+}
+
+async function importAward() {
+  $("share-note").textContent = "";
+  const reply = await call("preview_import");
+  if (reply.error) { $("share-note").textContent = reply.error; return; }
+  if (reply.cancelled) return;
+  importing = reply;
+  renderImport();
+}
+
+function renderImport() {
+  const box = $("import-card");
+  box.hidden = !importing;
+  if (!importing) { box.replaceChildren(); return; }
+  const r = importing, a = r.award;
+  const parts = [el("h4", a.name), el("p", a.site, "muted")];
+  const labels = a.first_labels.join(", ") + (a.editions > a.first_labels.length ? ", …" : "");
+  parts.push(el("p", a.input
+    ? `Uses start pages. ${a.editions ? plural(a.editions, "edition", "editions") + ": " + labels : "No start pages in the file."}`
+    : `${plural(a.editions, "edition", "editions")}: ${labels}`));
+  parts.push(el("p", r.message));
+  const c = r.comparison;
+  if (c) {
+    const list = el("ul", undefined, "problems");
+    list.append(el("li", `Only in the file (${c.only_in_file.length}): ${c.only_in_file.join(", ") || "none"}`));
+    list.append(el("li", `Only in yours (${c.only_here.length}): ${c.only_here.join(", ") || "none"}`));
+    list.append(el("li", `In both (${c.in_both.length}): ${c.in_both.join(", ") || "none"}`));
+    list.append(el("li", `Recipe: ${c.recipe_same ? "same" : "different"}`));
+    list.append(el("li", `Name: ${c.name_same ? "same" : "different"}`));
+    parts.push(list);
+    if (r.choices.includes("replace")) {
+      if (c.only_here.length) parts.push(el("p", `${plural(c.only_here.length, "edition", "editions")} you have aren't in the file and won't be listed any more (their collected sites stay in past runs).`, "warn"));
+      if (c.start_pages_kept) parts.push(el("p", "Your start pages are kept."));
+    }
+  }
+  const row = el("div", undefined, "row");
+  const NAMES = { save: "Add to library", replace: "Replace mine", keep_both: "Keep both" };
+  for (const choice of r.choices.filter((x) => x !== "cancel")) {
+    const button = el("button", NAMES[choice], choice === "save" ? "primary" : undefined);
+    button.type = "button";
+    button.dataset.choice = choice;
+    button.addEventListener("click", () => confirmImport(choice));
+    row.append(button);
+  }
+  const cancel = el("button", r.choices.length ? "Cancel" : "Close");
+  cancel.type = "button";
+  cancel.dataset.choice = "cancel";
+  cancel.addEventListener("click", () => confirmImport("cancel"));
+  row.append(cancel);
+  parts.push(row, el("p", "", "error import-error"));
+  box.replaceChildren(...parts);
+}
+
+async function confirmImport(choice) {
+  const token = importing.token;
+  const reply = choice === "cancel" && !importing.choices.length ? await call("cancel_import") : await call("confirm_import", token, choice);
+  if (reply.error) {
+    const line = $("import-card").querySelector(".import-error");
+    if (line) line.textContent = reply.error;
+    return;
+  }
+  importing = null;
+  renderImport();
+  if (reply.saved) $("share-note").textContent = `Added ${reply.saved.name} (${reply.saved.origin}).`;
+  await loadAwards();
 }
 
 // ── Several awards at once: Collect selected…, Review selected… ──
@@ -2251,6 +2333,7 @@ $("collection-export").addEventListener("click", exportCollection);
 $("export-urls").addEventListener("click", exportUrls);
 $("add-award").addEventListener("click", openAdd);
 $("collect-selected").addEventListener("click", openMulti);
+$("import-award").addEventListener("click", importAward);
 $("review-selected").addEventListener("click", reviewSelected);
 $("add-cancel").addEventListener("click", () => { addOpen = false; $("add-panel").hidden = true; });
 $("add-claude").addEventListener("change", renderAddCost);
