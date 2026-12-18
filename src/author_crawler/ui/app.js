@@ -1761,21 +1761,135 @@ function renderQuestion(question) {
   box.append(go);
 }
 
+let corrections = {};      // the answers being made: page -> author URL or null (a detail page); page -> {link URL: true/false} (a listing)
+let correctingPage = null; // the page whose candidates are open
+let correctionsFor = null; // the token the answers belong to
+let dismissedCheck = false;
+
+function effectiveChoice(result, page) {
+  if (page in corrections) return corrections[page];
+  const row = result.sample.rows.find((r) => r.page === page);
+  const entry = result.pages.find((p) => p.page === page);
+  return row ? row.website : entry ? entry.current : null;
+}
+
+function candidateList(entry, current, onPick) {
+  const list = el("ul", undefined, "choices");
+  const group = `c-${entry.page}`;
+  for (const link of entry.links) {
+    const text = [link.text, link.label, link.url, link.context].filter(Boolean).join(" · ");
+    list.append(radio(group, text, current === link.url, () => onPick(link.url)));
+  }
+  list.append(radio(group, "None of these", current === null, () => onPick(null)));
+  return list;
+}
+
+function originalChoice(result, page) {
+  const row = result.sample.rows.find((r) => r.page === page);
+  const entry = result.pages.find((p) => p.page === page);
+  return row ? row.website : entry ? entry.current : null;
+}
+
+// Choosing what the row already had is no correction: the answer is dropped.
+function pickAnswer(page, value) {
+  if (value === originalChoice(discovery.result, page)) delete corrections[page];
+  else corrections[page] = value;
+  renderDiscovery();
+}
+
+const hasCorrections = () => Object.keys(corrections).length > 0;
+
+function changeMark(result, row) {
+  const many = result.per_page === "many";
+  const found = (result.changes || []).find((c) => c.page === row.page && (!many || c.new === row.website));
+  if (dismissedCheck || !found) return "";
+  if (found.status === "new") return "New";
+  if (found.status === "changed") return `Changed from ${found.old}`;
+  return "";
+}
+
 function renderResult(s) {
   const result = s.result;
   $("discovery-result").hidden = !result;
   if (!result) return;
+  if (correctionsFor !== s.token) {   // a new result: its answers start from what it took
+    corrections = {};
+    correctingPage = null;
+    correctionsFor = s.token;
+    dismissedCheck = false;
+  }
+  const busy = discoveryBusy();
+  const many = result.per_page === "many";
+  const editable = !busy && Boolean(s.token) && result.pages.length > 0;
   $("discovery-findings").replaceChildren(...result.findings.map((f) =>
     el("li", `${f.step}: ${f.choice} (${f.confidence} confidence). ${f.evidence}`)));
   const sample = result.sample;
   $("discovery-counts").textContent =
     `${plural(sample.total, "author website", "author websites")} in the sample from ${plural(sample.pages_fetched, "page", "pages")}; `
     + `${sample.failed} failed, ${sample.no_match} without a link, ${sample.ambiguous} unclear.`;
-  $("discovery-sample").querySelector("tbody").replaceChildren(...sample.rows.map((r) => {
+  $("discovery-rule").textContent = result.rule ? `Rule: ${result.rule}${result.confidence ? ` (${result.confidence} confidence)` : ""}` : "";
+  $("discovery-weak").textContent = result.confidence === "low"
+    ? "Weak rule: it takes the only outside link on each page; pages with more than one are skipped." : "";
+  const body = $("discovery-sample").querySelector("tbody");
+  const rows = [];
+  for (const r of sample.rows) {
     const tr = el("tr");
-    tr.append(el("td", r.page), el("td", r.website));
-    return tr;
+    const mine = many ? (corrections[r.page] || {})[r.website] : corrections[r.page];
+    const shown = many ? r.website : (r.page in corrections ? (corrections[r.page] === null ? "(none of these)" : corrections[r.page]) : r.website);
+    const mark = (many ? mine === false : r.page in corrections && corrections[r.page] !== r.website) ? "Corrected" : changeMark(result, r);
+    tr.append(el("td", r.page), el("td", shown), el("td", mark));
+    const cell = el("td");
+    if (editable && many) {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = mine === false;
+      box.addEventListener("change", () => {
+        corrections[r.page] = { ...(corrections[r.page] || {}), [r.website]: !box.checked };
+        if (corrections[r.page][r.website] === true) delete corrections[r.page][r.website];
+        if (!Object.keys(corrections[r.page]).length) delete corrections[r.page];
+        renderDiscovery();
+      });
+      const label = el("label");
+      label.append(box, el("span", "Not an author website"));
+      cell.append(label);
+    } else if (editable) {
+      const open = el("button", "Correct");
+      open.type = "button";
+      open.addEventListener("click", () => { correctingPage = correctingPage === r.page ? null : r.page; renderDiscovery(); });
+      cell.append(open);
+    }
+    tr.append(cell);
+    rows.push(tr);
+    const entry = result.pages.find((p) => p.page === r.page);
+    if (editable && !many && correctingPage === r.page && entry) {
+      const more = el("tr");
+      const td = el("td");
+      td.colSpan = 4;
+      td.append(candidateList(entry, effectiveChoice(result, r.page), (value) => pickAnswer(r.page, value)));
+      more.append(td);
+      rows.push(more);
+    }
+  }
+  if (!dismissedCheck) {
+    for (const c of (result.changes || []).filter((x) => x.status === "removed")) {
+      const tr = el("tr");
+      tr.append(el("td", c.page), el("td", c.old), el("td", "Removed"), el("td"));
+      rows.push(tr);
+    }
+  }
+  body.replaceChildren(...rows);
+  const untaken = many ? [] : result.pages.filter((p) => !sample.rows.some((r) => r.page === p.page));
+  $("discovery-untaken-title").hidden = !editable || untaken.length === 0;
+  $("discovery-untaken").replaceChildren(...(editable ? untaken : []).map((entry) => {
+    const item = el("li");
+    const open = el("button", "Correct");
+    open.type = "button";
+    open.addEventListener("click", () => { correctingPage = correctingPage === entry.page ? null : entry.page; renderDiscovery(); });
+    item.append(el("span", `${entry.title || entry.page} · ${entry.page} `), open);
+    if (correctingPage === entry.page) item.append(candidateList(entry, effectiveChoice(result, entry.page), (value) => pickAnswer(entry.page, value)));
+    return item;
   }));
+  $("discovery-warnings").replaceChildren(...(result.warnings || []).map((w) => el("li", w, "warn")));
   const problems = [
     ...result.unsettled.map((u) => `${u.message}${u.detail && u.detail !== u.message ? " " + u.detail : ""}`),
     ...sample.publishers.map((p) => `Skipped ${p.link} on ${p.page}: ${p.reason}`),
@@ -1784,7 +1898,51 @@ function renderResult(s) {
   if (result.claude_error) problems.push(`Claude can't be asked: ${result.claude_error}`);
   $("discovery-problems").replaceChildren(...problems.map((p) => el("li", p)));
   $("discovery-explain").textContent = result.recipe_ready ? ""
-    : "No way to read this site could be worked out, so nothing can be saved. Nothing is guessed.";
+    : (result.reason || "No way to read this site could be worked out, so nothing can be saved. Nothing is guessed.");
+  const check = s.check && !dismissedCheck ? s.check : null;
+  $("discovery-check-box").hidden = !check;
+  if (check) {
+    $("discovery-check-reason").textContent = check.reason;
+    $("discovery-check-conflicts").replaceChildren(...check.conflicts.map((c) => {
+      const choice = effectiveChoice(result, c.page);
+      return el("li", `${c.page}: ${c.problem} Your choice: ${choice === null || choice === undefined ? "none of these" : choice}`);
+    }));
+    $("discovery-check-unchecked-title").hidden = check.unchecked.length === 0;
+    $("discovery-check-unchecked").replaceChildren(...check.unchecked.map((u) => el("li", u)));
+  }
+  $("discovery-check").hidden = !editable;
+  $("discovery-check").disabled = !hasCorrections();
+  $("discovery-unchecked").textContent = editable && hasCorrections()
+    ? "Check your corrections first, or put the rows back as they were." : "";
+}
+
+function answersToSend(result) {
+  const labels = {};
+  if (result.per_page === "many") {
+    for (const entry of result.pages) {
+      const marks = {};
+      for (const link of entry.links) marks[link.url] = true;
+      Object.assign(marks, corrections[entry.page] || {});
+      labels[entry.page] = marks;
+    }
+    return labels;
+  }
+  for (const entry of result.pages) {
+    const value = effectiveChoice(result, entry.page);
+    if (value !== undefined && (value !== null || entry.page in corrections)) labels[entry.page] = value;
+  }
+  return labels;
+}
+
+async function checkCorrections() {
+  const labels = answersToSend(discovery.result);
+  $("discovery-error").textContent = "";
+  const reply = await call("correct_discovery", discovery.token, labels);
+  if (reply.error) { $("discovery-error").textContent = reply.error; return; }
+  dismissedCheck = false;
+  discovery = { ...discovery, busy: true, state: "running" };
+  renderDiscovery();
+  pollDiscovery();
 }
 
 function renderDiscovery() {
@@ -1803,14 +1961,16 @@ function renderDiscovery() {
     ? `Claude cost for this search: ${usd(c.usd)} (${c.input_tokens} tokens in, ${c.output_tokens} out).`
     : "Claude was not asked: no cost.";
   const ready = !busy && s.result && s.result.recipe_ready && s.token;
+  const checked = !busy && s.result && ((s.result.changes && s.result.changes.length) || s.check) && !dismissedCheck;
+  $("discovery-again").hidden = !checked;
   const failedOrNone = !busy && s.state !== "idle" && !ready;
   $("discovery-stop").hidden = !busy;
   $("discovery-stop").disabled = s.state !== "running";
-  $("discovery-approve").hidden = !ready;
-  $("discovery-discard").hidden = !ready;
+  $("discovery-approve").hidden = !ready || hasCorrections();
+  $("discovery-discard").hidden = busy || !s.token;
   const canRetry = failedOrNone && s.state !== "stopped" && !s.use_claude && discoveryOptions && discoveryOptions.key_set;
   $("discovery-retry").hidden = !canRetry;
-  $("discovery-cancel").hidden = !failedOrNone;
+  $("discovery-cancel").hidden = !failedOrNone || Boolean(s.token);
 }
 
 async function finishDiscovery(name) {
@@ -1872,6 +2032,8 @@ $("discovery-stop").addEventListener("click", async () => {
   if (reply.error) $("discovery-error").textContent = reply.error;
 });
 $("discovery-approve").addEventListener("click", () => finishDiscovery("save_discovered"));
+$("discovery-check").addEventListener("click", checkCorrections);
+$("discovery-again").addEventListener("click", () => { dismissedCheck = true; renderDiscovery(); });
 $("discovery-discard").addEventListener("click", () => finishDiscovery("discard_discovery"));
 $("discovery-cancel").addEventListener("click", () => finishDiscovery("discard_discovery"));
 $("discovery-retry").addEventListener("click", async () => {

@@ -668,6 +668,27 @@ class Api:
         return {}
 
     @_safe
+    def correct_discovery(self, token: str, labels) -> dict:
+        """Check the user's corrections of a discovered sample: every answer (changed or not) is a label.
+        Starts a job like a discovery (needs the browser and an idle app); asks nothing of Claude."""
+        with self._lock:
+            with self._setup_lock:
+                setup = dict(self._setup)
+            if setup["browser"] != "ready":
+                problem = setup["problem"]
+                raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
+            if self._run.busy:
+                raise _Refused(RUN_BUSY_ADD)
+            if self._collector.busy:
+                raise _Refused(COLLECTING)
+            try:
+                self._discoverer.check(str(token), labels)
+            except discovering.DiscoverError as exc:
+                raise _Refused(str(exc)) from None
+            threading.Thread(target=self._keep_awake_for_discovery, name="keep-awake", daemon=True).start()
+        return {"started": True}
+
+    @_safe
     def stop_discovery(self) -> dict:
         self._discoverer.stop()
         return {"state": self._discoverer.snapshot()["state"]}
