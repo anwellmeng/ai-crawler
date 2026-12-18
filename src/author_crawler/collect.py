@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_SIZE = 5            # pages carried into each step of a sample
 SAMPLE_SHOWN = 200         # pairs a sample keeps for the window
+MAX_AWARDS = 20           # awards in one Collect
 MAX_START_PAGES = 200      # lines accepted in one request for an input award
 NO_SITES = "No author websites were found on these pages."
 BROKEN = "Something went wrong while reading this edition. The details are in the log file."
@@ -104,11 +105,12 @@ class Collector:
     @staticmethod
     def _blank() -> dict:
         return {"state": "idle", "award_id": None, "award_name": None, "sample": False, "current": None,
-                "editions": [], "progress": "", "problem": None, "pairs": [], "job": None}
+                "editions": [], "awards": [], "progress": "", "problem": None, "pairs": [], "job": None}
 
     def snapshot(self) -> dict:
         with self._lock:
             return dict(self._state, editions=[dict(e) for e in self._state["editions"]],
+                        awards=[dict(a, editions=[dict(e) for e in a["editions"]]) for a in self._state["awards"]],
                         pairs=[dict(p) for p in self._state["pairs"]])
 
     def _set(self, **fields) -> None:
@@ -128,28 +130,56 @@ class Collector:
     def start(self, award: awards.Award, keys, *, sample: bool = False) -> str:
         """Begin collecting the editions `keys` of `award`, in the order given. A sample collects
         only the first, a few pages deep. Returns the job id."""
-        wanted = list(dict.fromkeys(keys or ()))
-        if award.needs_start_pages:
-            raise CollectError("This award needs its start pages first. Add them, then collect.")
-        if not wanted:
-            raise CollectError("Choose at least one edition.")
-        by_key = {e.key: e for e in award.editions}
-        unknown = [k for k in wanted if k not in by_key]
-        if unknown:
-            raise CollectError(f"{award.name} has no edition {', '.join(repr(k) for k in unknown)}.")
-        chosen = [by_key[k] for k in wanted][:1 if sample else None]
+        plan = self._plan([(award, keys)])
+        if sample:
+            plan = [(award, editions[:1]) for award, editions in plan]
+        return self._launch(plan, bool(sample))
+
+    def start_many(self, requests) -> str:
+        """Begin collecting several awards one after the other, each award's editions in order. `requests` is
+        a list of (award, [edition keys]), already chosen (see awards.select_editions). All of it is checked
+        before anything starts; one Collect shares one job id. A sample is always one award, so not here."""
+        return self._launch(self._plan(requests), False)
+
+    @staticmethod
+    def _plan(requests) -> list[tuple[awards.Award, list]]:
+        requests = list(requests or ())
+        if not requests:
+            raise CollectError("Choose at least one award.")
+        if len(requests) > MAX_AWARDS:
+            raise CollectError(f"At most {MAX_AWARDS} awards can be collected at once.")
+        if len({a.id for a, _ in requests}) != len(requests):
+            raise CollectError("The same award is chosen twice.")
+        plan = []
+        for award, keys in requests:
+            wanted = list(dict.fromkeys(keys or ()))
+            if award.needs_start_pages:
+                raise CollectError(f"{award.name} needs its start pages first. Add them, then collect.")
+            if not wanted:
+                raise CollectError("Choose at least one edition." if len(requests) == 1
+                                   else f"Choose at least one edition of {award.name}.")
+            by_key = {e.key: e for e in award.editions}
+            unknown = [k for k in wanted if k not in by_key]
+            if unknown:
+                raise CollectError(f"{award.name} has no edition {', '.join(repr(k) for k in unknown)}.")
+            plan.append((award, [by_key[k] for k in wanted]))
+        return plan
+
+    def _launch(self, plan, sample: bool) -> str:
         job = uuid.uuid4().hex
+        entries = [{"award_id": a.id, "name": a.name, "state": "waiting",
+                    "editions": [{"key": e.key, "label": e.label, "state": "waiting", "sites": None, "failed_pages": 0}
+                                 for e in editions]} for a, editions in plan]
+        first = entries[0]
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise CollectError("A collection is already in progress.")
-            self._state = dict(self._blank(), state="running", award_id=award.id, award_name=award.name,
-                               sample=bool(sample), job=job,
-                               editions=[{"key": e.key, "label": e.label, "state": "waiting", "sites": None,
-                                          "failed_pages": 0} for e in chosen])
+            self._state = dict(self._blank(), state="running", award_id=first["award_id"], award_name=first["name"],
+                               sample=sample, job=job, awards=entries, editions=first["editions"])
             loop = asyncio.new_event_loop()
-            task = loop.create_task(self._execute(award, chosen, bool(sample), job))
+            task = loop.create_task(self._execute(plan, sample, job))
             self._loop, self._task = loop, task
-            self._thread = threading.Thread(target=self._work, args=(loop, task), name=f"collect-{award.id}",
+            self._thread = threading.Thread(target=self._work, args=(loop, task), name=f"collect-{first['award_id']}",
                                             daemon=True)
             self._thread.start()
         return job
@@ -180,37 +210,53 @@ class Collector:
         finally:
             loop.close()
 
-    async def _execute(self, award: awards.Award, editions, sample: bool, job: str) -> None:
+    def _award_state(self, award_id: str, state: str) -> None:
+        with self._lock:
+            for a in self._state["awards"]:
+                if a["award_id"] == award_id:
+                    a["state"] = state
+
+    async def _execute(self, plan, sample: bool, job: str) -> None:
         from .scrapers import engine
         final = "finished"
         try:
-            for edition in editions:
-                await asyncio.sleep(0)   # a Stop that arrived between editions lands here: nothing is started
-                collection_id = self._begin(award.id, edition.key, sample, job)
-                self._set(current=edition.key)
-                self._edition(edition.key, state="running")
-                try:
-                    recipe = replace(award.recipe, seeds=Seeds(urls=edition.urls))
-                    result = await engine.scrape(recipe, sample=SAMPLE_SIZE if sample else None,
-                                                 progress=lambda line: self._set(progress=line))
-                except asyncio.CancelledError:
-                    self._end(collection_id, "stopped", 0, None, [])
-                    self._edition(edition.key, state="stopped")
-                    raise
-                except Exception:
-                    logger.exception("Collecting %s %s failed", award.id, edition.key)
-                    self._end(collection_id, "failed", 0, BROKEN, [])
-                    self._edition(edition.key, state="failed", sites=0)
-                    continue
-                state, sites, error = self._judge(result)
-                self._end(collection_id, state, sites, error, result.pairs)
-                self._edition(edition.key, state=state, sites=sites, failed_pages=len(result.failed))
-                if sample:
-                    self._set(pairs=[{"url": u, "source": s} for u, s in result.pairs[:SAMPLE_SHOWN]])
+            for award, editions in plan:
+                with self._lock:
+                    entry = next(a for a in self._state["awards"] if a["award_id"] == award.id)
+                    entry["state"] = "running"
+                    self._state.update(award_id=award.id, award_name=award.name, editions=entry["editions"], current=None)
+                for edition in editions:
+                    await asyncio.sleep(0)   # a Stop that arrived between editions lands here: nothing is started
+                    collection_id = self._begin(award.id, edition.key, sample, job)
+                    self._set(current=edition.key)
+                    self._edition(edition.key, state="running")
+                    try:
+                        recipe = replace(award.recipe, seeds=Seeds(urls=edition.urls))
+                        result = await engine.scrape(recipe, sample=SAMPLE_SIZE if sample else None,
+                                                     progress=lambda line: self._set(progress=line))
+                    except asyncio.CancelledError:
+                        self._end(collection_id, "stopped", 0, None, [])
+                        self._edition(edition.key, state="stopped")
+                        raise
+                    except Exception:
+                        logger.exception("Collecting %s %s failed", award.id, edition.key)
+                        self._end(collection_id, "failed", 0, BROKEN, [])
+                        self._edition(edition.key, state="failed", sites=0)
+                        continue
+                    state, sites, error = self._judge(result)
+                    self._end(collection_id, state, sites, error, result.pairs)
+                    self._edition(edition.key, state=state, sites=sites, failed_pages=len(result.failed))
+                    if sample:
+                        self._set(pairs=[{"url": u, "source": s} for u, s in result.pairs[:SAMPLE_SHOWN]])
+                self._award_state(award.id, "done")
         except asyncio.CancelledError:
             final = "stopped"
+            with self._lock:   # the award being collected and those after it did not finish
+                for a in self._state["awards"]:
+                    if a["state"] in ("waiting", "running"):
+                        a["state"] = "stopped"
         except Exception:
-            logger.exception("Collection of %s failed", award.id)
+            logger.exception("Collection of %s failed", plan[0][0].id)
             final = "failed"
             self._set(problem=BROKEN)   # not "error": a top-level error means the call failed
         self._set(state=final, current=None)
@@ -279,7 +325,7 @@ def past_collections(award_id: str | None = None, limit: int = 20) -> list[dict]
                     "SELECT url FROM collection_sites WHERE collection_id = ?", (cid,)))
             first = members[0]
             out.append({
-                "job": job, "award_id": first["award_id"], "date": first["started_at"],
+                "job": job, "award_id": first["award_id"], "award_ids": list(dict.fromkeys(r["award_id"] for r in members)), "date": first["started_at"],
                 "sample": bool(first["sample"]), "sites": len(keys), "reviewable": reviewable,
                 "editions": [{"id": r["id"], "key": r["edition_key"],
                               "label": labels.get(r["award_id"], {}).get(r["edition_key"], r["edition_key"]),

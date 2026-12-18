@@ -242,10 +242,10 @@ MAX_FILE_NAME = 120
 
 
 def plan_from_collections(collection_ids) -> ListPlan:
-    """The list a review and a run take from collected editions: one site per page_key, in the order
-    of the ids given, each with every page it was found on and the (award, edition, page) behind it.
-    Only complete and partial collections that are not samples can be planned: anything else raises
-    ListError with a sentence fit to show. Reads the database; writes nothing."""
+    """The list a review and a run take from collected editions of one or several awards: one site per
+    `page_key`, in the order of the ids given, each with every page it was found on and the (award, edition,
+    page) behind it. Only complete and partial collections that are not samples can be planned: anything else
+    raises ListError with a sentence fit to show. Reads the database; writes nothing."""
     from . import awards   # not at the top: ingest is imported by the CLI before anything else
 
     ids = list(dict.fromkeys(int(i) for i in collection_ids))
@@ -258,8 +258,6 @@ def plan_from_collections(collection_ids) -> ListPlan:
             if row is None:
                 raise ListError("That collection no longer exists.")
             rows[cid] = row
-        if len({r["award_id"] for r in rows.values()}) > 1:
-            raise ListError("A review takes one award at a time.")
         for row in rows.values():
             if row["sample"]:
                 raise ListError("A sample is only for looking at; collect the edition to review it.")
@@ -268,17 +266,20 @@ def plan_from_collections(collection_ids) -> ListPlan:
         pairs = {cid: [(r["url"], r["source_url"]) for r in conn.execute(
             "SELECT url, source_url FROM collection_sites WHERE collection_id = ? ORDER BY position", (cid,))]
             for cid in ids}
-    award_id = next(iter(rows.values()))["award_id"]
-    by_id = {a.id: a for a in awards.library().awards}
-    award = by_id.get(award_id)
-    labels = {e.key: e.label for e in award.editions} if award else {}
-    name = award.name if award else award_id
-    wanted = ", ".join(labels.get(rows[c]["edition_key"], rows[c]["edition_key"]) for c in ids)
-    plan = ListPlan(file_name=f"{name}: {wanted}"[:MAX_FILE_NAME])
+    library = {a.id: a for a in awards.library().awards}
+    parts: dict[str, list[str]] = {}      # award id -> edition labels, in the order given
+    for cid in ids:
+        award_id, edition = rows[cid]["award_id"], rows[cid]["edition_key"]
+        found = library.get(award_id)
+        label = next((e.label for e in found.editions if e.key == edition), edition) if found else edition
+        if label not in parts.setdefault(award_id, []):
+            parts[award_id].append(label)
+    text = " + ".join(f"{library[a].name if a in library else a}: {', '.join(labels)}" for a, labels in parts.items())
+    plan = ListPlan(file_name=text if len(text) <= MAX_FILE_NAME else text[:MAX_FILE_NAME - 1] + "\u2026")
     by_key: dict[str, PlannedSite] = {}
     blocked: set[str] = set()
     for cid in ids:
-        edition = rows[cid]["edition_key"]
+        award_id, edition = rows[cid]["award_id"], rows[cid]["edition_key"]
         for raw, source_url in pairs[cid]:
             if is_blocked_url(raw):
                 blocked.add(page_key(raw))
