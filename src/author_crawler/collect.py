@@ -320,14 +320,21 @@ def past_collections(award_id: str | None = None, limit: int = 20) -> list[dict]
             members.sort(key=lambda r: r["id"])
             reviewable = [r["id"] for r in members if r["state"] in ("complete", "partial") and not r["sample"]]
             keys = set()
-            for cid in reviewable:
-                keys.update(page_key(r["url"]) for r in conn.execute(
-                    "SELECT url FROM collection_sites WHERE collection_id = ?", (cid,)))
+            per_award: dict[str, dict] = {}
+            for r in members:
+                if r["id"] in reviewable:
+                    mine = {page_key(x["url"]) for x in conn.execute(
+                        "SELECT url FROM collection_sites WHERE collection_id = ?", (r["id"],))}
+                    keys |= mine
+                    entry = per_award.setdefault(r["award_id"], {"ids": [], "keys": set()})
+                    entry["ids"].append(r["id"])
+                    entry["keys"] |= mine
             first = members[0]
             out.append({
                 "job": job, "award_id": first["award_id"], "award_ids": list(dict.fromkeys(r["award_id"] for r in members)), "date": first["started_at"],
                 "sample": bool(first["sample"]), "sites": len(keys), "reviewable": reviewable,
-                "editions": [{"id": r["id"], "key": r["edition_key"],
+                "by_award": {a: {"ids": v["ids"], "sites": len(v["keys"])} for a, v in per_award.items()},
+                "editions": [{"id": r["id"], "award_id": r["award_id"], "key": r["edition_key"],
                               "label": labels.get(r["award_id"], {}).get(r["edition_key"], r["edition_key"]),
                               "state": r["state"], "sites": r["sites"], "failed_pages": _failed_pages(r["error"]),
                               "error": r["error"]} for r in members],

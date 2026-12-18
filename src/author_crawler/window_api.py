@@ -30,6 +30,7 @@ from .ingest import ListError, plan_from_collections, read_list
 from . import config
 from .config import FREE_MAIL_DOMAINS, OUTPUTS_DIR
 from .runner import Run
+from .utils import page_key
 from .suppress import listed_in, load_do_not_email, scrub
 
 logger = logging.getLogger(__name__)
@@ -380,12 +381,26 @@ class Api:
         with db.get_conn() as conn:
             rows = {r["id"]: r for r in conn.execute(
                 f"SELECT * FROM collections WHERE id IN ({','.join('?' * len(ids))})", ids)}
-        found = next((a for a in awards.library().awards if a.id == rows[ids[0]]["award_id"]), None)
-        labels = {e.key: e.label for e in found.editions} if found else {}
-        source = {"award": found.name if found else rows[ids[0]]["award_id"],
-                  "editions": [{"label": labels.get(rows[i]["edition_key"], rows[i]["edition_key"]),
-                                "state": rows[i]["state"], "sites": rows[i]["sites"],
-                                "failed_pages": collect._failed_pages(rows[i]["error"])} for i in ids]}
+            library = {a.id: a for a in awards.library().awards}
+            source_awards: dict[str, dict] = {}
+            for cid in dict.fromkeys(ids):
+                row = rows[cid]
+                award = library.get(row["award_id"])
+                labels = {e.key: e.label for e in award.editions} if award else {}
+                block = source_awards.setdefault(row["award_id"], {"award_id": row["award_id"],
+                                                                   "award": award.name if award else row["award_id"],
+                                                                   "editions": {}})
+                edition = block["editions"].setdefault(row["edition_key"], {
+                    "label": labels.get(row["edition_key"], row["edition_key"]), "ids": [], "keys": set()})
+                edition["ids"].append(cid)
+                edition["state"], edition["failed_pages"] = row["state"], collect._failed_pages(row["error"])
+                edition["keys"] |= {page_key(r["url"]) for r in conn.execute(
+                    "SELECT url FROM collection_sites WHERE collection_id = ?", (cid,))}
+        source = {"awards": [
+            {"award_id": b["award_id"], "award": b["award"],
+             "editions": [{"label": e["label"], "state": e["state"], "sites": len(e["keys"]),
+                           "failed_pages": e["failed_pages"], "ids": e["ids"]} for e in b["editions"].values()]}
+            for b in source_awards.values()]}
         return self._remember_plan(plan, plan.file_name, None, source)
 
     @_safe
@@ -521,10 +536,20 @@ class Api:
         return {"runs": runs}
 
     @staticmethod
-    def _award_dict(award, done: dict, last: dict | None) -> dict:
-        editions = [{"key": e.key, "label": e.label,
-                     "collected_at": done.get(e.key, {}).get("collected_at"),
-                     "sites": done.get(e.key, {}).get("sites")} for e in award.editions]
+    def _award_dict(award, done: dict, last: dict | None, tried: dict | None = None, complete: dict | None = None) -> dict:
+        tried, complete = tried or {}, complete or {}
+        editions = []
+        for e in award.editions:
+            finished = done.get(e.key)
+            attempt = tried.get(e.key)
+            editions.append({
+                "key": e.key, "label": e.label,
+                "collected_at": done.get(e.key, {}).get("collected_at"), "sites": done.get(e.key, {}).get("sites"),
+                "complete": {"date": finished["collected_at"], "sites": finished["sites"]} if finished else None,
+                "attempt": attempt,
+                # a partial, failed or stopped try newer than the complete collection can be tried again
+                "retry": bool(attempt and attempt["state"] in ("partial", "failed", "stopped")
+                              and attempt["id"] > complete.get(e.key, 0))})
         latest = max((e for e in editions if e["collected_at"]), key=lambda e: e["collected_at"], default=None)
         return {
             "id": award.id, "name": award.name, "site": award.site, "origin": award.origin,
@@ -542,13 +567,17 @@ class Api:
         """The Award Library: every award with its editions and what was last collected. Reads only."""
         found = awards.library()
         collected = awards.history([a.id for a in found.awards])
+        tried = awards.attempts([a.id for a in found.awards])
+        complete = awards.complete_ids([a.id for a in found.awards])
         newest: dict[str, dict] = {}
         for group in collect.past_collections(None, limit=100):
-            if group["reviewable"] and not group["sample"]:
-                newest.setdefault(group["award_id"], {"date": group["date"], "sites": group["sites"],
-                                                      "ids": group["reviewable"]})
+            if group["sample"]:
+                continue
+            for award_id, mine in group["by_award"].items():
+                newest.setdefault(award_id, {"date": group["date"], "sites": mine["sites"], "ids": mine["ids"]})
         meta = discovering.award_meta([a.id for a in found.awards])
-        listed = [self._award_dict(a, collected.get(a.id, {}), newest.get(a.id)) for a in found.awards]
+        listed = [self._award_dict(a, collected.get(a.id, {}), newest.get(a.id), tried.get(a.id), complete.get(a.id))
+                  for a in found.awards]
         for item in listed:
             item.update(meta.get(item["id"], {}))
         return {"awards": listed, "problems": [dict(p) for p in found.problems]}
@@ -584,6 +613,72 @@ class Api:
                 raise _Refused(str(exc)) from None
             threading.Thread(target=self._keep_awake_for_collection, name="keep-awake", daemon=True).start()
         return {"started": True}
+
+    @_safe
+    def collect_many(self, requests) -> dict:
+        """Collect several awards one after the other. `requests` is [{award_id, mode, editions}], `mode` being
+        "all", "custom" (with `editions`) or "new" (every edition with no complete collection). Everything is
+        checked before anything starts. Free: no Claude call and no key."""
+        if not isinstance(requests, (list, tuple)) or not requests:
+            raise _Refused("Choose at least one award.")
+        library = {a.id: a for a in awards.library().awards}
+        wanted = [r.get("award_id") if isinstance(r, dict) else None for r in requests]
+        if any(w not in library for w in wanted):
+            raise _Refused("One of the awards is no longer in the library.")
+        done = awards.history(wanted)
+        resolved = []
+        for r in requests:
+            award = library[r["award_id"]]
+            editions = r.get("editions")
+            if editions is not None and (not isinstance(editions, (list, tuple)) or not all(isinstance(k, str) for k in editions)):
+                raise _Refused("Choose editions from the list.")
+            try:
+                keys = awards.select_editions(award, r.get("mode"), editions, done)
+            except awards.AwardError as exc:
+                raise _Refused(str(exc)) from None
+            if not keys:
+                raise _Refused(awards.all_collected_message(award))
+            resolved.append((award, keys))
+        with self._lock:
+            with self._setup_lock:
+                setup = dict(self._setup)
+            if any(a.recipe.fetcher == "browser" for a, _ in resolved) and setup["browser"] != "ready":
+                problem = setup["problem"]
+                raise _Refused(problem["message"] if problem else "The app is still getting ready. Try again shortly.")
+            if self._run.busy:
+                raise _Refused(RUN_BUSY_COLLECT)
+            if self._discoverer.busy:
+                raise _Refused(DISCOVERING)
+            try:
+                self._collector.start_many(resolved)
+            except collect.CollectError as exc:
+                raise _Refused(str(exc)) from None
+            threading.Thread(target=self._keep_awake_for_collection, name="keep-awake", daemon=True).start()
+        return {"started": True, "awards": [{"award_id": a.id, "editions": keys} for a, keys in resolved]}
+
+    @_safe
+    def review_editions(self, choices) -> dict:
+        """The one review for the ticked editions of one or several awards. `choices` is [{award_id, editions}].
+        Each edition is reviewed from its newest complete collection plus any later partial ones
+        (awards.review_ids); one with nothing to review is refused by name."""
+        if not isinstance(choices, (list, tuple)) or not choices:
+            raise _Refused("Choose at least one edition to review.")
+        library = {a.id: a for a in awards.library().awards}
+        ids: list[int] = []
+        for choice in choices:
+            award = library.get(choice.get("award_id")) if isinstance(choice, dict) else None
+            keys = choice.get("editions") if isinstance(choice, dict) else None
+            if award is None or not isinstance(keys, (list, tuple)) or not keys or not all(isinstance(k, str) for k in keys):
+                raise _Refused("Choose editions from the list.")
+            labels = {e.key: e.label for e in award.editions}
+            for key in keys:
+                if key not in labels:
+                    raise _Refused(f"{award.name} has no edition {key!r}.")
+                found = awards.review_ids(award.id, key)
+                if not found:
+                    raise _Refused(f"{award.name} {labels[key]} hasn't been collected yet.")
+                ids.extend(found)
+        return self.preview_collection(ids)
 
     def _keep_awake_for_collection(self) -> None:
         with self._awake():
