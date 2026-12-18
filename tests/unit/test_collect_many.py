@@ -136,6 +136,20 @@ class StartManyTest(DbCase):
                          [("demo", "2024", "failed"), ("demo", "2025", "complete"), ("other", "2025", "complete")])
         self.assertEqual(job.snapshot()["state"], "finished")
 
+    def test_an_unexpected_error_in_one_edition_marks_it_failed_and_the_others_go_on(self):
+        # Not a page that fails to load (the engine handles those): an error the engine lets through, so the
+        # collector's own handling decides. That edition fails; later editions and awards are still collected.
+        self.fetcher.errors[f"{SITE}/2024"] = RuntimeError("unexpected")
+        del self.fetcher.pages[f"{SITE}/2024"]
+        job = Collector()
+        job.start_many([(self.a, ["2024", "2025"]), (self.b, ["2025"])])
+        job.join(10)
+        self.assertEqual([(r["award_id"], r["edition_key"], r["state"]) for r in self.q("SELECT * FROM collections ORDER BY id")],
+                         [("demo", "2024", "failed"), ("demo", "2025", "complete"), ("other", "2025", "complete")])
+        snap = job.snapshot()
+        self.assertEqual((snap["state"], snap["problem"]), ("finished", None))
+        self.assertEqual([a["state"] for a in snap["awards"]], ["done", "done"])
+
     def test_stop_during_the_second_award_keeps_the_first_and_records_no_later_row(self):
         third = other("third", ("2026",))
         self.fetcher = Hang(pages(), hang_on=f"{SITE}/2025")
