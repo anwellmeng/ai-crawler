@@ -76,6 +76,12 @@
       <p id="awards-empty" class="muted">Loading…</p>
       <ul id="award-list" class="awards"></ul>
       <ul id="award-problems" class="problems"></ul>
+      <div class="row">
+        <button type="button" id="collect-selected" disabled>Collect selected…</button>
+        <button type="button" id="review-selected" disabled>Review selected…</button>
+        <span id="select-note" class="muted"></span>
+      </div>
+      <div id="multi-panel" class="panel" hidden></div>
       <div class="row"><button type="button" id="add-award">Add a new award…</button></div>
       <div id="add-panel" class="panel" hidden>
         <p class="muted">Give the award a name and the address of its winners, finalists or books page. The app works out how to read it; nothing is saved until you approve.</p>
@@ -98,6 +104,7 @@
     <div class="card" id="collection" hidden>
       <h2 id="collection-title"></h2>
       <p id="collection-progress" class="muted"></p>
+      <ul id="collection-awards" class="editions-state"></ul>
       <ul id="collection-editions" class="editions-state"></ul>
       <p id="collection-summary"></p>
       <p id="collection-error" class="error" role="alert"></p>
