@@ -415,3 +415,89 @@ def history(award_ids: list[str] | tuple[str, ...]) -> dict[str, dict[str, dict]
             out.setdefault(row["award_id"], {})[row["edition_key"]] = {
                 "collected_at": row["finished_at"] or row["started_at"], "sites": sites}
     return out
+
+
+# ── Choosing editions, latest attempts, and what to review (PR 3.5) ───────────
+
+MODES = ("all", "custom", "new")
+
+
+def all_collected_message(award: Award) -> str:
+    return f"Every edition of {award.name} has been collected. Choose editions to collect one again."
+
+
+def select_editions(award: Award, mode: str, keys=None, history_of: dict | None = None) -> list[str]:
+    """The edition keys to collect, in the award's order. "all": every edition; "custom": `keys` (an unknown key,
+    or none, is an AwardError); "new": every edition with no complete, non-sample collection, so a partial,
+    failed, stopped, sample-only or never-collected one is included. "new" may come out empty (the caller says
+    all_collected_message). `history_of` is `history([award.id])`'s result; it is read when not given."""
+    if mode not in MODES:
+        raise AwardError(f"Unknown way of choosing editions: {mode!r}.")
+    if award.needs_start_pages:
+        raise AwardError(f"{award.name} needs its start pages first. Add them, then collect.")
+    order = [e.key for e in award.editions]
+    if mode == "all":
+        return order
+    if mode == "custom":
+        wanted = list(dict.fromkeys(keys or ()))
+        if not wanted:
+            raise AwardError("Choose at least one edition.")
+        unknown = [k for k in wanted if k not in order]
+        if unknown:
+            raise AwardError(f"{award.name} has no edition {', '.join(repr(k) for k in unknown)}.")
+        return [k for k in order if k in wanted]
+    done = (history_of if history_of is not None else history([award.id])).get(award.id, {})
+    return [k for k in order if k not in done]
+
+
+_FAILED_PAGES = re.compile(r"(\d+) pages? could not be read")
+
+
+def attempts(award_ids: list[str] | tuple[str, ...]) -> dict[str, dict[str, dict]]:
+    """{award_id: {edition_key: {id, state, date, sites, failed_pages, error}}}: the latest non-sample collection
+    of each edition in any finished state (complete, partial, failed, stopped). Running collections and samples
+    are left out: a sample never marks an edition complete and never shows as an attempt."""
+    ids = list(dict.fromkeys(award_ids))
+    out: dict[str, dict[str, dict]] = {}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, award_id, edition_key, started_at, finished_at, state, sites, error FROM collections "
+            f"WHERE sample = 0 AND state IN ('complete', 'partial', 'failed', 'stopped') AND award_id IN ({marks}) "
+            f"ORDER BY id", ids).fetchall()
+        for row in rows:   # oldest first, so the newest of an edition wins
+            found = _FAILED_PAGES.search(row["error"] or "")
+            out.setdefault(row["award_id"], {})[row["edition_key"]] = {
+                "id": row["id"], "state": row["state"], "date": row["finished_at"] or row["started_at"],
+                "sites": row["sites"] or 0, "failed_pages": int(found.group(1)) if found else 0, "error": row["error"]}
+    return out
+
+
+def complete_ids(award_ids) -> dict[str, dict[str, int]]:
+    """{award_id: {edition_key: id}} of the newest complete, non-sample collection of each edition."""
+    ids = list(dict.fromkeys(award_ids))
+    out: dict[str, dict[str, int]] = {}
+    if not ids:
+        return out
+    marks = ",".join("?" * len(ids))
+    with db.get_conn() as conn:
+        for row in conn.execute(
+                f"SELECT id, award_id, edition_key FROM collections WHERE state = 'complete' AND sample = 0 "
+                f"AND award_id IN ({marks}) ORDER BY id", ids):
+            out.setdefault(row["award_id"], {})[row["edition_key"]] = row["id"]
+    return out
+
+
+def review_ids(award_id: str, edition_key: str) -> list[int]:
+    """The collections to review for one edition: the newest complete one, if any, plus every partial one newer
+    than it (every partial one when none is complete). A partial retry therefore adds to what was found before and
+    never hides it. A failed collection has no sites and a stopped one is not used; samples never count."""
+    with db.get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, state FROM collections WHERE award_id = ? AND edition_key = ? AND sample = 0 "
+            "AND state IN ('complete', 'partial') ORDER BY id", (award_id, edition_key)).fetchall()
+    complete = [r["id"] for r in rows if r["state"] == "complete"]
+    newest = complete[-1] if complete else 0
+    return ([newest] if newest else []) + [r["id"] for r in rows if r["state"] == "partial" and r["id"] > newest]

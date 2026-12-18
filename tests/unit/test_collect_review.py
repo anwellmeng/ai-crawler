@@ -136,9 +136,9 @@ class ReviewApiTest(FakeStages, Collected):
         preview = self.api_.preview_collection(ids)
         self.assertNotIn("error", preview)
         self.assertEqual(preview["file_name"], "Demo Awards: Year 2024, Year 2025")
-        self.assertEqual(preview["source"], {"award": "Demo Awards", "editions": [
-            {"label": "Year 2024", "state": "complete", "sites": 2, "failed_pages": 0},
-            {"label": "Year 2025", "state": "complete", "sites": 2, "failed_pages": 0}]})
+        self.assertEqual(preview["source"], {"awards": [{"award_id": "demo", "award": "Demo Awards", "editions": [
+            {"label": "Year 2024", "state": "complete", "sites": 2, "failed_pages": 0, "ids": [ids[0]]},
+            {"label": "Year 2025", "state": "complete", "sites": 2, "failed_pages": 0, "ids": [ids[1]]}]}]})
         self.assertEqual((preview["total"], preview["counts"]["new"], preview["repeated"]), (3, 3, 1))
         self.assertEqual(preview["estimate"]["sites"], 3)
         reply = self.api_.start_reviewed(preview["token"], "none")
