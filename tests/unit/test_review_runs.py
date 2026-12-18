@@ -4,13 +4,20 @@ Offline; made-up addresses."""
 import csv
 import time
 import unittest
+from datetime import datetime
 
 from author_crawler import db, ingest, planning, runstate
-from tests.unit.test_planning import stamp
+from tests.unit.test_planning import stamp as stamp_on
 from tests.unit.test_run_passes import ALPHA, BETA, GAMMA, FakeStages
 from tests.unit.test_window_api import KEY, Base
 
 DELTA = "https://delta.example.net"
+
+
+def stamp(days_ago: int) -> str:
+    """A crawl time `days_ago` local days before the real today: the app's preview ages results from the real
+    clock, so a fixed day here would make every age wrong by one each day after it."""
+    return stamp_on(days_ago, today=datetime.now().astimezone().date())
 
 
 class Reviewed(FakeStages, Base):
@@ -146,7 +153,6 @@ class Reviewed(FakeStages, Base):
         self.assertEqual(self.q("SELECT COUNT(*) AS n FROM runs")[0]["n"], 1)   # no run was made
 
     def test_a_chosen_site_refreshed_meanwhile_is_reused_not_refused(self):
-        from tests.unit.test_planning import stamp
         self.first_run(ALPHA, BETA)
         self.age(ALPHA, BETA)
         self.write(ALPHA, BETA)
