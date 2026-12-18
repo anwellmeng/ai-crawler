@@ -17,3 +17,8 @@ page (select boxes, Collect selected panel, per-award progress, Retry, Review se
 - `select_editions(..., history_of=None)`: the spec's `history` parameter is named `history_of` (it would shadow the function).
 - "new" returns [] when everything is collected; `all_collected_message` gives the sentence; the API refuses with it.
 - Stop marks the award being collected and all later awards `stopped`.
+
+## Progress (later)
+Page done (ticks, Collect selected panel, per-award progress, Retry, Review selected, review after a job); tests: tests/unit/test_collect_many.py,
+tests/ui/test_multi_ui.py. 3.2's `preview["source"]` assertion changed to the new `{awards: [...]}` shape (spec §4).
+Left: mutation checks, full suite, final commit.
