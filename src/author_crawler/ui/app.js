@@ -450,9 +450,12 @@ function renderReview() {
   $("review-summary").textContent = summaryLine(review);
   $("export-urls-message").textContent = "";
   if (review.source) {
-    const parts = review.source.editions.map((e) =>
-      `${e.label} (${e.state}, ${plural(e.sites || 0, "website", "websites")}${e.failed_pages ? `, ${plural(e.failed_pages, "page", "pages")} not read` : ""})`);
-    $("review-from").textContent = `From: ${review.source.award}: ${parts.join("; ")}`;
+    const blocks = review.source.awards.map((a) => {
+      const parts = a.editions.map((e) =>
+        `${e.label} (${e.state}, ${plural(e.sites || 0, "website", "websites")}${e.failed_pages ? `, ${plural(e.failed_pages, "page", "pages")} not read` : ""})`);
+      return `${a.award}: ${parts.join("; ")}`;
+    });
+    $("review-from").textContent = `From: ${blocks.join(" + ")}`;
   } else {
     $("review-from").textContent = "";
   }
