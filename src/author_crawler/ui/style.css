@@ -78,3 +78,6 @@ button.choice[aria-pressed="true"] { background: var(--accent); border-color: va
 .choices input { margin-right: 6px; }
 #discovery-sample td, #discovery-sample th { text-align: left; padding: 2px 10px; overflow-wrap: anywhere; }
 #discovery-progress li { list-style: none; }
+.award-pick, .edition-pick { margin-right: 6px; }
+.multi-block { border-top: 1px solid var(--line); padding-top: 6px; }
+.attempt-error { overflow-wrap: anywhere; }

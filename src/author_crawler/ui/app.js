@@ -185,6 +185,7 @@ function renderStart() {
     button.disabled = isBusy() || collectionBusy() || discoveryBusy();
   }
   $("add-award").disabled = isBusy() || collectionBusy() || discoveryBusy();
+  if ($("collect-selected")) renderSelection();
   renderEstimate();
 }
 
@@ -1353,6 +1354,10 @@ let collecting = false;      // the poll loop is running
 let collectionGroup = null;  // the finished collection as list_collections gives it
 let collectionIds = null;    // the collection the review on the Run tab is of (null: a file)
 let collectionNote = "";
+let awardTicks = new Set(); // awards ticked in the library
+let editionTicks = {};      // award id -> Set of edition keys ticked for Review selected
+let multi = null;           // the Collect selected panel: {awardId: {mode, picked: Set}}
+let multiMessage = "";
 let discovery = null;        // get_discovery()
 let discovering = false;     // its poll loop is running
 let shownQuestion = null;    // the id of the question on the page, so polling doesn't redraw the choices
@@ -1375,10 +1380,59 @@ function editionLine(edition) {
   return `${edition.label}: ${done}`;
 }
 
+function editionItem(award, edition) {
+  const item = el("li");
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.className = "edition-pick";
+  tick.checked = (editionTicks[award.id] || new Set()).has(edition.key);
+  tick.addEventListener("change", () => {
+    const set = editionTicks[award.id] || (editionTicks[award.id] = new Set());
+    if (tick.checked) set.add(edition.key);
+    else set.delete(edition.key);
+    renderSelection();
+  });
+  item.append(tick, el("span", editionLine(edition)));
+  const attempt = edition.attempt;
+  if (attempt && attempt.state !== "complete") {
+    const words = { partial: "partial", failed: "failed", stopped: "stopped" };
+    const pages = attempt.failed_pages ? `, ${plural(attempt.failed_pages, "page", "pages")} couldn't be read` : "";
+    const line = el("div", `Last try ${awardDate(attempt.date)}: ${words[attempt.state] || attempt.state}${pages}`, "muted attempt");
+    if (attempt.error) line.append(" ", el("span", attempt.error, "attempt-error"));
+    if (edition.retry) {
+      const retry = el("button", "Retry", "retry-edition");
+      retry.type = "button";
+      retry.disabled = isBusy() || collectionBusy() || discoveryBusy();
+      retry.addEventListener("click", () => retryEdition(award, edition));
+      line.append(" ", retry);
+    }
+    item.append(line);
+  }
+  return item;
+}
+
+async function retryEdition(award, edition) {
+  const reply = await call("collect", award.id, [edition.key], false);
+  if (reply.error) { collectionNote = reply.error; $("collection-error").textContent = reply.error; return; }
+  collectionGroup = null;
+  collectionNote = "";
+  pollCollection();
+}
+
 function awardRow(award) {
   const item = el("li", undefined, "award");
   const head = el("div");
-  head.append(el("strong", award.name), el("span", ` · ${award.site}`, "muted"), el("span", ` ${award.origin}`, "badge"));
+  const pick = document.createElement("input");
+  pick.type = "checkbox";
+  pick.className = "award-pick";
+  pick.checked = awardTicks.has(award.id);
+  pick.setAttribute("aria-label", `Select ${award.name}`);
+  pick.addEventListener("change", () => {
+    if (pick.checked) awardTicks.add(award.id);
+    else awardTicks.delete(award.id);
+    renderSelection();
+  });
+  head.append(pick, el("strong", award.name), el("span", ` · ${award.site}`, "muted"), el("span", ` ${award.origin}`, "badge"));
   if (award.built_in_changed) head.append(el("span", " The app's version has changed since you copied it.", "muted"));
   item.append(head);
   const count = award.editions.length;
@@ -1397,7 +1451,7 @@ function awardRow(award) {
     more.setAttribute("aria-expanded", "false");
     const list = el("ul", undefined, "editions");
     list.hidden = true;
-    for (const edition of award.editions) list.append(el("li", editionLine(edition)));
+    for (const edition of award.editions) list.append(editionItem(award, edition));
     more.addEventListener("click", () => {
       list.hidden = !list.hidden;
       more.setAttribute("aria-expanded", String(!list.hidden));
@@ -1518,6 +1572,156 @@ async function startCollecting(award, sample) {
   pollCollection();
 }
 
+// ── Several awards at once: Collect selected…, Review selected… ──
+
+const MODE_NAMES = { all: "All editions", new: "New editions only", custom: "Choose editions" };
+
+function tickedAwards() {
+  return awardList.filter((a) => awardTicks.has(a.id));
+}
+
+// The editions each mode would collect, as awards.select_editions does.
+function editionsFor(award, setting) {
+  if (setting.mode === "all") return award.editions;
+  if (setting.mode === "new") return award.editions.filter((e) => !e.complete);
+  return award.editions.filter((e) => setting.picked.has(e.key));
+}
+
+// What Review selected… would show for an award: the ticked editions, else every edition with a collection.
+function reviewChoice(award) {
+  const set = editionTicks[award.id] || new Set();
+  const reviewable = (e) => Boolean(e.complete || (e.attempt && e.attempt.state === "partial"));
+  const wanted = set.size ? award.editions.filter((e) => set.has(e.key)) : award.editions.filter(reviewable);
+  return { award, wanted, missing: wanted.filter((e) => !reviewable(e)) };
+}
+
+function renderSelection() {
+  const picked = tickedAwards();
+  const busy = isBusy() || collectionBusy() || discoveryBusy();
+  $("collect-selected").disabled = picked.length === 0 || busy;
+  let why = "";
+  const choices = picked.map(reviewChoice);
+  const missing = choices.flatMap((c) => c.missing.map((e) => `${c.award.name} ${e.label} hasn't been collected yet.`));
+  if (picked.length && missing.length) why = missing[0];
+  else if (picked.length && choices.every((c) => c.wanted.length === 0)) why = "Nothing has been collected from these awards yet.";
+  $("review-selected").disabled = picked.length === 0 || Boolean(why) || busy;
+  $("select-note").textContent = picked.length ? (why || `${plural(picked.length, "award", "awards")} selected.`) : "";
+  if (multi) renderMulti();
+}
+
+function openMulti() {
+  multi = {};
+  for (const award of tickedAwards()) multi[award.id] = { mode: award.needs_start_pages ? "all" : "new", picked: new Set() };
+  multiMessage = "";
+  renderMulti();
+}
+
+function renderMulti() {
+  const box = $("multi-panel");
+  box.hidden = !multi;
+  if (!multi) return;
+  const blocks = [];
+  let blocked = false;
+  for (const award of tickedAwards()) {
+    const setting = multi[award.id] || (multi[award.id] = { mode: "new", picked: new Set() });
+    const block = el("div", undefined, "multi-block");
+    block.append(el("h4", award.name));
+    if (award.needs_start_pages) {
+      block.append(el("p", "Needs its start pages. Add them with Collect… on its row first.", "warn"));
+      blocked = true;
+      blocks.push(block);
+      continue;
+    }
+    const modes = el("ul", undefined, "choices");
+    for (const mode of ["all", "new", "custom"]) {
+      modes.append(radio(`mode-${award.id}`, MODE_NAMES[mode], setting.mode === mode, () => { setting.mode = mode; renderMulti(); }));
+    }
+    block.append(modes);
+    if (setting.mode === "custom") {
+      const list = el("ul", undefined, "choices");
+      for (const edition of award.editions) {
+        const tick = document.createElement("input");
+        tick.type = "checkbox";
+        tick.checked = setting.picked.has(edition.key);
+        tick.addEventListener("change", () => {
+          if (tick.checked) setting.picked.add(edition.key);
+          else setting.picked.delete(edition.key);
+          renderMulti();
+        });
+        const label = el("label");
+        label.append(tick, el("span", edition.label));
+        const li = el("li");
+        li.append(label);
+        list.append(li);
+      }
+      block.append(list);
+    }
+    const chosen = editionsFor(award, setting);
+    if (setting.mode === "new" && chosen.length === 0) {
+      block.append(el("p", `Every edition of ${award.name} has been collected. Choose editions to collect one again.`, "warn"));
+      blocked = true;
+    } else if (chosen.length === 0) {
+      block.append(el("p", "Choose at least one edition.", "warn"));
+      blocked = true;
+    } else {
+      block.append(el("p", `${plural(chosen.length, "edition", "editions")} will be collected`, "muted edition-count"));
+    }
+    if (setting.mode !== "new") {
+      const again = el("ul", undefined, "again");
+      for (const edition of chosen.filter((e) => e.complete)) {
+        again.append(el("li", `${edition.label}: collected on ${awardDate(edition.complete.date)} (${plural(edition.complete.sites || 0, "site", "sites")}): will be collected again`, "muted"));
+      }
+      block.append(again);
+    }
+    blocks.push(block);
+  }
+  const go = el("button", "Collect", "primary");
+  const cancel = el("button", "Cancel");
+  go.type = cancel.type = "button";
+  go.id = "multi-start";
+  go.disabled = blocked || blocks.length === 0 || isBusy() || collectionBusy() || discoveryBusy();
+  go.addEventListener("click", startMulti);
+  cancel.addEventListener("click", () => { multi = null; renderMulti(); });
+  const row = el("div", undefined, "row");
+  row.append(go, cancel);
+  box.replaceChildren(el("p", "Collecting is free (no Claude cost) and may take a while for each edition.", "muted"), ...blocks, row,
+    el("p", multiMessage, "error"));
+}
+
+async function startMulti() {
+  const requests = tickedAwards().map((award) => {
+    const setting = multi[award.id];
+    return { award_id: award.id, mode: setting.mode, editions: setting.mode === "custom" ? [...setting.picked] : null };
+  });
+  const reply = await call("collect_many", requests);
+  if (reply.error) { multiMessage = reply.error; renderMulti(); return; }
+  multi = null;
+  collectionGroup = null;
+  collectionNote = "";
+  renderMulti();
+  pollCollection();
+}
+
+async function reviewSelected() {
+  const choices = tickedAwards().map(reviewChoice).filter((c) => c.wanted.length)
+    .map((c) => ({ award_id: c.award.id, editions: c.wanted.map((e) => e.key) }));
+  const mine = ++previewing;
+  const reply = await call("review_editions", choices);
+  if (mine !== previewing) return;
+  if (reply.error) { $("select-note").textContent = reply.error; return; }
+  collectionIds = null;      // a review of several awards is not re-read when a run ends
+  file = reply.file_name;
+  $("file-name").textContent = reply.file_name;
+  $("run-error").textContent = "";
+  review = reply;
+  older = null;
+  picked = new Set();
+  $("older-list").dataset.token = "";
+  renderReview();
+  renderStart();
+  show("run");
+}
+
 function renderAwards() {
   const empty = $("awards-empty");
   if (awardsError) {
@@ -1528,6 +1732,7 @@ function renderAwards() {
     empty.textContent = "No awards.";
   }
   $("award-list").replaceChildren(...awardList.map(awardRow));
+  renderSelection();
   $("award-problems").replaceChildren(...awardProblems.map((p) => el("li", `${p.file}: ${p.message}`, "warn")));
 }
 
@@ -1555,7 +1760,7 @@ async function pollCollection() {
   if (!ended) return;
   collectionGroup = null;
   if (collection && !collection.sample && collection.award_id) {
-    const reply = await call("list_collections", collection.award_id);
+    const reply = await call("list_collections");
     if (!reply.error) collectionGroup = reply.collections.find((g) => g.job === collection.job) || null;
   }
   await loadAwards();
@@ -1571,6 +1776,25 @@ function renderCollection() {
   $("collection-title").textContent =
     `${s.award_name}${s.sample ? " (sample)" : ""}: ${COLLECTION_STATES[s.state] || s.state}`;
   $("collection-progress").textContent = busy ? s.progress || "Working…" : "";
+  const several = (s.awards || []).length > 1;
+  if (several) $("collection-title").textContent = `${plural(s.awards.length, "award", "awards")}: ${COLLECTION_STATES[s.state] || s.state}`;
+  const AWARD_STATES = { waiting: "Waiting", running: "Collecting", done: "Done", stopped: "Stopped" };
+  $("collection-awards").hidden = !several;
+  $("collection-awards").replaceChildren(...(several ? s.awards : []).map((a) => {
+    const item = el("li");
+    const now = a.state === "running" ? a.editions.find((e) => e.state === "running") : null;
+    item.append(el("strong", a.name), " ", el("span", now ? `Collecting ${now.label}` : AWARD_STATES[a.state] || a.state, "badge"));
+    const inner = el("ul");
+    for (const e of a.editions) {
+      const line = el("li");
+      line.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
+      if (e.sites !== null && e.sites !== undefined) line.append(el("span", ` ${plural(e.sites, "website", "websites")}`, "muted"));
+      inner.append(line);
+    }
+    item.append(inner);
+    return item;
+  }));
+  $("collection-editions").hidden = several;
   $("collection-editions").replaceChildren(...s.editions.map((e) => {
     const item = el("li");
     item.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
@@ -2026,6 +2250,8 @@ $("collection-review").addEventListener("click", () => collectionGroup && previe
 $("collection-export").addEventListener("click", exportCollection);
 $("export-urls").addEventListener("click", exportUrls);
 $("add-award").addEventListener("click", openAdd);
+$("collect-selected").addEventListener("click", openMulti);
+$("review-selected").addEventListener("click", reviewSelected);
 $("add-cancel").addEventListener("click", () => { addOpen = false; $("add-panel").hidden = true; });
 $("add-claude").addEventListener("change", renderAddCost);
 $("add-start").addEventListener("click", () => startDiscovery($("add-name").value, $("add-url").value.trim(), $("add-claude").checked));
