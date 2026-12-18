@@ -15,3 +15,7 @@ Tests (unit round trip in two homes, refusals, conflicts, guard, files), page (S
 - Import preview reads the file with `json.loads` then `load_award(dict)` (a string would be taken as a path).
 - The second check compares a signature: the built-in's fingerprint and the sha256 of the local file's bytes (or None).
 - Export refuses the app's own folders: OUTPUTS_DIR/runs, `awards.local_dir()` and the database's folder.
+
+## Done
+Page (Share…, Import award file…, import card), tests (tests/unit/test_sharing.py, tests/ui/test_share_ui.py), four mutations all caught.
+No existing test changed.
