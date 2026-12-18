@@ -23,3 +23,11 @@ Branch local/pr-1.2, from e92d163. Spec: docs/app-next/specs/pr-3.4.md.
 
 ## Next
 Mutation checks, final commit, report.
+
+## Review round 1 (F1 to F5)
+- F1 Approve hidden while corrections are unchecked (page); picking the original choice drops the correction (`pickAnswer`).
+- F2 `sample_pages` always offers the page's current link (first, from the page's own Link; list stays capped).
+- F3 malformed URLs in labels are a DiscoverError refusal; F4 wrong-shape session labels ignored then overwritten.
+- F5 `judge_many` (pure) holds both listing conflicts; tested directly.
+- The 3.4 UI tests no longer "confirm the same link" to enable Check: the stop and revised-sample tests use a site whose
+  first pick missed two pages (Correct the untaken pages).

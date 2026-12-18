@@ -1594,9 +1594,15 @@ async def sample_pages(recipe: dict, result: RunResult, cache: "CachingFetcher",
             links = [{"url": a, "text": "", "label": "", "context": ""} for a in taken.get(url, [])[:ASK_MAX_LINKS]]
             current = None
         else:
-            links = [{"url": l.url, "text": l.text, "label": l.label, "context": l.context}
-                     for l in page_candidates(info, chrome)[:ASK_MAX_LINKS]]
+            shown = page_candidates(info, chrome)[:ASK_MAX_LINKS]
             current = taken[url][0] if taken.get(url) else None
+            # The link the sample took is always offered (it may be chrome by the sample-wide rule, or past the cap),
+            # built from the page's own link for it, so an unchanged row can always be sent back as a label.
+            if current is not None and not any(l.key == page_key(current) for l in shown):
+                own = next((l for l in info.links if l.key == page_key(current)), None)
+                if own is not None:
+                    shown = [own] + shown[:ASK_MAX_LINKS - 1]
+            links = [{"url": l.url, "text": l.text, "label": l.label, "context": l.context} for l in shown]
         out.append({"page": url, "title": info.title, "current": current, "links": links})
     return out
 
@@ -1657,6 +1663,23 @@ def judge_sample(labels: dict[str, str | None], result: RunResult) -> tuple[list
         else:
             conflicts.append({"page": page, "problem": "The link you chose was not taken from this page in the revised sample."})
     return conflicts, warnings
+
+
+def judge_many(labels: dict[str, dict[str, bool]], result: RunResult) -> list[dict]:
+    """Blocking conflicts of a revised sample of a listing recipe: a link the user rejected that is still taken,
+    and a kept link missing from a listing page the sample visited."""
+    pairs = result.pairs or result.rows
+    reject = {page_key(u) for marks in labels.values() for u, ok in marks.items() if not ok}
+    conflicts = [{"page": source, "problem": f"A link you rejected is still taken: {author}"}
+                 for author, source in pairs if page_key(author) in reject]
+    taken = {(page_key(source), page_key(author)) for author, source in pairs}
+    visited = {page_key(source) for _, source in pairs}
+    for page, marks in labels.items():
+        if page_key(page) not in visited:
+            continue
+        conflicts += [{"page": page, "problem": f"A link you kept was not taken: {u}"}
+                      for u, ok in marks.items() if ok and (page_key(page), page_key(u)) not in taken]
+    return conflicts
 
 
 async def relabel(recipe: dict, labels: dict, fetchers: dict[str, Fetcher], *, sample: int,
@@ -1778,12 +1801,7 @@ async def _relabel_many(recipe, labels, fetchers, sample, progress) -> Relabel:
         return _stopped(f"The corrected rule was not valid: {exc}", unchecked=unchecked)
     progress("Trying the corrected rule on a sample ...")
     result = await run_recipe(load_recipe(revised), cache, sample=sample, progress=lambda _l: None)
-    got = {page_key(a) for a, _ in result.pairs or result.rows}
-    conflicts = [{"page": s, "problem": f"A link you rejected is still taken: {a}"}
-                 for a, s in (result.pairs or result.rows) if page_key(a) in reject]
-    conflicts += [{"page": url, "problem": f"A link you kept was not taken: {u}"}
-                  for url, _ in loaded for u, ok in labels[url].items()
-                  if ok and page_key(u) not in got and any(page_key(s) == page_key(url) for _, s in (result.pairs or result.rows))]
+    conflicts = judge_many({url: labels[url] for url, _ in loaded}, result)
     out_pages = await sample_pages(revised, result, cache, award)
     return Relabel(revised, _describe_rule(rule), "medium", what, result, conflicts, unchecked, [], pages=out_pages,
                    positives=len(keep), negatives=len(reject))
