@@ -40,6 +40,7 @@ LOCAL_SUFFIX = ".award.json"
 MAX_FILE_BYTES = 2_000_000
 MAX_EDITIONS = 500          # a template with more combinations than this is refused, unexpanded
 VERIFIED = ("sample",)
+RESERVED_IDS = frozenset({"library"})
 _ID = re.compile(r"[a-z0-9_]+")
 _NAME_LENGTH = 200
 
@@ -360,6 +361,28 @@ def _builtin_awards(directory: Path) -> list[Award]:
             editions=_derive_editions(recipe, recipe.site, declared), declared=declared,
             verified=verified, origin=ORIGIN_BUILT_IN,
         ))
+    return out
+
+
+def builtin_awards(bundled: Path | None = None) -> list[Award]:
+    """The built-in awards (a broken definition raises, as for library())."""
+    return _builtin_awards(bundled if bundled is not None else config.bundled_recipes_dir())
+
+
+def local_awards(local: Path | None = None) -> dict[str, Award]:
+    """The valid awards in the local folder by id (the first file by name wins); unusable files are left out."""
+    folder = local if local is not None else local_dir()
+    try:
+        files = sorted(p for p in folder.iterdir() if p.is_file() and p.name.endswith(LOCAL_SUFFIX))
+    except OSError:
+        return {}
+    out: dict[str, Award] = {}
+    for path in files:
+        try:
+            award = load_award(path)
+        except AwardError:
+            continue
+        out.setdefault(award.id, award)
     return out
 
 
