@@ -75,6 +75,7 @@ class Harness:
         self.list_path.write_text("url\nhttps://a.example.com\n")
         self.dialogs: list[str] = []
         self.save_to: Path | None = None  # what the save dialog answers
+        self.award_file: Path | None = None  # what the open dialog for an award file answers
         self._stack = ExitStack()
 
     # ── Fakes ──
@@ -154,6 +155,7 @@ class Harness:
                 self._stack.enter_context(p)
             os.environ.pop(keychain.ENV_VAR, None)
             self.api = window_api.Api(pick_file=lambda: str(self.list_path),
+                                      pick_award=lambda: str(self.award_file) if self.award_file else None,
                                       pick_save=lambda name: str(self.save_to) if self.save_to else None,
                                       install=self._install,
                                       awake=_no_sleep_guard)

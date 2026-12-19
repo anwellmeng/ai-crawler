@@ -22,7 +22,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 
-from . import awards, collect, db, discovering, eligibility, history, keychain, mail, planning, runstate, suppress
+from . import awards, collect, db, discovering, sharing, eligibility, history, keychain, mail, planning, runstate, suppress
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
@@ -176,13 +176,14 @@ def _load_env_file() -> None:
 
 class Api:
     def __init__(self, pick_file=lambda: None, pick_save=lambda name: None, *,
-                 pick_list=lambda: None, install=install_browser, awake=keep_awake):
+                 pick_list=lambda: None, pick_award=lambda: None, install=install_browser, awake=keep_awake):
         """pick_file(), pick_save(suggested_name) and pick_list() (a do-not-email
         list to import) show the file dialogs and return a path, or None if
         cancelled."""
         self._pick_file = pick_file
         self._pick_save = pick_save
         self._pick_list = pick_list
+        self._pick_award = pick_award
         self._install = install
         self._awake = awake
         self._run = Run()
@@ -194,6 +195,7 @@ class Api:
         self._setup_thread: threading.Thread | None = None
         self._logged: set[tuple] = set()
         self._export_preview: dict | None = None   # the mailing-list export being reviewed
+        self._import_preview: dict | None = None   # the award file being previewed: {token, award, case, signature}
         self._preview: dict | None = None   # {token, path, file_name, plan} of the list being reviewed
 
     # ── For app.py, not the page ──────────────────────────────────────────────
@@ -812,6 +814,98 @@ class Api:
                 raise _Refused(DISCOVERING)
             self._discoverer.reset()
         return {}
+
+    # ── Sharing an award by file ──────────────────────────────────────────────
+
+    @_safe
+    def export_award(self, award_id: str, dest_path: str | None = None) -> dict:
+        """Save one award's definition (name, site, editions, recipe: nothing local) as an `.award.json` file.
+        One file, through a temp file of its own beside it, mode 0644; never into the app's own folders."""
+        award = self._award(award_id)
+        try:
+            text = sharing.export_text(award)
+        except awards.AwardError as exc:
+            raise _Refused(str(exc)) from None
+        chosen = dest_path or _first(self._pick_save(f"{award.id}.award.json"))
+        if not chosen:
+            return {"cancelled": True}
+        dest = Path(chosen)
+        if not dest.name.lower().endswith(".json"):
+            dest = dest.with_name(dest.name + ".award.json")
+        own = {(OUTPUTS_DIR / "runs").resolve(), awards.local_dir().resolve(), db.DB_PATH.parent.resolve()}
+        if dest.parent.resolve() in own:
+            raise _Refused("Choose a folder outside the app's own data.")
+        self._write_text(dest, text)
+        return {"saved": str(dest)}
+
+    @staticmethod
+    def _write_text(dest: Path, text: str) -> None:
+        import tempfile
+        temp = None
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(dir=dest.parent, prefix=".award-", suffix=".tmp")
+            temp = Path(name)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.chmod(temp, 0o644)  # mkstemp makes it private
+            os.replace(temp, dest)
+        except OSError:
+            logger.exception("Could not save the award file to %s", dest)
+            raise _Refused("The file could not be saved there. Choose another folder.") from None
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
+
+    @_safe
+    def preview_import(self, path: str | None = None) -> dict:
+        """Read an award file and say what importing it would do. Writes nothing; keeps the award in memory
+        (one at a time) for confirm_import."""
+        chosen = path or _first(self._pick_award())
+        if not chosen:
+            return {"cancelled": True}
+        file = Path(str(chosen))
+        try:
+            award = sharing.read_award_file(file)
+        except awards.AwardError as exc:
+            raise _Refused(str(exc)) from None
+        found = sharing.compare(award)
+        token = uuid.uuid4().hex
+        with self._lock:
+            self._import_preview = {"token": token, "award": award, "case": found["case"],
+                                    "signature": sharing._signature(award.id)}
+        return {"token": token, "file_name": file.name, "award": sharing.describe(award, found), "case": found["case"],
+                "message": found["message"], "choices": found["choices"], "comparison": found.get("comparison")}
+
+    @_safe
+    def cancel_import(self) -> dict:
+        with self._lock:
+            self._import_preview = None
+        return {}
+
+    @_safe
+    def confirm_import(self, token: str, choice: str) -> dict:
+        """Save the previewed award as the user chose ("save", "replace", "keep_both" or "cancel"). The token is
+        used once; the library must still be as the preview saw it. Only `awards.local_dir()` is written."""
+        with self._lock:
+            preview = self._import_preview
+            if preview is None or token != preview["token"]:
+                raise _Refused("Choose the file again.")      # a wrong token never throws the current preview away
+            wrong = sharing.choice_error(preview["case"], str(choice))
+            if wrong:
+                raise _Refused(wrong)                          # nor does a choice that doesn't fit: choose again
+            self._import_preview = None
+        if choice == "cancel":
+            return {"cancelled": True}
+        try:
+            saved = sharing.apply(preview["award"], preview["case"], str(choice), preview["signature"])
+        except awards.AwardError as exc:
+            raise _Refused(str(exc)) from None
+        except OSError:
+            logger.exception("Could not save the imported award")
+            raise _Refused("The award could not be saved. The details are in the log file.") from None
+        origin = next((a.origin for a in awards.library().awards if a.id == saved.id), awards.ORIGIN_YOURS)
+        return {"saved": {"id": saved.id, "name": saved.name, "origin": origin}}
 
     @_safe
     def list_collections(self, award_id: str | None = None) -> dict:
