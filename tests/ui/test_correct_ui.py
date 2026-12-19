@@ -103,7 +103,8 @@ def test_correcting_pages_where_nothing_was_taken_gives_a_revised_sample_with_ne
             "Check your corrections first, or put the rows back as they were.")
         assert harness.page.locator("#discovery-check").is_enabled()
         harness.page.click("#discovery-check")
-        harness.page.wait_for_function("document.getElementById('discovery-title').textContent.includes('Done')")
+        # the title says "Done" before the click too, so wait for what only the new result brings: Approve returns
+        harness.page.wait_for_selector("#discovery-approve", state="visible")
         assert harness.page.locator("#discovery-sample tbody tr").count() == 5
         marks = harness.page.locator("#discovery-sample tbody tr td:nth-child(3)").all_inner_texts()
         assert marks.count("New") == 2

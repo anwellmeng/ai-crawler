@@ -153,7 +153,7 @@ class RefusalsTest(Homes):
 
     def test_each_refusal_writes_nothing(self):
         self.refused("{nope", text="Not valid JSON")
-        self.refused("[1]", text="not an award file")
+        self.refused("[1]", text="Not an award file")
         self.refused(self.good(format="other"), text="not an award file")
         self.refused(self.good(version=2), text="newer version of the app")
         self.refused(self.good(colour="red"), text="unknown key")
@@ -178,6 +178,20 @@ class RefusalsTest(Homes):
         with patch.object(Path, "read_bytes", side_effect=AssertionError("read the whole file")):
             reply = self.api_.preview_import(path)
         self.assertEqual(reply["error"], "big.award.json: The file is too big to be an award.")
+
+    def test_a_file_whose_json_is_a_path_or_a_list_is_not_an_award_and_the_other_file_is_not_read(self):
+        other = self.write(awards.award_to_dict(urls_award(award_id="victim")), "other.award.json")
+        for top in (json.dumps(other), "[1]", "7", "null", json.dumps(str(self.desk / "nothing.json"))):
+            with self.subTest(top=top[:20]):
+                path = self.write(top, "chosen.award.json")
+                with patch.object(awards, "load_award", wraps=awards.load_award) as spy:
+                    reply = self.api_.preview_import(path)
+                self.assertEqual(reply, {"error": "chosen.award.json: Not an award file."})
+                self.assertFalse(any(isinstance(call.args[0], (str, Path)) for call in spy.call_args_list))
+        with self.assertRaises(awards.AwardError) as raised:
+            sharing.read_award_file(Path(self.write(json.dumps(other), "chosen.award.json")))
+        self.assertEqual(str(raised.exception), "chosen.award.json: Not an award file.")
+        self.assertEqual(self.local_files(), [])
 
     def test_a_missing_file_and_a_cancelled_dialog(self):
         self.assertIn("cannot read", self.api_.preview_import(str(self.desk / "nope.award.json"))["error"])
@@ -338,6 +352,29 @@ class ConflictTest(Homes):
         reply = self.preview(self.write(awards.award_to_dict(urls_award(award_id="neat")), "Whatever (1).json"))
         self.api_.confirm_import(reply["token"], "save")
         self.assertEqual(self.local_files(), ["neat.award.json"])
+
+
+class ConfirmKeepsThePreviewTest(Homes):
+    def test_a_wrong_token_does_not_throw_the_current_preview_away(self):
+        reply = self.preview(self.write(awards.award_to_dict(urls_award())))
+        self.assertEqual(self.api_.confirm_import("stale", "save"), {"error": "Choose the file again."})
+        self.assertEqual(self.api_.confirm_import(reply["token"], "save")["saved"]["id"], "mine")
+
+    def test_a_choice_that_does_not_fit_keeps_the_preview_so_the_right_one_works(self):
+        reply = self.preview(self.write(awards.award_to_dict(urls_award())))
+        for wrong in ("replace", "keep_both", "nonsense", ""):
+            self.assertIn("Add to library", self.api_.confirm_import(reply["token"], wrong)["error"])
+        self.assertEqual(self.local_files(), [])
+        self.assertEqual(self.api_.confirm_import(reply["token"], "save")["saved"]["id"], "mine")
+        clash = self.preview(self.write(awards.award_to_dict(urls_award(keys=("b", "c")))))
+        self.assertIn("Replace mine", self.api_.confirm_import(clash["token"], "save")["error"])
+        self.assertEqual(self.api_.confirm_import(clash["token"], "replace")["saved"]["id"], "mine")
+
+    def test_cancel_and_a_changed_library_still_use_the_preview_up(self):
+        reply = self.preview(self.write(awards.award_to_dict(urls_award())))
+        self.put(urls_award(name="There first"))
+        self.assertIn("library changed", self.api_.confirm_import(reply["token"], "save")["error"])
+        self.assertEqual(self.api_.confirm_import(reply["token"], "save"), {"error": "Choose the file again."})
 
 
 class ExportGuardTest(Homes):

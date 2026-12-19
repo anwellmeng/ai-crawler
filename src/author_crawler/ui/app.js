@@ -1992,8 +1992,10 @@ async function startDiscovery(name, url, useClaude) {
   return true;
 }
 
+let repollDiscovery = false;   // a job started while the last poll loop was still finishing
+
 async function pollDiscovery() {
-  if (discovering) return;
+  if (discovering) { repollDiscovery = true; return; }
   discovering = true;
   const ended = await watch("get_discovery", 600, (reply) => {
     discovery = reply;
@@ -2001,6 +2003,7 @@ async function pollDiscovery() {
     renderStart();
   }, (reply) => !reply.busy);
   discovering = false;
+  if (repollDiscovery) { repollDiscovery = false; return pollDiscovery(); }
   if (ended) { renderDiscovery(); renderStart(); }
 }
 
