@@ -19,3 +19,9 @@ Tests (unit round trip in two homes, refusals, conflicts, guard, files), page (S
 ## Done
 Page (Share…, Import award file…, import card), tests (tests/unit/test_sharing.py, tests/ui/test_share_ui.py), four mutations all caught.
 No existing test changed.
+
+## Review round 1 (R1 to R3)
+- R1 `read_award_file` refuses a non-dict top level ("Not an award file.") before `load_award`, which would read a string as a path.
+- R2/R3 `confirm_import` checks token and choice (`sharing.choice_error`) under the lock without using the preview up; only a matching token
+  with a fitting choice consumes it. A changed library still consumes it.
+- Also: `pollDiscovery` re-polls if a job starts while the last poll loop is finishing; a racy 3.4 UI test now waits for Approve, not the title.
