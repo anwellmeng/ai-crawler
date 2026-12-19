@@ -63,6 +63,9 @@ def test_rejected_key_ends_the_run_and_can_be_fixed(ui):
     assert "did not accept the API key" in text(ui, "#current-problem")
     title = text(ui, "#current-title")
     assert "Did not finish" in title and "Running" not in title
+    # The error shows while the run's thread is still finishing, so the page polls until the thread is gone;
+    # Start comes back only after that last poll. Then polling must stop for good.
+    ui.wait("!document.getElementById('start').disabled")
     assert ui.stays_quiet("get_status")
     ui.wait("document.querySelectorAll('#runs > li').length === 1")
     assert "did not accept the API key" in text(ui, "#runs")
