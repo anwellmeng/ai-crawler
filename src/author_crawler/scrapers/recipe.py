@@ -115,6 +115,21 @@ class Recipe:
     discovery: dict[str, Any] | None = None
 
 
+def ordinal(n: int) -> str:
+    """19 -> "19th" (11, 12 and 13 take "th")."""
+    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def var_values(var: Var) -> list[str]:
+    """The values a template variable takes, in order (a range counts down if it ends lower)."""
+    if var.range is None:
+        return list(var.values or ())
+    first, last = var.range
+    step = 1 if last >= first else -1
+    return [ordinal(n) if var.format == "ordinal" else str(n) for n in range(first, last + step, step)]
+
+
 # ── Loading and validation ────────────────────────────────────────────────────
 
 def load_recipe(source: str | Path | dict) -> Recipe:

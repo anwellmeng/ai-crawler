@@ -22,7 +22,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from ..utils import page_key, site
 from .fetch import FetchError, Fetcher, Page, make_fetcher
 from .publishers import author_names, split_publisher_links
-from .recipe import Layer, Pagination, Recipe, Seeds, Var
+from .recipe import Layer, Pagination, Recipe, Seeds, Var, ordinal, var_values as _var_values
 from .rules import on_site, select_links
 
 logger = logging.getLogger(__name__)
@@ -38,7 +38,8 @@ class EngineError(ValueError):
 
 @dataclass
 class RunResult:
-    rows: list[tuple[str, str]] = field(default_factory=list)   # (author_url, source_page_url)
+    rows: list[tuple[str, str]] = field(default_factory=list)   # (author_url, source_page_url); first page wins
+    pairs: list[tuple[str, str]] = field(default_factory=list)  # every (author_url, source_page_url), once each
     pages_fetched: int = 0
     failed: list[tuple[str, str]] = field(default_factory=list)  # (url, reason)
     no_match: list[str] = field(default_factory=list)            # extract pages with no link
@@ -49,21 +50,7 @@ class RunResult:
 
 # ── Seeds ─────────────────────────────────────────────────────────────────────
 
-def ordinal(n: int) -> str:
-    """19 -> "19th" (11, 12 and 13 take "th")."""
-    suffix = "th" if 10 <= n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-    return f"{n}{suffix}"
-
-
 _ordinal = ordinal   # old name
-
-
-def _var_values(var: Var) -> list[str]:
-    if var.range is None:
-        return list(var.values or ())
-    first, last = var.range
-    step = 1 if last >= first else -1
-    return [ordinal(n) if var.format == "ordinal" else str(n) for n in range(first, last + step, step)]
 
 
 def expand_seeds(
@@ -289,8 +276,12 @@ async def _run_extract(run: _Run, pages: list[str]) -> None:
         for link, source, reason in run.result.publishers:
             logger.info("publisher link dropped on %s: %s (%s)", source, link, reason)
     seen: set[str] = set()
+    seen_pairs: set[tuple[str, str]] = set()
     for author, source in rows:
         key = page_key(author)
+        if (key, page_key(source)) not in seen_pairs:   # every page an author is on, once
+            seen_pairs.add((key, page_key(source)))
+            run.result.pairs.append((author, source))
         if key not in seen:                   # the same author on several pages: first wins
             seen.add(key)
             run.result.rows.append((author, source))

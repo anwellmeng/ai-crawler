@@ -168,6 +168,8 @@ const FALLBACK_SETUP_PROBLEM = {
 function renderStart() {
   let why = "";
   if (isBusy()) why = "A run is in progress.";
+  else if (collectionBusy()) why = "A collection is in progress.";
+  else if (discoveryBusy()) why = "An award is being added.";
   else if (!setup || !setup.ready) why = "Waiting for the app to finish getting ready.";
   else if (!key || !key.set) why = "Add your API key in Settings first.";
   else if (!file) why = "Choose a list first.";
@@ -179,6 +181,29 @@ function renderStart() {
   $("cancel-review").disabled = pending;
   $("start-why").textContent = why;
   $("choose").disabled = isBusy();
+  for (const button of document.querySelectorAll(".collect-open, .review-again")) {
+    button.disabled = isBusy() || collectionBusy() || discoveryBusy();
+  }
+  $("add-award").disabled = isBusy() || collectionBusy() || discoveryBusy();
+  if ($("collect-selected")) renderSelection();
+  renderEstimate();
+}
+
+function money2(x) {
+  return "$" + x.toFixed(2);
+}
+
+// The estimate follows the choice about older results: the page adds those sites itself.
+function renderEstimate() {
+  const line = $("review-estimate");
+  if (!review || !review.estimate) { line.textContent = ""; return; }
+  const e = review.estimate;
+  if (e.per_site === null) { line.textContent = "No estimate yet"; return; }
+  const extra = older === "all" ? review.outdated.length : older === "some" ? picked.size : 0;
+  const n = e.sites + extra;
+  line.textContent = n === 0
+    ? "No website needs Claude, so no cost."
+    : `About ${money2(n * e.low_each)}\u2013${money2(n * e.high_each)} for ${plural(n, "website", "websites")} (estimate; the run shows the actual cost).`;
 }
 
 function renderCurrent() {
@@ -338,7 +363,10 @@ async function poll() {
   }, (reply) => !reply.busy);
   polling = false;
   if (ended) await refreshRuns();
-  if (ended && file && !review && !isBusy()) await previewFile(file);
+  if (ended && file && !review && !isBusy() && !collectionBusy()) {
+    if (collectionIds) await previewCollection(collectionIds);
+    else await previewFile(file);
+  }
 }
 
 async function launch(name, ...args) {
@@ -371,6 +399,7 @@ function plural(n, one, many) {
 
 function clearReview() {
   file = null;
+  collectionIds = null;
   review = null;
   older = null;
   picked = new Set();
@@ -420,6 +449,17 @@ function renderReview() {
   $("review").hidden = !review;
   if (!review) return;
   $("review-summary").textContent = summaryLine(review);
+  $("export-urls-message").textContent = "";
+  if (review.source) {
+    const blocks = review.source.awards.map((a) => {
+      const parts = a.editions.map((e) =>
+        `${e.label} (${e.state}, ${plural(e.sites || 0, "website", "websites")}${e.failed_pages ? `, ${plural(e.failed_pages, "page", "pages")} not read` : ""})`);
+      return `${a.award}: ${parts.join("; ")}`;
+    });
+    $("review-from").textContent = `From: ${blocks.join(" + ")}`;
+  } else {
+    $("review-from").textContent = "";
+  }
   const lines = $("review-lines");
   lines.replaceChildren();
   $("review-problems").hidden = review.unusable_total === 0;
@@ -468,6 +508,7 @@ async function chooseFile() {
   if (reply.error) $("run-error").textContent = reply.error;
   else if (reply.path) {
     file = reply.path;
+    collectionIds = null;
     $("file-name").textContent = reply.name;
     await previewFile(file);
     return;
@@ -525,6 +566,7 @@ function retryBridge() {
   $("bridge-lost").hidden = true;
   watchSetup();
   poll();
+  if (collectionBusy()) pollCollection();
   refreshRuns();
 }
 
@@ -1301,6 +1343,959 @@ async function addToList(name, ...args) {
   await refreshList();
 }
 
+// ── Award Library and collecting ──
+
+let awardList = [];          // list_awards().awards
+let awardProblems = [];
+let awardsError = null;
+let panel = null;            // the open Collect panel: {id, picked: Set, message, text}
+let collection = null;       // get_collection()
+let collecting = false;      // the poll loop is running
+let collectionGroup = null;  // the finished collection as list_collections gives it
+let collectionIds = null;    // the collection the review on the Run tab is of (null: a file)
+let collectionNote = "";
+let awardTicks = new Set(); // awards ticked in the library
+let editionTicks = {};      // award id -> Set of edition keys ticked for Review selected
+let multi = null;           // the Collect selected panel: {awardId: {mode, picked: Set}}
+let multiMessage = "";
+let discovery = null;        // get_discovery()
+let discovering = false;     // its poll loop is running
+let shownQuestion = null;    // the id of the question on the page, so polling doesn't redraw the choices
+let discoveryOptions = null; // get_discovery_options()
+let addOpen = false;
+let chosen = {};             // the answer being made: {page: index} for extract, {index} for structure
+
+const COLLECTION_STATES = { running: "Collecting", stopping: "Stopping", finished: "Finished", stopped: "Stopped", failed: "Did not finish" };
+const EDITION_STATES = { waiting: "Waiting", running: "Collecting", complete: "Complete", partial: "Partial", failed: "Failed", stopped: "Stopped" };
+
+function awardDate(iso) {
+  return String(iso || "").slice(0, 10);
+}
+
+const collectionBusy = () => Boolean(collection && collection.busy);
+const discoveryBusy = () => Boolean(discovery && discovery.busy);
+
+function editionLine(edition) {
+  const done = edition.collected_at ? `${awardDate(edition.collected_at)}, ${edition.sites ?? 0} websites` : "never collected";
+  return `${edition.label}: ${done}`;
+}
+
+function editionItem(award, edition) {
+  const item = el("li");
+  const tick = document.createElement("input");
+  tick.type = "checkbox";
+  tick.className = "edition-pick";
+  tick.checked = (editionTicks[award.id] || new Set()).has(edition.key);
+  tick.addEventListener("change", () => {
+    const set = editionTicks[award.id] || (editionTicks[award.id] = new Set());
+    if (tick.checked) set.add(edition.key);
+    else set.delete(edition.key);
+    renderSelection();
+  });
+  item.append(tick, el("span", editionLine(edition)));
+  const attempt = edition.attempt;
+  if (attempt && attempt.state !== "complete") {
+    const words = { partial: "partial", failed: "failed", stopped: "stopped" };
+    const pages = attempt.failed_pages ? `, ${plural(attempt.failed_pages, "page", "pages")} couldn't be read` : "";
+    const line = el("div", `Last try ${awardDate(attempt.date)}: ${words[attempt.state] || attempt.state}${pages}`, "muted attempt");
+    if (attempt.error) line.append(" ", el("span", attempt.error, "attempt-error"));
+    if (edition.retry) {
+      const retry = el("button", "Retry", "retry-edition");
+      retry.type = "button";
+      retry.disabled = isBusy() || collectionBusy() || discoveryBusy();
+      retry.addEventListener("click", () => retryEdition(award, edition));
+      line.append(" ", retry);
+    }
+    item.append(line);
+  }
+  return item;
+}
+
+async function retryEdition(award, edition) {
+  const reply = await call("collect", award.id, [edition.key], false);
+  if (reply.error) { collectionNote = reply.error; $("collection-error").textContent = reply.error; return; }
+  collectionGroup = null;
+  collectionNote = "";
+  pollCollection();
+}
+
+function awardRow(award) {
+  const item = el("li", undefined, "award");
+  const head = el("div");
+  const pick = document.createElement("input");
+  pick.type = "checkbox";
+  pick.className = "award-pick";
+  pick.checked = awardTicks.has(award.id);
+  pick.setAttribute("aria-label", `Select ${award.name}`);
+  pick.addEventListener("change", () => {
+    if (pick.checked) awardTicks.add(award.id);
+    else awardTicks.delete(award.id);
+    renderSelection();
+  });
+  head.append(pick, el("strong", award.name), el("span", ` · ${award.site}`, "muted"), el("span", ` ${award.origin}`, "badge"));
+  if (award.built_in_changed) head.append(el("span", " The app's version has changed since you copied it.", "muted"));
+  item.append(head);
+  const count = award.editions.length;
+  let editions = "";
+  if (award.needs_start_pages) editions = "Needs its start pages.";
+  else if (count === 1) editions = `1 edition: ${award.editions[0].label}`;
+  else if (count > 1) editions = `${count} editions: ${award.editions[0].label} to ${award.editions[count - 1].label}`;
+  const collected = award.last_collected
+    ? `Last collected ${awardDate(award.last_collected)}, ${award.last_yield ?? 0} websites`
+    : "Never collected";
+  item.append(el("div", `${award.verified ? "Sampled on the live site" : "Not checked yet"} · ${editions} · ${collected}`, "muted"));
+  const buttons = el("div", undefined, "row");
+  if (count > 0) {
+    const more = el("button", "Editions");
+    more.type = "button";
+    more.setAttribute("aria-expanded", "false");
+    const list = el("ul", undefined, "editions");
+    list.hidden = true;
+    for (const edition of award.editions) list.append(editionItem(award, edition));
+    more.addEventListener("click", () => {
+      list.hidden = !list.hidden;
+      more.setAttribute("aria-expanded", String(!list.hidden));
+    });
+    buttons.append(more);
+    item.append(buttons, list);
+  } else {
+    item.append(buttons);
+  }
+  const share = el("button", "Share…", "share-open");
+  share.type = "button";
+  share.addEventListener("click", () => shareAward(award));
+  buttons.append(share);
+  const collect = el("button", "Collect…", "collect-open");
+  collect.type = "button";
+  collect.disabled = isBusy() || collectionBusy() || discoveryBusy();
+  collect.addEventListener("click", () => {
+    panel = panel && panel.id === award.id ? null : { id: award.id, picked: new Set(), message: "", text: "" };
+    renderAwards();
+  });
+  buttons.append(collect);
+  if (award.discovered_from) {
+    const cost = award.discovery_cost ? `; finding it cost ${money(award.discovery_cost)}` : "";
+    item.append(el("div", `Added from ${award.discovered_from}${cost}`, "muted"));
+  }
+  if (award.last_collection) {
+    const again = el("button", "Review again", "review-again");
+    again.type = "button";
+    again.disabled = isBusy() || collectionBusy() || discoveryBusy();
+    again.title = `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`;
+    again.addEventListener("click", () => previewCollection(award.last_collection.ids));
+    buttons.append(again);
+    item.append(el("div", `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`, "muted last-collection"));
+  }
+  if (panel && panel.id === award.id) item.append(collectPanel(award));
+  return item;
+}
+
+function collectPanel(award) {
+  const box = el("div", undefined, "collect-panel");
+  box.append(el("p", "Collecting is free (no Claude cost) and may take a while for each edition.", "muted"));
+  if (award.input) {
+    box.append(el("label", "Start pages, one web address per line (on the award's site)"));
+    const text = document.createElement("textarea");
+    text.value = panel.text;
+    text.addEventListener("input", () => { panel.text = text.value; });
+    const add = el("button", "Add start pages");
+    add.type = "button";
+    add.addEventListener("click", async () => {
+      const reply = await call("add_start_pages", award.id, panel.text);
+      if (reply.error) panel.message = reply.error;
+      else { panel.message = ""; panel.text = ""; await loadAwards(); return; }
+      renderAwards();
+    });
+    box.append(text, add);
+  }
+  if (award.editions.length) {
+    const all = el("button", "All");
+    const none = el("button", "None");
+    const list = el("ul", undefined, "choices");
+    const boxes = [];
+    for (const edition of award.editions) {
+      const tick = document.createElement("input");
+      tick.type = "checkbox";
+      tick.checked = panel.picked.has(edition.key);
+      tick.addEventListener("change", () => {
+        if (tick.checked) panel.picked.add(edition.key);
+        else panel.picked.delete(edition.key);
+      });
+      boxes.push([tick, edition.key]);
+      const label = el("label");
+      label.append(tick, el("span", edition.label));
+      const li = el("li");
+      li.append(label);
+      list.append(li);
+    }
+    for (const [button, on] of [[all, true], [none, false]]) {
+      button.type = "button";
+      button.addEventListener("click", () => {
+        for (const [tick, key] of boxes) {
+          tick.checked = on;
+          if (on) panel.picked.add(key);
+          else panel.picked.delete(key);
+        }
+      });
+    }
+    const row = el("div", undefined, "row");
+    row.append(all, none);
+    box.append(row, list);
+  }
+  const go = el("div", undefined, "row");
+  const sample = el("button", "Try a sample");
+  const start = el("button", "Collect", "primary");
+  const cancel = el("button", "Cancel");
+  for (const button of [sample, start, cancel]) button.type = "button";
+  sample.disabled = start.disabled = award.editions.length === 0 || isBusy() || collectionBusy() || discoveryBusy();
+  sample.addEventListener("click", () => startCollecting(award, true));
+  start.addEventListener("click", () => startCollecting(award, false));
+  cancel.addEventListener("click", () => { panel = null; renderAwards(); });
+  go.append(sample, start, cancel);
+  box.append(go, el("p", panel.message, "error"));
+  return box;
+}
+
+async function startCollecting(award, sample) {
+  const keys = award.editions.map((e) => e.key).filter((k) => panel.picked.has(k));
+  if (!keys.length) {
+    panel.message = "Tick at least one edition.";
+    renderAwards();
+    return;
+  }
+  const reply = await call("collect", award.id, keys, sample);
+  if (reply.error) {
+    panel.message = reply.error;
+    renderAwards();
+    return;
+  }
+  panel = null;
+  collectionGroup = null;
+  collectionNote = "";
+  renderAwards();
+  pollCollection();
+}
+
+// ── Sharing an award by file ──
+
+let importing = null;      // preview_import(): the award file being looked at
+
+async function shareAward(award) {
+  const reply = await call("export_award", award.id);
+  if (reply.error) { $("share-note").textContent = reply.error; return; }
+  if (reply.cancelled) { return; }
+  const name = String(reply.saved).split(/[\\/]/).pop();
+  $("share-note").textContent = `Saved ${name}. Anyone with the app can add it with Import award file….`;
+}
+
+async function importAward() {
+  $("share-note").textContent = "";
+  const reply = await call("preview_import");
+  if (reply.error) { $("share-note").textContent = reply.error; return; }
+  if (reply.cancelled) return;
+  importing = reply;
+  renderImport();
+}
+
+function renderImport() {
+  const box = $("import-card");
+  box.hidden = !importing;
+  if (!importing) { box.replaceChildren(); return; }
+  const r = importing, a = r.award;
+  const parts = [el("h4", a.name), el("p", a.site, "muted")];
+  const labels = a.first_labels.join(", ") + (a.editions > a.first_labels.length ? ", …" : "");
+  parts.push(el("p", a.input
+    ? `Uses start pages. ${a.editions ? plural(a.editions, "edition", "editions") + ": " + labels : "No start pages in the file."}`
+    : `${plural(a.editions, "edition", "editions")}: ${labels}`));
+  parts.push(el("p", r.message));
+  const c = r.comparison;
+  if (c) {
+    const list = el("ul", undefined, "problems");
+    list.append(el("li", `Only in the file (${c.only_in_file.length}): ${c.only_in_file.join(", ") || "none"}`));
+    list.append(el("li", `Only in yours (${c.only_here.length}): ${c.only_here.join(", ") || "none"}`));
+    list.append(el("li", `In both (${c.in_both.length}): ${c.in_both.join(", ") || "none"}`));
+    list.append(el("li", `Recipe: ${c.recipe_same ? "same" : "different"}`));
+    list.append(el("li", `Name: ${c.name_same ? "same" : "different"}`));
+    parts.push(list);
+    if (r.choices.includes("replace")) {
+      if (c.only_here.length) parts.push(el("p", `${plural(c.only_here.length, "edition", "editions")} you have aren't in the file and won't be listed any more (their collected sites stay in past runs).`, "warn"));
+      if (c.start_pages_kept) parts.push(el("p", "Your start pages are kept."));
+    }
+  }
+  const row = el("div", undefined, "row");
+  const NAMES = { save: "Add to library", replace: "Replace mine", keep_both: "Keep both" };
+  for (const choice of r.choices.filter((x) => x !== "cancel")) {
+    const button = el("button", NAMES[choice], choice === "save" ? "primary" : undefined);
+    button.type = "button";
+    button.dataset.choice = choice;
+    button.addEventListener("click", () => confirmImport(choice));
+    row.append(button);
+  }
+  const cancel = el("button", r.choices.length ? "Cancel" : "Close");
+  cancel.type = "button";
+  cancel.dataset.choice = "cancel";
+  cancel.addEventListener("click", () => confirmImport("cancel"));
+  row.append(cancel);
+  parts.push(row, el("p", "", "error import-error"));
+  box.replaceChildren(...parts);
+}
+
+async function confirmImport(choice) {
+  const token = importing.token;
+  const reply = choice === "cancel" && !importing.choices.length ? await call("cancel_import") : await call("confirm_import", token, choice);
+  if (reply.error) {
+    const line = $("import-card").querySelector(".import-error");
+    if (line) line.textContent = reply.error;
+    return;
+  }
+  importing = null;
+  renderImport();
+  if (reply.saved) $("share-note").textContent = `Added ${reply.saved.name} (${reply.saved.origin}).`;
+  await loadAwards();
+}
+
+// ── Several awards at once: Collect selected…, Review selected… ──
+
+const MODE_NAMES = { all: "All editions", new: "New editions only", custom: "Choose editions" };
+
+function tickedAwards() {
+  return awardList.filter((a) => awardTicks.has(a.id));
+}
+
+// The editions each mode would collect, as awards.select_editions does.
+function editionsFor(award, setting) {
+  if (setting.mode === "all") return award.editions;
+  if (setting.mode === "new") return award.editions.filter((e) => !e.complete);
+  return award.editions.filter((e) => setting.picked.has(e.key));
+}
+
+// What Review selected… would show for an award: the ticked editions, else every edition with a collection.
+function reviewChoice(award) {
+  const set = editionTicks[award.id] || new Set();
+  const reviewable = (e) => Boolean(e.complete || (e.attempt && e.attempt.state === "partial"));
+  const wanted = set.size ? award.editions.filter((e) => set.has(e.key)) : award.editions.filter(reviewable);
+  return { award, wanted, missing: wanted.filter((e) => !reviewable(e)) };
+}
+
+function renderSelection() {
+  const picked = tickedAwards();
+  const busy = isBusy() || collectionBusy() || discoveryBusy();
+  $("collect-selected").disabled = picked.length === 0 || busy;
+  let why = "";
+  const choices = picked.map(reviewChoice);
+  const missing = choices.flatMap((c) => c.missing.map((e) => `${c.award.name} ${e.label} hasn't been collected yet.`));
+  if (picked.length && missing.length) why = missing[0];
+  else if (picked.length && choices.every((c) => c.wanted.length === 0)) why = "Nothing has been collected from these awards yet.";
+  $("review-selected").disabled = picked.length === 0 || Boolean(why) || busy;
+  $("select-note").textContent = picked.length ? (why || `${plural(picked.length, "award", "awards")} selected.`) : "";
+  if (multi) renderMulti();
+}
+
+function openMulti() {
+  multi = {};
+  for (const award of tickedAwards()) multi[award.id] = { mode: award.needs_start_pages ? "all" : "new", picked: new Set() };
+  multiMessage = "";
+  renderMulti();
+}
+
+function renderMulti() {
+  const box = $("multi-panel");
+  box.hidden = !multi;
+  if (!multi) return;
+  const blocks = [];
+  let blocked = false;
+  for (const award of tickedAwards()) {
+    const setting = multi[award.id] || (multi[award.id] = { mode: "new", picked: new Set() });
+    const block = el("div", undefined, "multi-block");
+    block.append(el("h4", award.name));
+    if (award.needs_start_pages) {
+      block.append(el("p", "Needs its start pages. Add them with Collect… on its row first.", "warn"));
+      blocked = true;
+      blocks.push(block);
+      continue;
+    }
+    const modes = el("ul", undefined, "choices");
+    for (const mode of ["all", "new", "custom"]) {
+      modes.append(radio(`mode-${award.id}`, MODE_NAMES[mode], setting.mode === mode, () => { setting.mode = mode; renderMulti(); }));
+    }
+    block.append(modes);
+    if (setting.mode === "custom") {
+      const list = el("ul", undefined, "choices");
+      for (const edition of award.editions) {
+        const tick = document.createElement("input");
+        tick.type = "checkbox";
+        tick.checked = setting.picked.has(edition.key);
+        tick.addEventListener("change", () => {
+          if (tick.checked) setting.picked.add(edition.key);
+          else setting.picked.delete(edition.key);
+          renderMulti();
+        });
+        const label = el("label");
+        label.append(tick, el("span", edition.label));
+        const li = el("li");
+        li.append(label);
+        list.append(li);
+      }
+      block.append(list);
+    }
+    const chosen = editionsFor(award, setting);
+    if (setting.mode === "new" && chosen.length === 0) {
+      block.append(el("p", `Every edition of ${award.name} has been collected. Choose editions to collect one again.`, "warn"));
+      blocked = true;
+    } else if (chosen.length === 0) {
+      block.append(el("p", "Choose at least one edition.", "warn"));
+      blocked = true;
+    } else {
+      block.append(el("p", `${plural(chosen.length, "edition", "editions")} will be collected`, "muted edition-count"));
+    }
+    if (setting.mode !== "new") {
+      const again = el("ul", undefined, "again");
+      for (const edition of chosen.filter((e) => e.complete)) {
+        again.append(el("li", `${edition.label}: collected on ${awardDate(edition.complete.date)} (${plural(edition.complete.sites || 0, "site", "sites")}): will be collected again`, "muted"));
+      }
+      block.append(again);
+    }
+    blocks.push(block);
+  }
+  const go = el("button", "Collect", "primary");
+  const cancel = el("button", "Cancel");
+  go.type = cancel.type = "button";
+  go.id = "multi-start";
+  go.disabled = blocked || blocks.length === 0 || isBusy() || collectionBusy() || discoveryBusy();
+  go.addEventListener("click", startMulti);
+  cancel.addEventListener("click", () => { multi = null; renderMulti(); });
+  const row = el("div", undefined, "row");
+  row.append(go, cancel);
+  box.replaceChildren(el("p", "Collecting is free (no Claude cost) and may take a while for each edition.", "muted"), ...blocks, row,
+    el("p", multiMessage, "error"));
+}
+
+async function startMulti() {
+  const requests = tickedAwards().map((award) => {
+    const setting = multi[award.id];
+    return { award_id: award.id, mode: setting.mode, editions: setting.mode === "custom" ? [...setting.picked] : null };
+  });
+  const reply = await call("collect_many", requests);
+  if (reply.error) { multiMessage = reply.error; renderMulti(); return; }
+  multi = null;
+  collectionGroup = null;
+  collectionNote = "";
+  renderMulti();
+  pollCollection();
+}
+
+async function reviewSelected() {
+  const choices = tickedAwards().map(reviewChoice).filter((c) => c.wanted.length)
+    .map((c) => ({ award_id: c.award.id, editions: c.wanted.map((e) => e.key) }));
+  const mine = ++previewing;
+  const reply = await call("review_editions", choices);
+  if (mine !== previewing) return;
+  if (reply.error) { $("select-note").textContent = reply.error; return; }
+  collectionIds = null;      // a review of several awards is not re-read when a run ends
+  file = reply.file_name;
+  $("file-name").textContent = reply.file_name;
+  $("run-error").textContent = "";
+  review = reply;
+  older = null;
+  picked = new Set();
+  $("older-list").dataset.token = "";
+  renderReview();
+  renderStart();
+  show("run");
+}
+
+function renderAwards() {
+  const empty = $("awards-empty");
+  if (awardsError) {
+    empty.textContent = awardsError;
+    empty.hidden = false;
+  } else {
+    empty.hidden = awardList.length > 0;
+    empty.textContent = "No awards.";
+  }
+  $("award-list").replaceChildren(...awardList.map(awardRow));
+  renderSelection();
+  $("award-problems").replaceChildren(...awardProblems.map((p) => el("li", `${p.file}: ${p.message}`, "warn")));
+}
+
+async function loadAwards() {
+  const reply = await call("list_awards");
+  if (reply.error) {
+    awardsError = reply.error;
+  } else {
+    awardsError = null;
+    awardList = reply.awards;
+    awardProblems = reply.problems;
+  }
+  renderAwards();
+}
+
+async function pollCollection() {
+  if (collecting) return;
+  collecting = true;
+  const ended = await watch("get_collection", 700, (reply) => {
+    collection = reply;
+    renderCollection();
+    renderStart();
+  }, (reply) => !reply.busy);
+  collecting = false;
+  if (!ended) return;
+  collectionGroup = null;
+  if (collection && !collection.sample && collection.award_id) {
+    const reply = await call("list_collections");
+    if (!reply.error) collectionGroup = reply.collections.find((g) => g.job === collection.job) || null;
+  }
+  await loadAwards();
+  renderCollection();
+  renderStart();
+}
+
+function renderCollection() {
+  const s = collection;
+  $("collection").hidden = !s || s.state === "idle";
+  if ($("collection").hidden) return;
+  const busy = collectionBusy();
+  $("collection-title").textContent =
+    `${s.award_name}${s.sample ? " (sample)" : ""}: ${COLLECTION_STATES[s.state] || s.state}`;
+  $("collection-progress").textContent = busy ? s.progress || "Working…" : "";
+  const several = (s.awards || []).length > 1;
+  if (several) $("collection-title").textContent = `${plural(s.awards.length, "award", "awards")}: ${COLLECTION_STATES[s.state] || s.state}`;
+  const AWARD_STATES = { waiting: "Waiting", running: "Collecting", done: "Done", stopped: "Stopped" };
+  $("collection-awards").hidden = !several;
+  $("collection-awards").replaceChildren(...(several ? s.awards : []).map((a) => {
+    const item = el("li");
+    const now = a.state === "running" ? a.editions.find((e) => e.state === "running") : null;
+    item.append(el("strong", a.name), " ", el("span", now ? `Collecting ${now.label}` : AWARD_STATES[a.state] || a.state, "badge"));
+    const inner = el("ul");
+    for (const e of a.editions) {
+      const line = el("li");
+      line.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
+      if (e.sites !== null && e.sites !== undefined) line.append(el("span", ` ${plural(e.sites, "website", "websites")}`, "muted"));
+      inner.append(line);
+    }
+    item.append(inner);
+    return item;
+  }));
+  $("collection-editions").hidden = several;
+  $("collection-editions").replaceChildren(...s.editions.map((e) => {
+    const item = el("li");
+    item.append(el("span", e.label), " ", el("span", EDITION_STATES[e.state] || e.state, "badge" + (e.state === "failed" ? " bad" : "")));
+    let more = "";
+    if (e.sites !== null && e.sites !== undefined) more += ` ${plural(e.sites, "website", "websites")}`;
+    if (e.failed_pages) more += ` · ${plural(e.failed_pages, "page", "pages")} could not be read`;
+    if (more) item.append(el("span", more, "muted"));
+    return item;
+  }));
+  $("collection-error").textContent = s.problem || collectionNote;
+  const group = collectionGroup;
+  const pairs = s.sample ? s.pairs : [];
+  let summary = "";
+  if (!busy && s.sample) summary = `Sample: ${plural(new Set(pairs.map((p) => p.url)).size, "website", "websites")} found. Nothing was saved for review.`;
+  else if (!busy && group) summary = group.reviewable.length
+    ? `${plural(group.sites, "website", "websites")} found.` : "No website was found.";
+  $("collection-summary").textContent = summary;
+  $("collection-pairs").replaceChildren(...pairs.map((p) => el("li", `${p.url}  (found on ${p.source})`)));
+  $("collection-stop").hidden = !busy;
+  $("collection-stop").disabled = s.state !== "running";
+  const reviewable = !busy && group && group.reviewable.length > 0;
+  $("collection-review").hidden = !reviewable;
+  $("collection-export").hidden = !reviewable;
+}
+
+async function stopCollection() {
+  $("collection-stop").disabled = true;
+  const reply = await call("stop_collection");
+  if (reply.error) $("collection-error").textContent = reply.error;
+}
+
+async function previewCollection(ids) {
+  const mine = ++previewing;
+  const reply = await call("preview_collection", ids);
+  if (mine !== previewing) return null;
+  if (reply.error) {
+    collectionNote = reply.error;
+    $("run-error").textContent = reply.error;
+    renderCollection();
+    return null;
+  }
+  $("run-error").textContent = "";
+  collectionIds = ids;
+  file = reply.file_name;
+  $("file-name").textContent = reply.file_name;
+  review = reply;
+  older = null;
+  picked = new Set();
+  $("older-list").dataset.token = "";
+  renderReview();
+  renderStart();
+  show("run");
+  return reply;
+}
+
+async function exportCollection() {
+  const group = collectionGroup;
+  if (!group) return;
+  const reply = await previewCollection(group.reviewable);
+  if (reply) await exportUrls();
+}
+
+async function exportUrls() {
+  if (!review) return;
+  const reply = await call("export_website_urls", review.token);
+  const message = reply.error ? reply.error : reply.saved ? `Saved ${plural(reply.written, "row", "rows")} to ${reply.path}` : "";
+  $("export-urls-message").textContent = message;
+  if (reply.error) $("run-error").textContent = reply.error;
+}
+
+// ── Adding an award (guided discovery) ──
+
+const DISCOVERY_STATES = { running: "Working it out", stopping: "Stopping", finished: "Done", stopped: "Stopped", failed: "Did not finish" };
+
+function usd(x) {
+  return "$" + x.toFixed(2);
+}
+
+async function openAdd() {
+  addOpen = !addOpen;
+  $("add-panel").hidden = !addOpen;
+  $("add-error").textContent = "";
+  if (!addOpen) return;
+  const reply = await call("get_discovery_options");
+  if (reply.error) { $("add-error").textContent = reply.error; return; }
+  discoveryOptions = reply;
+  $("add-claude").disabled = !reply.key_set;
+  if (!reply.key_set) $("add-claude").checked = false;
+  $("add-claude-note").textContent = reply.key_set ? "" : "Add your API key in Settings to let Claude help.";
+  renderAddCost();
+}
+
+function renderAddCost() {
+  const o = discoveryOptions;
+  $("add-cost").textContent = o && $("add-claude").checked && !$("add-claude").disabled
+    ? `Claude may be asked up to ${plural(o.questions, "question", "questions")} while working this out; each costs about ${usd(o.per_question)} (an estimate).`
+    : "";
+}
+
+async function startDiscovery(name, url, useClaude) {
+  $("add-error").textContent = "";
+  const reply = await call("start_discovery", name, url, useClaude);
+  if (reply.error) {
+    $("add-error").textContent = reply.error;
+    $("discovery-error").textContent = reply.error;
+    return false;
+  }
+  addOpen = false;
+  $("add-panel").hidden = true;
+  $("discovery-error").textContent = "";
+  shownQuestion = null;
+  pollDiscovery();
+  return true;
+}
+
+let repollDiscovery = false;   // a job started while the last poll loop was still finishing
+
+async function pollDiscovery() {
+  if (discovering) { repollDiscovery = true; return; }
+  discovering = true;
+  const ended = await watch("get_discovery", 600, (reply) => {
+    discovery = reply;
+    renderDiscovery();
+    renderStart();
+  }, (reply) => !reply.busy);
+  discovering = false;
+  if (repollDiscovery) { repollDiscovery = false; return pollDiscovery(); }
+  if (ended) { renderDiscovery(); renderStart(); }
+}
+
+function radio(group, label, checked, onPick) {
+  const input = document.createElement("input");
+  input.type = "radio";
+  input.name = group;
+  input.checked = checked;
+  input.addEventListener("change", onPick);
+  const wrap = el("label");
+  wrap.append(input, el("span", label));
+  const item = el("li");
+  item.append(wrap);
+  return item;
+}
+
+function updateAnswerButton(question, button) {
+  button.disabled = question.kind === "extract"
+    ? question.pages.some((p) => chosen[p.page] === undefined)
+    : chosen.index === undefined;
+}
+
+function renderQuestion(question) {
+  const box = $("discovery-question");
+  box.hidden = !question;
+  if (!question) { shownQuestion = null; box.replaceChildren(); return; }
+  if (shownQuestion === question.id) return;   // the choices stay as the user left them
+  shownQuestion = question.id;
+  chosen = {};
+  box.replaceChildren();
+  box.append(el("p", question.text));
+  if (question.note) box.append(el("p", question.note, "warn"));
+  const proposal = question.proposal;
+  if (proposal) box.append(el("p", `Claude suggested the marked choices: ${proposal.reason || "no reason given"}`, "muted"));
+  const go = el("button", "Use these answers", "primary");
+  go.type = "button";
+  if (question.kind === "extract") {
+    for (const [n, page] of question.pages.entries()) {
+      const suggested = proposal && proposal.picks ? (proposal.picks[page.page] ?? -1) : undefined;
+      if (suggested !== undefined) chosen[page.page] = suggested;
+      box.append(el("h4", page.title || page.page), el("p", page.page, "muted"));
+      const list = el("ul", undefined, "choices");
+      for (const [i, link] of page.links.entries()) {
+        const text = [link.text, link.label, link.url, link.context].filter(Boolean).join(" · ");
+        list.append(radio(`q${n}`, text, suggested === i, () => { chosen[page.page] = i; updateAnswerButton(question, go); }));
+      }
+      list.append(radio(`q${n}`, "None of these", suggested === -1, () => { chosen[page.page] = -1; updateAnswerButton(question, go); }));
+      box.append(list);
+    }
+  } else {
+    box.append(el("h4", question.title || question.page), el("p", question.page, "muted"));
+    if (proposal) chosen.index = proposal.index;
+    const list = el("ul", undefined, "choices");
+    for (const [i, link] of question.links.entries()) {
+      list.append(radio("q", `${link.text || "(no text)"} · ${link.url}`, proposal && proposal.index === i,
+        () => { chosen.index = i; updateAnswerButton(question, go); }));
+    }
+    list.append(radio("q", "None of these", false, () => { chosen.index = -1; updateAnswerButton(question, go); }));
+    box.append(list);
+  }
+  go.addEventListener("click", async () => {
+    go.disabled = true;
+    const reply = await call("answer_discovery", question.id, question.kind === "extract" ? { picks: { ...chosen } } : { index: chosen.index });
+    if (reply.error) { $("discovery-error").textContent = reply.error; go.disabled = false; }
+  });
+  updateAnswerButton(question, go);
+  box.append(go);
+}
+
+let corrections = {};      // the answers being made: page -> author URL or null (a detail page); page -> {link URL: true/false} (a listing)
+let correctingPage = null; // the page whose candidates are open
+let correctionsFor = null; // the token the answers belong to
+let dismissedCheck = false;
+
+function effectiveChoice(result, page) {
+  if (page in corrections) return corrections[page];
+  const row = result.sample.rows.find((r) => r.page === page);
+  const entry = result.pages.find((p) => p.page === page);
+  return row ? row.website : entry ? entry.current : null;
+}
+
+function candidateList(entry, current, onPick) {
+  const list = el("ul", undefined, "choices");
+  const group = `c-${entry.page}`;
+  for (const link of entry.links) {
+    const text = [link.text, link.label, link.url, link.context].filter(Boolean).join(" · ");
+    list.append(radio(group, text, current === link.url, () => onPick(link.url)));
+  }
+  list.append(radio(group, "None of these", current === null, () => onPick(null)));
+  return list;
+}
+
+function originalChoice(result, page) {
+  const row = result.sample.rows.find((r) => r.page === page);
+  const entry = result.pages.find((p) => p.page === page);
+  return row ? row.website : entry ? entry.current : null;
+}
+
+// Choosing what the row already had is no correction: the answer is dropped.
+function pickAnswer(page, value) {
+  if (value === originalChoice(discovery.result, page)) delete corrections[page];
+  else corrections[page] = value;
+  renderDiscovery();
+}
+
+const hasCorrections = () => Object.keys(corrections).length > 0;
+
+function changeMark(result, row) {
+  const many = result.per_page === "many";
+  const found = (result.changes || []).find((c) => c.page === row.page && (!many || c.new === row.website));
+  if (dismissedCheck || !found) return "";
+  if (found.status === "new") return "New";
+  if (found.status === "changed") return `Changed from ${found.old}`;
+  return "";
+}
+
+function renderResult(s) {
+  const result = s.result;
+  $("discovery-result").hidden = !result;
+  if (!result) return;
+  if (correctionsFor !== s.token) {   // a new result: its answers start from what it took
+    corrections = {};
+    correctingPage = null;
+    correctionsFor = s.token;
+    dismissedCheck = false;
+  }
+  const busy = discoveryBusy();
+  const many = result.per_page === "many";
+  const editable = !busy && Boolean(s.token) && result.pages.length > 0;
+  $("discovery-findings").replaceChildren(...result.findings.map((f) =>
+    el("li", `${f.step}: ${f.choice} (${f.confidence} confidence). ${f.evidence}`)));
+  const sample = result.sample;
+  $("discovery-counts").textContent =
+    `${plural(sample.total, "author website", "author websites")} in the sample from ${plural(sample.pages_fetched, "page", "pages")}; `
+    + `${sample.failed} failed, ${sample.no_match} without a link, ${sample.ambiguous} unclear.`;
+  $("discovery-rule").textContent = result.rule ? `Rule: ${result.rule}${result.confidence ? ` (${result.confidence} confidence)` : ""}` : "";
+  $("discovery-weak").textContent = result.confidence === "low"
+    ? "Weak rule: it takes the only outside link on each page; pages with more than one are skipped." : "";
+  const body = $("discovery-sample").querySelector("tbody");
+  const rows = [];
+  for (const r of sample.rows) {
+    const tr = el("tr");
+    const mine = many ? (corrections[r.page] || {})[r.website] : corrections[r.page];
+    const shown = many ? r.website : (r.page in corrections ? (corrections[r.page] === null ? "(none of these)" : corrections[r.page]) : r.website);
+    const mark = (many ? mine === false : r.page in corrections && corrections[r.page] !== r.website) ? "Corrected" : changeMark(result, r);
+    tr.append(el("td", r.page), el("td", shown), el("td", mark));
+    const cell = el("td");
+    if (editable && many) {
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = mine === false;
+      box.addEventListener("change", () => {
+        corrections[r.page] = { ...(corrections[r.page] || {}), [r.website]: !box.checked };
+        if (corrections[r.page][r.website] === true) delete corrections[r.page][r.website];
+        if (!Object.keys(corrections[r.page]).length) delete corrections[r.page];
+        renderDiscovery();
+      });
+      const label = el("label");
+      label.append(box, el("span", "Not an author website"));
+      cell.append(label);
+    } else if (editable) {
+      const open = el("button", "Correct");
+      open.type = "button";
+      open.addEventListener("click", () => { correctingPage = correctingPage === r.page ? null : r.page; renderDiscovery(); });
+      cell.append(open);
+    }
+    tr.append(cell);
+    rows.push(tr);
+    const entry = result.pages.find((p) => p.page === r.page);
+    if (editable && !many && correctingPage === r.page && entry) {
+      const more = el("tr");
+      const td = el("td");
+      td.colSpan = 4;
+      td.append(candidateList(entry, effectiveChoice(result, r.page), (value) => pickAnswer(r.page, value)));
+      more.append(td);
+      rows.push(more);
+    }
+  }
+  if (!dismissedCheck) {
+    for (const c of (result.changes || []).filter((x) => x.status === "removed")) {
+      const tr = el("tr");
+      tr.append(el("td", c.page), el("td", c.old), el("td", "Removed"), el("td"));
+      rows.push(tr);
+    }
+  }
+  body.replaceChildren(...rows);
+  const untaken = many ? [] : result.pages.filter((p) => !sample.rows.some((r) => r.page === p.page));
+  $("discovery-untaken-title").hidden = !editable || untaken.length === 0;
+  $("discovery-untaken").replaceChildren(...(editable ? untaken : []).map((entry) => {
+    const item = el("li");
+    const open = el("button", "Correct");
+    open.type = "button";
+    open.addEventListener("click", () => { correctingPage = correctingPage === entry.page ? null : entry.page; renderDiscovery(); });
+    item.append(el("span", `${entry.title || entry.page} · ${entry.page} `), open);
+    if (correctingPage === entry.page) item.append(candidateList(entry, effectiveChoice(result, entry.page), (value) => pickAnswer(entry.page, value)));
+    return item;
+  }));
+  $("discovery-warnings").replaceChildren(...(result.warnings || []).map((w) => el("li", w, "warn")));
+  const problems = [
+    ...result.unsettled.map((u) => `${u.message}${u.detail && u.detail !== u.message ? " " + u.detail : ""}`),
+    ...sample.publishers.map((p) => `Skipped ${p.link} on ${p.page}: ${p.reason}`),
+    ...result.answers.map((a) => `${a.kind}: ${a.outcome}${a.reason ? " (" + a.reason + ")" : ""}`),
+  ];
+  if (result.claude_error) problems.push(`Claude can't be asked: ${result.claude_error}`);
+  $("discovery-problems").replaceChildren(...problems.map((p) => el("li", p)));
+  $("discovery-explain").textContent = result.recipe_ready ? ""
+    : (result.reason || "No way to read this site could be worked out, so nothing can be saved. Nothing is guessed.");
+  const check = s.check && !dismissedCheck ? s.check : null;
+  $("discovery-check-box").hidden = !check;
+  if (check) {
+    $("discovery-check-reason").textContent = check.reason;
+    $("discovery-check-conflicts").replaceChildren(...check.conflicts.map((c) => {
+      const choice = effectiveChoice(result, c.page);
+      return el("li", `${c.page}: ${c.problem} Your choice: ${choice === null || choice === undefined ? "none of these" : choice}`);
+    }));
+    $("discovery-check-unchecked-title").hidden = check.unchecked.length === 0;
+    $("discovery-check-unchecked").replaceChildren(...check.unchecked.map((u) => el("li", u)));
+  }
+  $("discovery-check").hidden = !editable;
+  $("discovery-check").disabled = !hasCorrections();
+  $("discovery-unchecked").textContent = editable && hasCorrections()
+    ? "Check your corrections first, or put the rows back as they were." : "";
+}
+
+function answersToSend(result) {
+  const labels = {};
+  if (result.per_page === "many") {
+    for (const entry of result.pages) {
+      const marks = {};
+      for (const link of entry.links) marks[link.url] = true;
+      Object.assign(marks, corrections[entry.page] || {});
+      labels[entry.page] = marks;
+    }
+    return labels;
+  }
+  for (const entry of result.pages) {
+    const value = effectiveChoice(result, entry.page);
+    if (value !== undefined && (value !== null || entry.page in corrections)) labels[entry.page] = value;
+  }
+  return labels;
+}
+
+async function checkCorrections() {
+  const labels = answersToSend(discovery.result);
+  $("discovery-error").textContent = "";
+  const reply = await call("correct_discovery", discovery.token, labels);
+  if (reply.error) { $("discovery-error").textContent = reply.error; return; }
+  dismissedCheck = false;
+  discovery = { ...discovery, busy: true, state: "running" };
+  renderDiscovery();
+  pollDiscovery();
+}
+
+function renderDiscovery() {
+  const s = discovery;
+  $("discovery").hidden = !s || s.state === "idle";
+  if ($("discovery").hidden) { shownQuestion = null; return; }
+  const busy = discoveryBusy();
+  $("discovery-title").textContent = `${s.name}: ${DISCOVERY_STATES[s.state] || s.state}`;
+  $("discovery-progress").replaceChildren(...s.progress.slice(-6).map((line) => el("li", line)));
+  $("discovery-notice").textContent = s.notice || "";
+  $("discovery-error").textContent = s.problem && !busy ? s.problem : $("discovery-error").textContent;
+  renderQuestion(s.question);
+  renderResult(s);
+  const c = s.cost;
+  $("discovery-cost").textContent = busy ? "" : c.input_tokens || c.output_tokens
+    ? `Claude cost for this search: ${usd(c.usd)} (${c.input_tokens} tokens in, ${c.output_tokens} out).`
+    : "Claude was not asked: no cost.";
+  const ready = !busy && s.result && s.result.recipe_ready && s.token;
+  const checked = !busy && s.result && ((s.result.changes && s.result.changes.length) || s.check) && !dismissedCheck;
+  $("discovery-again").hidden = !checked;
+  const failedOrNone = !busy && s.state !== "idle" && !ready;
+  $("discovery-stop").hidden = !busy;
+  $("discovery-stop").disabled = s.state !== "running";
+  $("discovery-approve").hidden = !ready || hasCorrections();
+  $("discovery-discard").hidden = busy || !s.token;
+  const canRetry = failedOrNone && s.state !== "stopped" && !s.use_claude && discoveryOptions && discoveryOptions.key_set;
+  $("discovery-retry").hidden = !canRetry;
+  $("discovery-cancel").hidden = !failedOrNone || Boolean(s.token);
+}
+
+async function finishDiscovery(name) {
+  const reply = await call(name, ...(name === "save_discovered" ? [discovery.token] : []));
+  if (reply.error) { $("discovery-error").textContent = reply.error; return; }
+  discovery = null;
+  shownQuestion = null;
+  $("discovery-error").textContent = "";
+  renderDiscovery();
+  renderStart();
+  await loadAwards();
+}
+
 // ── Start ──
 
 let started = false;
@@ -1310,6 +2305,14 @@ function init() {
   started = true;
   watchSetup();
   poll();
+  loadAwards();
+  call("get_discovery_options").then((reply) => { if (!reply.error) discoveryOptions = reply; });
+  call("get_discovery").then((reply) => {
+    if (!reply.error && reply.busy) pollDiscovery();
+  });
+  call("get_collection").then((reply) => {
+    if (!reply.error && reply.busy) pollCollection();
+  });
 }
 
 for (const tab of document.querySelectorAll(".tab")) {
@@ -1327,6 +2330,32 @@ $("stop").addEventListener("click", async () => {
   if (reply.error) $("run-error").textContent = reply.error;
 });
 $("bridge-retry").addEventListener("click", retryBridge);
+$("collection-stop").addEventListener("click", stopCollection);
+$("collection-review").addEventListener("click", () => collectionGroup && previewCollection(collectionGroup.reviewable));
+$("collection-export").addEventListener("click", exportCollection);
+$("export-urls").addEventListener("click", exportUrls);
+$("add-award").addEventListener("click", openAdd);
+$("collect-selected").addEventListener("click", openMulti);
+$("import-award").addEventListener("click", importAward);
+$("review-selected").addEventListener("click", reviewSelected);
+$("add-cancel").addEventListener("click", () => { addOpen = false; $("add-panel").hidden = true; });
+$("add-claude").addEventListener("change", renderAddCost);
+$("add-start").addEventListener("click", () => startDiscovery($("add-name").value, $("add-url").value.trim(), $("add-claude").checked));
+$("discovery-stop").addEventListener("click", async () => {
+  $("discovery-stop").disabled = true;
+  const reply = await call("stop_discovery");
+  if (reply.error) $("discovery-error").textContent = reply.error;
+});
+$("discovery-approve").addEventListener("click", () => finishDiscovery("save_discovered"));
+$("discovery-check").addEventListener("click", checkCorrections);
+$("discovery-again").addEventListener("click", () => { dismissedCheck = true; renderDiscovery(); });
+$("discovery-discard").addEventListener("click", () => finishDiscovery("discard_discovery"));
+$("discovery-cancel").addEventListener("click", () => finishDiscovery("discard_discovery"));
+$("discovery-retry").addEventListener("click", async () => {
+  const { name, url } = discovery;
+  $("discovery-error").textContent = "";
+  await startDiscovery(name, url, true);
+});
 $("pick-run").addEventListener("change", () => {
   closeRename();
   openResults($("pick-run").value);

@@ -40,13 +40,19 @@
         <span id="file-name" class="muted">No list chosen</span>
       </div>
       <div id="review" class="review" hidden>
+        <p id="review-from"></p>
         <p id="review-summary"></p>
+        <p id="review-estimate" class="muted"></p>
         <div id="review-problems" hidden>
           <p id="review-unusable" class="warn"></p>
           <ul id="review-lines" class="problems"></ul>
           <p id="review-more" class="muted"></p>
         </div>
         <p id="review-skipped" class="muted"></p>
+        <div class="row">
+          <button type="button" id="export-urls">Export website URLs…</button>
+          <span id="export-urls-message" class="muted" role="status"></span>
+        </div>
         <div id="review-older" hidden>
           <p id="review-older-line"></p>
           <div class="row" role="group" aria-label="What to do with the older results">
@@ -63,6 +69,95 @@
         <span id="start-why" class="muted"></span>
       </div>
       <p id="run-error" class="error" role="alert"></p>
+    </div>
+
+    <div class="card" id="awards">
+      <h2>Award Library</h2>
+      <div class="row">
+        <button type="button" id="import-award">Import award file…</button>
+        <span id="share-note" class="muted" role="status"></span>
+      </div>
+      <div id="import-card" class="panel" hidden></div>
+      <p id="awards-empty" class="muted">Loading…</p>
+      <ul id="award-list" class="awards"></ul>
+      <ul id="award-problems" class="problems"></ul>
+      <div class="row">
+        <button type="button" id="collect-selected" disabled>Collect selected…</button>
+        <button type="button" id="review-selected" disabled>Review selected…</button>
+        <span id="select-note" class="muted"></span>
+      </div>
+      <div id="multi-panel" class="panel" hidden></div>
+      <div class="row"><button type="button" id="add-award">Add a new award…</button></div>
+      <div id="add-panel" class="panel" hidden>
+        <p class="muted">Give the award a name and the address of its winners, finalists or books page. The app works out how to read it; nothing is saved until you approve.</p>
+        <div class="row">
+          <label>Name <input type="text" id="add-name" maxlength="80" autocomplete="off"></label>
+          <label>Web address <input type="text" id="add-url" autocomplete="off"></label>
+        </div>
+        <label><input type="checkbox" id="add-claude"> Let Claude help where the page structure is unclear (costs a little; see below)</label>
+        <p id="add-claude-note" class="muted"></p>
+        <p id="add-cost" class="muted"></p>
+        <div class="row">
+          <button type="button" id="add-start" class="primary">Start</button>
+          <button type="button" id="add-cancel">Cancel</button>
+        </div>
+        <p id="add-error" class="error" role="alert"></p>
+      </div>
+      <p class="muted">Collecting from an award comes in the next update.</p>
+    </div>
+
+    <div class="card" id="collection" hidden>
+      <h2 id="collection-title"></h2>
+      <p id="collection-progress" class="muted"></p>
+      <ul id="collection-awards" class="editions-state"></ul>
+      <ul id="collection-editions" class="editions-state"></ul>
+      <p id="collection-summary"></p>
+      <p id="collection-error" class="error" role="alert"></p>
+      <ul id="collection-pairs" class="problems"></ul>
+      <div class="row">
+        <button type="button" id="collection-stop">Stop</button>
+        <button type="button" id="collection-review" class="primary" hidden>Review websites</button>
+        <button type="button" id="collection-export" hidden>Export website URLs…</button>
+      </div>
+    </div>
+
+    <div class="card" id="discovery" hidden>
+      <h2 id="discovery-title"></h2>
+      <ul id="discovery-progress" class="muted"></ul>
+      <p id="discovery-notice" class="warn"></p>
+      <div id="discovery-question" class="panel" hidden></div>
+      <div id="discovery-result" hidden>
+        <h3>What it found</h3>
+        <ul id="discovery-findings"></ul>
+        <h3>A sample</h3>
+        <p id="discovery-counts" class="muted"></p>
+        <p id="discovery-rule"></p>
+        <p id="discovery-weak" class="warn"></p>
+        <table id="discovery-sample"><thead><tr><th>Page</th><th>Author's website</th><th>Change</th><th></th></tr></thead><tbody></tbody></table>
+        <h4 id="discovery-untaken-title">Pages where nothing was taken</h4>
+        <ul id="discovery-untaken" class="choices"></ul>
+        <ul id="discovery-warnings" class="problems"></ul>
+        <div id="discovery-check-box" class="panel" hidden>
+          <p id="discovery-check-reason" class="error"></p>
+          <ul id="discovery-check-conflicts" class="problems"></ul>
+          <p id="discovery-check-unchecked-title" class="muted">Not checked this time</p>
+          <ul id="discovery-check-unchecked" class="problems"></ul>
+        </div>
+        <ul id="discovery-problems" class="problems"></ul>
+        <p id="discovery-explain"></p>
+      </div>
+      <p id="discovery-unchecked" class="warn"></p>
+      <p id="discovery-cost" class="muted"></p>
+      <p id="discovery-error" class="error" role="alert"></p>
+      <div class="row">
+        <button type="button" id="discovery-stop">Stop</button>
+        <button type="button" id="discovery-check" hidden disabled>Check my corrections</button>
+        <button type="button" id="discovery-approve" class="primary" hidden>Approve and save</button>
+        <button type="button" id="discovery-again" hidden>Correct again</button>
+        <button type="button" id="discovery-discard" hidden>Discard</button>
+        <button type="button" id="discovery-retry" hidden>Try again with Claude</button>
+        <button type="button" id="discovery-cancel" hidden>Cancel</button>
+      </div>
     </div>
 
     <div class="card" id="current" hidden>

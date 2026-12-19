@@ -19,7 +19,9 @@ from .config import DB_PATH
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
+_V3 = 3
+_V4 = 4
 _V2 = 2   # below this a database is migrated by rebuild_runs and backed up first
 
 
@@ -144,12 +146,14 @@ def init_db() -> None:
         if "name" not in {r["name"] for r in conn.execute("PRAGMA table_info(runs)")}:
             conn.execute("ALTER TABLE runs ADD COLUMN name TEXT")
     _migrate()
+    with get_conn() as conn:   # added after PR 3.1 shipped v4 without it
+        _ensure_column(conn, "collections", "job", "TEXT")
     reconcile_snapshots()
 
 
 # ── Schema versions ───────────────────────────────────────────────────────────
 # PRAGMA user_version: 0 for a database made before schema v2 (or a new file),
-# 2 after the v2 step of _migrate, 3 after the v3 step (only new, empty tables). Older code ignores the version and keeps working on a
+# 2 after the v2 step of _migrate, 3 after the v3 step, 4 after the v4 step and 5 after the v5 step (v3 to v5 only add new, empty tables). Older code ignores the version and keeps working on a
 # v2 database: nothing it uses was renamed or dropped.
 
 _V2_TABLES = (
@@ -215,6 +219,43 @@ _V3_TABLES = (
         type     TEXT,
         site_url TEXT,
         PRIMARY KEY (event_id, address)
+    )""",
+)
+
+# Schema v4: additive. The award library's collection history (PR 3.1; PR 3.2 writes it).
+_V4_TABLES = (
+    """CREATE TABLE IF NOT EXISTS collections (
+        id           INTEGER PRIMARY KEY,
+        award_id     TEXT NOT NULL,
+        edition_key  TEXT NOT NULL,
+        started_at   TEXT,                         -- ISO text
+        finished_at  TEXT,
+        state        TEXT NOT NULL,                -- running, complete, partial, failed, stopped
+        sample       INTEGER NOT NULL DEFAULT 0,
+        sites        INTEGER,                      -- unique sites collected
+        error        TEXT,
+        job          TEXT                          -- one collect click: the editions it ran share it
+    )""",
+    "CREATE INDEX IF NOT EXISTS collections_by_award ON collections(award_id, edition_key)",
+    """CREATE TABLE IF NOT EXISTS collection_sites (
+        collection_id INTEGER NOT NULL,
+        url           TEXT NOT NULL,
+        source_url    TEXT NOT NULL DEFAULT '',
+        position      INTEGER NOT NULL,
+        PRIMARY KEY (collection_id, url, source_url)
+    )""",
+)
+
+# Schema v5: additive. What the app knows about an award it made itself (PR 3.3), kept out of the award
+# file, which is shared as it is.
+_V5_TABLES = (
+    """CREATE TABLE IF NOT EXISTS award_meta (
+        award_id             TEXT PRIMARY KEY,
+        created_at           TEXT,
+        discovered_from      TEXT,                 -- the page the user gave
+        discovery_cost       REAL,                 -- US dollars, Claude's part of finding the rule
+        discovery_tokens_in  INTEGER,
+        discovery_tokens_out INTEGER
     )""",
 )
 
@@ -286,7 +327,13 @@ def _migrate() -> None:
                 _insert_legacy_snapshots(conn)
                 from .rebuild import rebuild_runs
                 rebuild_runs(conn)
-            for statement in _V3_TABLES:
+            if version < _V3:
+                for statement in _V3_TABLES:
+                    conn.execute(statement)
+            if version < _V4:
+                for statement in _V4_TABLES:
+                    conn.execute(statement)
+            for statement in _V5_TABLES:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -388,6 +435,15 @@ def list_runs() -> list[sqlite3.Row]:
     """Newest first."""
     with get_conn() as conn:
         return conn.execute("SELECT * FROM runs ORDER BY id DESC").fetchall()
+
+
+def stop_orphaned_collections() -> int:
+    """Mark collections still 'running' as 'stopped' (the app was closed or crashed mid-edition).
+    For app start, next to stop_orphaned_runs."""
+    with get_conn() as conn:
+        return conn.execute(
+            "UPDATE collections SET state = 'stopped', finished_at = strftime('%Y-%m-%dT%H:%M:%S', 'now') "
+            "WHERE state = 'running'").rowcount
 
 
 def stop_orphaned_runs() -> int:
