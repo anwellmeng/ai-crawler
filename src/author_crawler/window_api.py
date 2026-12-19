@@ -888,9 +888,13 @@ class Api:
         """Save the previewed award as the user chose ("save", "replace", "keep_both" or "cancel"). The token is
         used once; the library must still be as the preview saw it. Only `awards.local_dir()` is written."""
         with self._lock:
-            preview, self._import_preview = self._import_preview, None
-        if preview is None or token != preview["token"]:
-            raise _Refused("Choose the file again.")
+            preview = self._import_preview
+            if preview is None or token != preview["token"]:
+                raise _Refused("Choose the file again.")      # a wrong token never throws the current preview away
+            wrong = sharing.choice_error(preview["case"], str(choice))
+            if wrong:
+                raise _Refused(wrong)                          # nor does a choice that doesn't fit: choose again
+            self._import_preview = None
         if choice == "cancel":
             return {"cancelled": True}
         try:

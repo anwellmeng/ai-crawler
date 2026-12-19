@@ -53,6 +53,8 @@ def read_award_file(path: Path) -> awards.Award:
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError) as exc:    # a bad UTF-8 file is a ValueError too
             raise awards.AwardError(f"Not valid JSON ({exc}).") from None
+        if not isinstance(data, dict):     # a string would be taken by load_award as the path of another file
+            raise awards.AwardError("Not an award file.")
         award = awards.load_award(data)
         if award.id in awards.RESERVED_IDS:
             raise awards.AwardError(f"'{award.id}' is reserved for the list of built-in awards.")
@@ -145,6 +147,17 @@ def _unused_id(award_id: str) -> str:
     while f"{award_id}_{n}" in taken or (awards.local_dir() / f"{award_id}_{n}.award.json").exists():
         n += 1
     return f"{award_id}_{n}"
+
+
+def choice_error(case: str, choice: str) -> str | None:
+    """Why `choice` doesn't fit what the preview offered, or None. Checked before the preview is used up."""
+    if choice == "cancel":
+        return None
+    if case in NOTHING_TO_IMPORT:
+        return "Nothing to import: this award is already in the app as it is."
+    if case in (NEW, DIFFERS_BUILTIN):
+        return None if choice == "save" else "Choose Add to library, or cancel."
+    return None if choice in ("replace", "keep_both") else "Choose Replace mine, Keep both or Cancel."
 
 
 def apply(award: awards.Award, case: str, choice: str, signature: tuple) -> awards.Award:
