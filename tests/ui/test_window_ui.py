@@ -367,3 +367,14 @@ def test_results_show_the_effective_status_after_a_list_change(ui):
     ui.wait("document.querySelector('#table tbody').textContent.includes('Do not email') "
             "&& !document.querySelector('#table tbody').textContent.includes('Ready to email')")
     assert "Ready to email" not in text(ui, "#table tbody")
+
+
+def test_start_shows_the_progress_card_in_the_window(ui):
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    ui.small_window()
+    ui.choose_list()
+    ui.wait("!document.getElementById('start').disabled")
+    page.click("#start")
+    page.wait_for_selector("#current", state="visible")
+    assert ui.in_view("#current")

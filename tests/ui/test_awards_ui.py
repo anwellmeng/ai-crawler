@@ -59,7 +59,7 @@ def test_the_card_lists_the_six_with_their_editions(ui):
     assert "4 editions: 2022 to 2025" in text[5]
     assert all("Never collected" in t for t in text)
     assert "built in" in text[0]
-    assert ui.page.locator("#awards").inner_text().rstrip().endswith("Collecting from an award comes in the next update.")
+    assert "next update" not in ui.page.locator("#screen-run").inner_text()
     assert ui.count("list_awards") == 1
 
 

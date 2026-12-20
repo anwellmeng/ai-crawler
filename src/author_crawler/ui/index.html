@@ -41,7 +41,7 @@
       </div>
       <div id="review" class="review" hidden>
         <p id="review-from"></p>
-        <p id="review-summary"></p>
+        <p id="review-summary" tabindex="-1"></p>
         <p id="review-estimate" class="muted"></p>
         <div id="review-problems" hidden>
           <p id="review-unusable" class="warn"></p>
@@ -69,6 +69,19 @@
         <span id="start-why" class="muted"></span>
       </div>
       <p id="run-error" class="error" role="alert"></p>
+    </div>
+
+    <div class="card" id="current" hidden>
+      <h2 id="current-title"></h2>
+      <p id="current-stage"></p>
+      <progress id="current-bar" max="1"></progress>
+      <p id="current-count" class="muted"></p>
+      <ul id="current-counts" class="counts"></ul>
+      <p id="current-cost" class="muted"></p>
+      <div id="current-problem" class="problem"></div>
+      <div class="row">
+        <button type="button" id="stop">Stop</button>
+      </div>
     </div>
 
     <div class="card" id="awards">
@@ -103,7 +116,6 @@
         </div>
         <p id="add-error" class="error" role="alert"></p>
       </div>
-      <p class="muted">Collecting from an award comes in the next update.</p>
     </div>
 
     <div class="card" id="collection" hidden>
@@ -157,19 +169,6 @@
         <button type="button" id="discovery-discard" hidden>Discard</button>
         <button type="button" id="discovery-retry" hidden>Try again with Claude</button>
         <button type="button" id="discovery-cancel" hidden>Cancel</button>
-      </div>
-    </div>
-
-    <div class="card" id="current" hidden>
-      <h2 id="current-title"></h2>
-      <p id="current-stage"></p>
-      <progress id="current-bar" max="1"></progress>
-      <p id="current-count" class="muted"></p>
-      <ul id="current-counts" class="counts"></ul>
-      <p id="current-cost" class="muted"></p>
-      <div id="current-problem" class="problem"></div>
-      <div class="row">
-        <button type="button" id="stop">Stop</button>
       </div>
     </div>
 
