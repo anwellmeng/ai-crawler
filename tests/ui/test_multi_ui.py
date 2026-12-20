@@ -172,8 +172,12 @@ def test_review_selected_opens_one_review_with_both_awards_in_its_source(ui):
     reload(ui)
     tick(ui, "Demo Awards", "Other Awards")
     assert ui.page.locator("#review-selected").is_enabled()
+    ui.small_window()
+    ui.page.locator("#review-selected").scroll_into_view_if_needed()
     ui.page.click("#review-selected")
     ui.page.wait_for_selector("#review", state="visible")
+    ui.wait("document.getElementById('review-summary').textContent !== ''")
+    assert ui.in_view("#review")
     source = ui.page.locator("#review-from").inner_text()
     assert "Demo Awards: Year 2024 (complete, 2 websites)" in source and "Other Awards: Year 2025 (partial, 1 website" in source
     assert "2 websites: 2 new" in ui.page.locator("#review-summary").inner_text()
