@@ -180,6 +180,17 @@ class Harness:
     def wait(self, expression: str, timeout: float = 8000):
         self.page.wait_for_function(expression, timeout=timeout)
 
+    def in_view(self, selector: str) -> bool:
+        """The element is inside the window's visible area (visible is not enough: it may be scrolled away)."""
+        return self.page.evaluate("""(sel) => {
+            const r = document.querySelector(sel).getBoundingClientRect();
+            return r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight
+                && r.left >= 0 && r.right <= window.innerWidth;
+        }""", selector)
+
+    def small_window(self):
+        self.page.set_viewport_size({"width": 1000, "height": 700})   # the app window's size
+
     def pinned_run(self, sites, **kwargs) -> int:
         """A finished run with its results pinned and its files written, as the real pipeline
         leaves it (the fake pipeline above pins nothing). Reloads the page so the run shows."""

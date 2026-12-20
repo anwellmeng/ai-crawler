@@ -74,8 +74,13 @@ def test_collect_shows_progress_then_review_websites_opens_the_review_card(ui):
     assert ui.page.locator("#collection-stop").is_hidden()
     assert "Last collection:" in row(ui).inner_text() and "3 websites" in row(ui).inner_text()
 
+    ui.small_window()
+    ui.page.locator("#collection-review").scroll_into_view_if_needed()
     ui.page.locator("#collection-review").click()
     ui.page.wait_for_selector("#review", state="visible")
+    ui.wait("document.getElementById('review-summary').textContent !== ''")
+    assert ui.in_view("#review")                    # the card is at the top: the page must scroll up to it
+    assert ui.page.evaluate("document.activeElement.id") == "review-summary"
     assert ui.page.locator("#review-from").inner_text() == (
         "From: Demo Awards: Year 2024 (complete, 2 websites); Year 2025 (complete, 2 websites)")
     assert ui.page.locator("#file-name").inner_text() == "Demo Awards: Year 2024, Year 2025"
@@ -138,8 +143,12 @@ def test_review_again_previews_the_last_collection_without_collecting(ui):
     ui.page.wait_for_selector("#setup", state="hidden")
     ui.wait("document.querySelectorAll('#award-list > li').length === 7")
     fetched = len(ui.fetcher.fetched)
+    ui.small_window()
+    row(ui).locator("button.review-again").scroll_into_view_if_needed()
     row(ui).locator("button.review-again").click()
     ui.page.wait_for_selector("#review", state="visible")
+    ui.wait("document.getElementById('review-summary').textContent !== ''")
+    assert ui.in_view("#review")
     assert ui.page.locator("#review-from").inner_text().startswith("From: Demo Awards: Year 2024")
     assert len(ui.fetcher.fetched) == fetched
 
@@ -147,8 +156,11 @@ def test_review_again_previews_the_last_collection_without_collecting(ui):
 def test_export_website_urls_from_the_collection_card_and_the_review(ui):
     collect_everything(ui)
     ui.save_to = ui.tmp / "sites.csv"
+    ui.small_window()
+    ui.page.locator("#collection-export").scroll_into_view_if_needed()
     ui.page.locator("#collection-export").click()
     ui.wait("document.getElementById('export-urls-message').textContent.startsWith('Saved 4 rows')")
+    assert ui.in_view("#review") and ui.in_view("#export-urls-message")
     assert ui.save_to.read_text(encoding="utf-8").splitlines()[0] == "author_website_url,source_url,source_award"
     ui.save_to = ui.tmp / "again.csv"
     ui.page.click("#export-urls")

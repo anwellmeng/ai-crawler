@@ -1482,7 +1482,7 @@ function awardRow(award) {
     again.type = "button";
     again.disabled = isBusy() || collectionBusy() || discoveryBusy();
     again.title = `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`;
-    again.addEventListener("click", () => previewCollection(award.last_collection.ids));
+    again.addEventListener("click", () => previewCollection(award.last_collection.ids).then((r) => r && showReview()));
     buttons.append(again);
     item.append(el("div", `Last collection: ${awardDate(award.last_collection.date)}, ${award.last_collection.sites} websites`, "muted last-collection"));
   }
@@ -1802,6 +1802,7 @@ async function reviewSelected() {
   renderReview();
   renderStart();
   show("run");
+  showReview();
 }
 
 function renderAwards() {
@@ -1908,6 +1909,13 @@ async function stopCollection() {
   if (reply.error) $("collection-error").textContent = reply.error;
 }
 
+// A review opened from a card far down the Run tab fills the card at the top:
+// bring it into view and move focus there so it is also announced.
+function showReview() {
+  $("review").closest(".card").scrollIntoView({ block: "start", behavior: "auto" });
+  $("review-summary").focus({ preventScroll: true });
+}
+
 async function previewCollection(ids) {
   const mine = ++previewing;
   const reply = await call("preview_collection", ids);
@@ -1936,7 +1944,7 @@ async function exportCollection() {
   const group = collectionGroup;
   if (!group) return;
   const reply = await previewCollection(group.reviewable);
-  if (reply) await exportUrls();
+  if (reply) { showReview(); await exportUrls(); }
 }
 
 async function exportUrls() {
@@ -2331,7 +2339,9 @@ $("stop").addEventListener("click", async () => {
 });
 $("bridge-retry").addEventListener("click", retryBridge);
 $("collection-stop").addEventListener("click", stopCollection);
-$("collection-review").addEventListener("click", () => collectionGroup && previewCollection(collectionGroup.reviewable));
+$("collection-review").addEventListener("click", async () => {
+  if (collectionGroup && await previewCollection(collectionGroup.reviewable)) showReview();
+});
 $("collection-export").addEventListener("click", exportCollection);
 $("export-urls").addEventListener("click", exportUrls);
 $("add-award").addEventListener("click", openAdd);
