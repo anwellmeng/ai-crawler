@@ -156,8 +156,11 @@ def test_review_again_previews_the_last_collection_without_collecting(ui):
 def test_export_website_urls_from_the_collection_card_and_the_review(ui):
     collect_everything(ui)
     ui.save_to = ui.tmp / "sites.csv"
+    ui.small_window()
+    ui.page.locator("#collection-export").scroll_into_view_if_needed()
     ui.page.locator("#collection-export").click()
     ui.wait("document.getElementById('export-urls-message').textContent.startsWith('Saved 4 rows')")
+    assert ui.in_view("#review") and ui.in_view("#export-urls-message")
     assert ui.save_to.read_text(encoding="utf-8").splitlines()[0] == "author_website_url,source_url,source_award"
     ui.save_to = ui.tmp / "again.csv"
     ui.page.click("#export-urls")

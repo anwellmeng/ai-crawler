@@ -1912,7 +1912,7 @@ async function stopCollection() {
 // A review opened from a card far down the Run tab fills the card at the top:
 // bring it into view and move focus there so it is also announced.
 function showReview() {
-  $("review").closest(".card").scrollIntoView({ block: "start", behavior: "instant" });
+  $("review").closest(".card").scrollIntoView({ block: "start", behavior: "auto" });
   $("review-summary").focus({ preventScroll: true });
 }
 
