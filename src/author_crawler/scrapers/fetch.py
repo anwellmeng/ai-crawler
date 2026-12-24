@@ -18,6 +18,7 @@ import requests
 from crawl4ai import AsyncWebCrawler
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
 
+from .. import browser
 from ..config import CRAWL_PAGE_TIMEOUT
 from ..utils import site
 
@@ -112,6 +113,7 @@ class RequestsFetcher(_PoliteFetcher):
         super().__init__(concurrency, delay, **kwargs)
         self._session = requests.Session()
         self._session.headers["User-Agent"] = USER_AGENT
+        browser.configure_session(self._session)
 
     async def _fetch(self, url: str) -> Page:
         return await asyncio.to_thread(self._get_with_retry, url)
@@ -162,7 +164,7 @@ class BrowserFetcher(_PoliteFetcher):
 
     async def _start(self) -> AsyncWebCrawler:
         if self._crawler is None:
-            crawler = AsyncWebCrawler(config=BrowserConfig(verbose=False))
+            crawler = browser.open_crawler(AsyncWebCrawler, BrowserConfig(verbose=False))
             try:
                 await crawler.start()
             except Exception as exc:  # Playwright's "executable doesn't exist" and friends
