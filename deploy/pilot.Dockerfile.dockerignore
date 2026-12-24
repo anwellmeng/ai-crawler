@@ -1,0 +1,4 @@
+# Used instead of .dockerignore, which leaves tests/ out: this image adds only the checks.
+**
+!tests/container
+**/__pycache__

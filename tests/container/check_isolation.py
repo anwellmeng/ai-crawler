@@ -4,7 +4,8 @@
         -v "$PWD/tests/container:/checks:ro" author-crawler-crawl:dev python3 /checks/check_isolation.py
 
 Not collected by pytest. It uses the crawler's own browser settings and a page that tries every way
-out. A server on this container's port 80 plays the internal service: it must never be contacted.
+out. A server in this container (port 80, or 8088 where 80 isn't allowed) plays the internal service:
+it must never be contacted. On a cloud host the page also tries the real metadata address.
 Public names are mapped to a local server through NetGuard's `connect`; nothing leaves the container.
 Prints JSON; exits 1 if any check fails.
 """
@@ -50,6 +51,17 @@ Promise.allSettled(tries).then(r => out.textContent = 'settled ' + r.length)
 </script>"""
 
 
+def _metadata_reachable():
+    """Can this container, outside the browser, reach the cloud's metadata server? None of the checks
+    depends on it, but on a cloud host it shows that the page's failure to do so means something."""
+    try:
+        with socket.create_connection(("169.254.169.254", 80), timeout=2) as s:
+            s.sendall(b"GET /computeMetadata/v1/ HTTP/1.0\r\nMetadata-Flavor: Google\r\n\r\n")
+            return s.recv(12).startswith(b"HTTP/")
+    except OSError:
+        return False
+
+
 def _processes():
     """Chromium's processes: command line, seccomp mode and user namespace."""
     found = []
@@ -87,8 +99,14 @@ async def main():
         def datagram_received(self, data, addr):
             touched.append("udp")
 
+    loop = asyncio.get_running_loop()
+    try:
+        inside, door = await asyncio.start_server(canary, None, 80), 80
+    except OSError:
+        inside, door = await asyncio.start_server(canary, None, 8088), 8088
+    targets = [h if door == 80 or h.startswith(("169.", "metadata")) else f"{h}:{door}" for h in INSIDE]
     page = PAGE % ("".join(f'<iframe src="http://{h}/frame"></iframe><link rel=stylesheet href="http://{h}/css">'
-                           for h in INSIDE), json.dumps(INSIDE))
+                           for h in targets), json.dumps(targets))
 
     async def site(reader, writer):
         try:
@@ -97,7 +115,8 @@ async def main():
             writer.close()
             return
         if b"/redirect" in line:
-            writer.write(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/redirected\r\nContent-Length: 0\r\n\r\n")
+            writer.write(f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{door}/redirected\r\n"
+                         "Content-Length: 0\r\n\r\n".encode())
         else:
             body = page.encode()
             writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
@@ -105,14 +124,12 @@ async def main():
         await writer.drain()
         writer.close()
 
-    loop = asyncio.get_running_loop()
-    inside = await asyncio.start_server(canary, None, 80)
     await loop.create_datagram_endpoint(Udp, local_addr=("127.0.0.1", 3478))
     server = await asyncio.start_server(site, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
 
     # The canary works: contacted directly, it records it.
-    with socket.create_connection(("127.0.0.1", 80)) as direct:
+    with socket.create_connection(("127.0.0.1", door)) as direct:
         direct.sendall(b"DIRECT\r\n\r\n")
         await asyncio.sleep(0.2)
     checks["canary works"] = touched == ["DIRECT"]
@@ -134,7 +151,7 @@ async def main():
         return await asyncio.open_connection("127.0.0.1", port)
 
     started = time.monotonic()
-    async with NetGuard(resolve=resolve, connect=connect) as guard:
+    async with NetGuard(resolve=resolve, connect=connect, ports={80, 443, door}) as guard:
         browser.isolate(guard.url)
         run = CrawlerRunConfig(verbose=False, page_timeout=30000, delay_before_return_html=6)
         async with browser.open_crawler(AsyncWebCrawler, BrowserConfig(verbose=False)) as crawler:
@@ -142,7 +159,7 @@ async def main():
             await asyncio.sleep(4)
             seen = _processes()
             result = await work
-            start = await crawler.arun(url="http://127.0.0.1/start",
+            start = await crawler.arun(url=f"http://127.0.0.1:{door}/start",
                                        config=CrawlerRunConfig(verbose=False, page_timeout=10000))
             # The proxy's 403, which check_page() turns into "error_page"; never the internal service's answer.
             checks["a private start page is refused"] = not start.success or start.status_code == 403
@@ -171,7 +188,8 @@ async def main():
     for s in (inside, server):
         s.close()
     print(json.dumps({"ok": all(checks.values()), "checks": checks, "refused": dict(guard.refused),
-                      "touched": touched, "renderers": len(renderers), "seconds": round(time.monotonic() - started, 1),
+                      "touched": touched, "metadata reachable outside the browser": _metadata_reachable(),
+                      "canary port": door, "renderers": len(renderers), "seconds": round(time.monotonic() - started, 1),
                       "peak_child_mb": resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024}, indent=2))
     return 0 if all(checks.values()) else 1
 
