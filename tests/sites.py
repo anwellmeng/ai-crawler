@@ -220,6 +220,20 @@ def category_site(per_page: int = 12, shared: int = 0, extra: str = "") -> Site:
     return Site(pages, f"{HOST}/2nd-annual-winners/", authors)
 
 
+def overview_site() -> Site:
+    """category_site whose home page leads only to an overview page, and that to the winners pages.
+
+    The overview page's own links are in its menu too, after others, as real sites have it.
+    """
+    site = category_site()
+    pages = {url: re.sub(r'<nav><ul class="menu">.*?</nav>', "", html, flags=re.S) for url, html in site.pages.items()}
+    pages[f"{HOST}/"] = page("Award", '<h1>The Award</h1><p><a href="/annual-contest/">2nd Annual</a></p>')
+    pages[f"{HOST}/annual-contest/"] = page("2nd Annual Contest", (
+        '<nav class="years"><a href="/1st-annual-winners/">Winners</a> <a href="/contact-us/">Contact</a> <a href="/2nd-annual-winners/">Winners</a></nav>'
+        '<h1>2nd Annual Contest</h1><p><a href="/2nd-annual-winners/">Winners</a> <a href="/rules-guidelines/">Rules</a></p>'))
+    return Site(pages, f"{HOST}/", site.authors)
+
+
 # ── (f) two outside links per page, nothing to tell them apart ───────────────
 
 def ambiguous_site(books: int = 6) -> Site:

@@ -18,7 +18,7 @@ from author_crawler.scrapers import discover as dsc
 from author_crawler.scrapers import discover_llm
 from tests import sites
 from tests.fakes import FakeFetcher, create_of, fake_anthropic, status_error
-from tests.unit.test_discover_llm import label_authors
+from tests.unit.test_discover_llm import choose_link, label_authors
 
 PAGED = sites.paged_site()
 BYLINE = sites.byline_site()
@@ -112,6 +112,63 @@ class Case(unittest.TestCase):
     def saved_files(self):
         folder = self.tmp / "awards"
         return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+class AskAgainTest(Case):
+    """The page the user chose has no list either: ask again with that page's links."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = sites.overview_site()
+
+    def choose(self, ending):
+        q = self.question()
+        self.assertEqual(q["kind"], "structure")
+        index = next((i for i, l in enumerate(q["links"]) if l["url"].endswith(ending)), None)
+        self.assertIsNotNone(index, [l["url"] for l in q["links"]])
+        self.job.answer(q["id"], {"index": index})
+        wait_for(lambda: (self.job.snapshot()["question"] or {}).get("id") != q["id"], "the question to close")
+        return q
+
+    def test_an_overview_page_leads_to_a_second_question_and_a_recipe(self):
+        self.start()
+        self.choose("/annual-contest/")
+        second = self.choose("/2nd-annual-winners/")
+        self.assertEqual(second["page"], f"{sites.HOST}/annual-contest/")
+        self.assertNotIn(HOME, [l["url"] for l in second["links"]])        # no way back to a page already tried
+        self.assertTrue(second["links"][0]["url"].endswith("/2nd-annual-winners/"))   # the page's own links first
+        snap = self.finish()
+        self.assertTrue(snap["result"]["recipe_ready"], snap["result"]["unsettled"])
+        self.assertEqual(snap["result"]["unsettled"], [])
+        self.assertEqual(self.claude_calls(), 0)
+
+    def test_none_of_these_ends_it(self):
+        self.start()
+        self.choose("/annual-contest/")
+        q = self.question()
+        self.job.answer(q["id"], {"index": -1})
+        snap = self.finish()
+        self.assertFalse(snap["result"]["recipe_ready"])
+        self.assertTrue(snap["result"]["unsettled"])
+
+    def test_at_most_three_questions(self):
+        pages = {f"{sites.HOST}/s{n}/": sites.page(f"S{n}", f'<h1>S{n}</h1><p><a href="/s{max(n - 1, 0)}/">Back</a> <a href="/s{n + 1}/">On to {n + 1}</a></p>') for n in range(8)}
+        self.site = sites.Site(pages, f"{sites.HOST}/s0/")
+        self.start()
+        for n in (1, 2, 3):
+            q = self.choose(f"/s{n}/")
+            self.assertNotIn(f"{sites.HOST}/s{n - 2}/", [l["url"] for l in q["links"]])   # already tried
+        self.assertFalse(self.finish()["result"]["recipe_ready"])
+
+    def test_claude_is_asked_for_the_list_only_once(self):
+        with self.fake_client(fake_anthropic(side_effect=counted(choose_link("2nd Annual")))):
+            self.start(claude=True)
+            first = self.choose("/annual-contest/")
+            second = self.choose("/2nd-annual-winners/")
+            self.assertTrue(self.finish()["result"]["recipe_ready"])
+        self.assertIsNotNone(first["proposal"])
+        self.assertIsNone(second["proposal"])
+        self.assertEqual(self.claude_calls(), 1)
 
 
 class WhoAnsweredTest(Case):

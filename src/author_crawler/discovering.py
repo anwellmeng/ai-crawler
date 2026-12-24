@@ -94,6 +94,7 @@ class WindowAsker:
 
     model = "you"
     answerer = "you"       # discover.py's messages name who answered
+    structure_questions = 3   # the user may pick an overview page that has no list itself
 
     def __init__(self, owner: "Discoverer", loop: asyncio.AbstractEventLoop) -> None:
         self.owner = owner
@@ -145,6 +146,8 @@ class ChainAsker:
         self.down = False
         self.model = claude.model if claude is not None else window.model
         self.answerer = "you"   # Claude only proposes; the user's answer is what discovery gets
+        self.structure_questions = WindowAsker.structure_questions
+        self._claude_structure = 0   # Claude is asked the structure question at most once
 
     async def _claude(self, ask):
         """(answer, note): the answer only when Claude gave a usable one."""
@@ -168,6 +171,9 @@ class ChainAsker:
         return await self.window.author_links(unsettled, proposal, note)
 
     async def listing_link(self, unsettled):
+        if self._claude_structure:
+            return await self.window.listing_link(unsettled, None, "")
+        self._claude_structure += 1
         answer, _ = await self._claude(lambda: self.claude.listing_link(unsettled))
         proposal, note = None, ""
         if answer is not None:

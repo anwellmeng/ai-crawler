@@ -129,6 +129,14 @@ class RelabelOneTest(unittest.TestCase):
         self.assertIn("doesn't fit your other choices", rel.conflicts[0]["problem"])
         self.assertEqual(rel.reason, "No rule fits all your choices.")
 
+    def test_two_misfits_name_no_page_and_the_reason_promises_none(self):
+        pages = book_site(mixed_from=6)
+        result, _, _ = do_relabel(pages, labels_for(0, 1, 2, 3, none=(4, 5)))
+        self.assertIsNone(result.recipe)
+        self.assertEqual(result.conflicts, [])
+        self.assertNotIn("below", result.reason)
+        self.assertIn("Undo some of your corrections", result.reason)
+
     def test_fewer_than_two_positive_pages_stop_with_a_reason(self):
         rel, _, _ = do_relabel(book_site(), labels_for(0, none=(1, 2)))
         self.assertIsNone(rel.recipe)

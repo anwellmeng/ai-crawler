@@ -1049,6 +1049,8 @@ class _Discoverer:
         self.llm_error = ""
         self.restarted = False
         self.start_url = url
+        self.structure_asked = 0                    # structure questions put to the asker in this run
+        self._visited: set[str] = set()             # page keys of the start pages used so far
         self._root: tuple[Unsettled, PageInfo] | None = None   # the start page's structure question, if it ended there
         self.name = name
         self.max_samples = max(max_samples, 3)
@@ -1097,17 +1099,22 @@ class _Discoverer:
 
     async def _run(self) -> Discovery:
         result = await self._attempt()
-        root, self._root = self._root, None
-        if result.recipe is not None or root is None or self.asker is None or self.restarted:
-            return result
-        target = await self._ask_structure(*root)
-        if target is None:
-            return result
-        # Claude named the page that holds the list: start again from there, once.
-        self.unsettled.remove(root[0])
-        self.restarted = True
-        self.start_url, self.url, self.notes = self.url, target, []
-        return await self._attempt()
+        limit = max(1, getattr(self.asker, "structure_questions", 1))
+        self._visited = {page_key(self.url)}
+        while True:
+            root, self._root = self._root, None
+            if result.recipe is not None or root is None or self.asker is None or self.structure_asked >= limit:
+                return result
+            target = await self._ask_structure(*root)
+            if target is None:
+                return result
+            # The chosen page may hold the list: start again from there. When it is an overview page
+            # that has no list either, its own structure question is asked next (up to `limit`).
+            self.unsettled.remove(root[0])
+            self.restarted = True
+            self._visited.add(page_key(target))
+            self.url, self.notes = target, []
+            result = await self._attempt()
 
     async def _attempt(self) -> Discovery:
         info = await self._start()
@@ -1534,16 +1541,31 @@ class _Discoverer:
         return _Plan([], {"per_page": "one", "rule": rule}, [finding], ("items",))
 
     async def _ask_structure(self, unsettled: Unsettled, info: PageInfo) -> str | None:
-        """The start page holds no list the DOM can see. Ask Claude which of its internal links leads to one (once per run).
-        Returns the URL to start again from, or None."""
-        if "structure" in self.asked:
+        """The start page holds no list the DOM can see. Ask which of its internal links leads to one.
+        Claude is asked once per run; the user (WindowAsker.structure_questions) up to 3 times, each time on
+        the page the last answer led to, never offering a start page already used. Returns the URL to start
+        again from, or None."""
+        if "structure" in self.asked and getattr(self.asker, "structure_questions", 1) <= 1:
             return None
         self.asked.add("structure")
         links: dict[str, Link] = {}
         for l in info.links:
-            if l.internal and l.key != info.key and (l.key not in links or (not links[l.key].text and l.text)):
+            if l.internal and l.key != info.key and l.key not in self._visited and (l.key not in links or (not links[l.key].text and l.text)):
                 links[l.key] = l
-        shown = list(links.values())[:ASK_MAX_STRUCTURE_LINKS]
+        offered = list(links.values())
+        if self.structure_asked:
+            # An overview page: its own links are what is new, though they often repeat in the menu.
+            # A link is the page's own if ANY occurrence is outside a chrome region; those come first,
+            # in the order of that occurrence, shown as that occurrence.
+            own: dict[str, Link] = {}
+            for l in info.links:
+                if l.internal and l.key in links and not l.in_chrome_region and (l.key not in own or (not own[l.key].text and l.text)):
+                    own[l.key] = l
+            offered = list(own.values()) + [l for l in offered if l.key not in own]
+        shown = offered[:ASK_MAX_STRUCTURE_LINKS]
+        if not shown:
+            return None
+        self.structure_asked += 1
         asked = replace(unsettled, candidates=[{
             "kind": "links", "page": info.url, "title": info.title,
             "links": [{"url": l.url, "text": l.text, "in_chrome_region": l.in_chrome_region} for l in shown]}])
@@ -1559,7 +1581,7 @@ class _Discoverer:
             return None
         target = answer.url
         try:
-            valid = on_site(target, self.award) and page_key(target) != info.key and any(l.url == target for l in shown)
+            valid = on_site(target, self.award) and page_key(target) != info.key and page_key(target) not in self._visited and any(l.url == target for l in shown)
         except ValueError:
             valid = False
         if not valid:
@@ -1879,7 +1901,7 @@ async def _relabel_one(recipe, labels, fetchers, sample, progress) -> Relabel:
             if sum(bool(c) for c in rest_c) >= 2 and derive_extract(rest_i, rest_c, chrome_urls, award, multi=multi, labelled=True):
                 conflicts.append({"page": loaded[k][0], "problem": "Your choice on this page doesn't fit your other choices."})
         reason = ("No rule fits all your choices."
-                  if conflicts else "No rule picks exactly the links you chose; check the pages below or discard.")
+                  if conflicts else "No rule picks exactly the links you chose, and no single page stands out as the odd one. Undo some of your corrections and check again, or discard.")
         return _stopped(reason, conflicts=conflicts, unchecked=unchecked)
     rule, confidence, evidence = found
     try:
