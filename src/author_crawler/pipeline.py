@@ -342,6 +342,9 @@ def _resolve_recipe(name: str) -> Path:
     return RECIPES_DIR / f"{name}.json"
 
 
+RESERVED_RECIPE = "'library' is reserved: recipes/library.json is the list of built-in awards."
+
+
 def cmd_scrape(args: argparse.Namespace) -> int:
     """Run a recipe and write (or, with --sample, print) its author URLs."""
     from .scrapers import engine
@@ -351,8 +354,12 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     if (args.start_year is None) != (args.end_year is None):
         print("scrape: --start-year and --end-year go together")
         return 1
+    path = _resolve_recipe(args.recipe)
+    if args.recipe == "library" or path.resolve() == (RECIPES_DIR / "library.json").resolve():
+        print(f"scrape: {RESERVED_RECIPE}")
+        return 1
     try:
-        recipe = load_recipe(_resolve_recipe(args.recipe))
+        recipe = load_recipe(path)
         if args.input and not recipe.seeds.input:
             raise engine.EngineError(f"recipe '{recipe.name}' does not read a file: drop --input")
         input_urls = engine.read_input_urls(args.input) if args.input else None
@@ -433,6 +440,9 @@ def cmd_discover(args: argparse.Namespace) -> int:
         return 1
     name = args.name or dsc.derive_name(args.url)
     target = Path(args.output) if args.output else RECIPES_DIR / f"{name}.json"
+    if name == "library" or target.resolve() == (RECIPES_DIR / "library.json").resolve():
+        print(f"discover: {RESERVED_RECIPE}")
+        return 1
     if not args.report_only and target.exists() and not args.force:
         print(f"discover: {target} already exists; use --force to overwrite it, --output to write elsewhere, or --report-only")
         return 1

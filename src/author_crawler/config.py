@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 # Paths 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -14,6 +15,15 @@ INPUTS_DIR = DATA_DIR / "inputs"
 OUTPUTS_DIR = DATA_DIR / "outputs"
 LOGS_DIR = _BASE / "logs"
 RECIPES_DIR = PROJECT_ROOT / "recipes"  # scraper recipes (committed), run by `scrape`
+
+
+def bundled_recipes_dir() -> Path:
+    """The recipes that ship with the code: the repo's `recipes/`, or in the built app the
+    copy PyInstaller put at author_crawler/recipes. A function so a test can fake a built app."""
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "author_crawler" / "recipes"
+    return RECIPES_DIR
+
 
 AUTHORS_CSV = INPUTS_DIR / "authors.csv"
 DO_NOT_EMAIL = INPUTS_DIR / "do_not_email.csv"  # export also reads a .txt of this name
@@ -91,4 +101,11 @@ LLM_TOKEN_LIMIT = 60_000   # tiktoken tokens. Truncation cuts the bottom, where 
 
 # Scraper discovery (stage 3): Claude labels links where the DOM cannot decide; at most 2 calls per `discover` run
 DISCOVER_LLM_MODEL  = "claude-sonnet-5-5" # a few calls per award site; the user's choice (Dec 2026), cheaper than Opus 5.5
+# List prices of DISCOVER_LLM_MODEL (checked December 2026). They only feed the cost shown for adding an
+# award: discovery's own Claude cost, kept apart from analysis cost.
+DISCOVER_LLM_PRICE_INPUT  = 2.00   # US dollars per million input tokens
+DISCOVER_LLM_PRICE_OUTPUT = 10.00  # US dollars per million output tokens; thinking counts as output
+DISCOVER_QUESTIONS = 2             # discovery asks Claude at most one "extract" and one "structure" question
+DISCOVER_ESTIMATE_INPUT_TOKENS = 20_000    # a fixed guess per question, for the cost shown before starting
+DISCOVER_ESTIMATE_OUTPUT_TOKENS = 4_000
 DISCOVER_LLM_EFFORT = "high"              # always adaptive thinking on this model; effort is the only dial

@@ -114,7 +114,7 @@ class TestEvidence(Base):
     def test_site_facts_are_carried(self):
         run = make_run([{"url": A}])
         site = self.site(eligibility.load(run), A)
-        self.assertRegex(site["checked_on"], r"^2026-03-0[45]$")  # the local date of 05:06 UTC
+        self.assertRegex(site["checked_on"], r"^2026-03-0[345]$")  # the local date of 05:06 UTC
         self.assertEqual((site["refresh_error"], site["refreshing"]), (None, False))
 
 
@@ -130,7 +130,7 @@ class TestCountsAndSelection(Base):
         self.listed("listed@b.test")
         db.init_db()
         with db.get_conn() as conn:
-            conn.execute("INSERT INTO exported VALUES ('old@c.test', 1, '2026-01-02 03:04:05')")
+            conn.execute("INSERT INTO exported VALUES ('old@c.test', 1, '2026-01-02 12:00:00')")
             conn.execute("INSERT INTO run_exclusions (run_id, address) VALUES (?, 'skip@c.test')", (self.run,))
 
     def test_counts_never_count_an_address_twice(self):
@@ -157,7 +157,7 @@ class TestCountsAndSelection(Base):
 
     def test_an_address_both_excluded_and_previously_exported_counts_once(self):
         with db.get_conn() as conn:
-            conn.execute("INSERT INTO exported VALUES ('skip@c.test', 1, '2026-01-02 03:04:05')")
+            conn.execute("INSERT INTO exported VALUES ('skip@c.test', 1, '2026-01-02 12:00:00')")
         r = eligibility.load(self.run).counts["recipients"]
         self.assertEqual((r["excluded"], r["previously_exported"], r["selected"]), (1, 1, 3))
 

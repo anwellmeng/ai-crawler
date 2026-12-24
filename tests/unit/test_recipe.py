@@ -93,7 +93,7 @@ class TestLoad(unittest.TestCase):
         self.assertEqual(load_recipe(_recipe(discovery={"zzz": [1, 2]})).discovery, {"zzz": [1, 2]})
 
     def test_all_shipped_recipes_load(self):
-        files = sorted(RECIPES_DIR.glob("*.json"))
+        files = sorted(p for p in RECIPES_DIR.glob("*.json") if p.name != "library.json")  # library.json is the award manifest
         self.assertEqual(
             [f.stem for f in files],
             ["bookfest", "ibpa", "indie_excellence", "mca_store", "naiwe", "pageturner"],

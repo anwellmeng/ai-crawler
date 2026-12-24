@@ -602,6 +602,85 @@ class TestPageModel(unittest.TestCase):
         self.assertTrue(all(l.internal for l in info.links))
 
 
+class FakeAsker:
+    """Records what it is asked; picks the first link whose URL holds `target` for the structure question."""
+    model = "fake"
+
+    def __init__(self, target="2nd-annual-winners"):
+        self.target, self.asked = target, []
+
+    async def author_links(self, unsettled):
+        self.asked.append("extract")
+        return dsc.ExtractAnswer(None, "", "no labels")
+
+    async def listing_link(self, unsettled):
+        self.asked.append("structure")
+        links = next(c for c in unsettled.candidates if c.get("kind") == "links")["links"]
+        index = next(i for i, l in enumerate(links) if self.target in l["url"])
+        return dsc.StructureAnswer(links[index]["url"], index, "")
+
+
+class TestEntriesWithTheirOwnClasses(SiteCase):
+    def test_entries_that_differ_only_by_class_are_one_list(self):
+        site = sites.category_site()
+        result = discover(site)
+        self.assertExact(site, result)
+        self.assertEqual(result.recipe["extract"]["per_page"], "many")
+
+    def test_a_few_entries_sharing_a_category_do_not_become_the_list(self):
+        site = sites.category_site(shared=4)      # 4 of 12 would be a clear list of their own
+        self.assertExact(site, discover(site))
+
+    def test_two_categories_of_the_same_size_do_not_hide_the_list(self):
+        html = "".join(sites.entry_card(sites.author_site(i), "ab"[i % 2]) for i in range(8))
+        group = dsc.best_outside_group(info_of(sites.page("x", html)))
+        self.assertIsNotNone(group)
+        self.assertEqual(len(group.sites), 8)
+
+    def test_a_sponsor_entry_is_never_collected(self):
+        extra = sites.entry_card("https://house-sponsor.test/", "sponsor")
+        site = sites.category_site(extra=extra)
+        result = discover(site)
+        if result.recipe is not None:             # guessing nothing is fine; taking the sponsor is not
+            rows = {a for a, _ in full_run(result.recipe, site.pages).rows}
+            self.assertNotIn("https://house-sponsor.test/", rows)
+        group = dsc.best_outside_group(info_of(site.pages[site.start]))
+        self.assertNotIn("house-sponsor.test", group.sites if group else set())
+
+    def test_an_exact_list_keeps_its_group(self):
+        site = sites.one_layer_site()
+        group = dsc.best_outside_group(info_of(site.pages[site.start]))
+        self.assertEqual(group.signature, "main > div.grid > div.card > a")
+        self.assertEqual(len(group.sites), 12)
+
+    def test_a_menu_of_mixed_pages_asks_for_the_list_not_for_a_link_per_page(self):
+        site = sites.category_site()
+        site.start = f"{HOST}/"
+        asker = FakeAsker()
+        result = discover(site, ask=asker)
+        self.assertEqual(asker.asked, ["structure"])
+        self.assertExact(site, result)
+
+    def test_book_pages_with_several_outside_links_still_ask_per_page(self):
+        site = sites.byline_site()
+        asker = FakeAsker()
+        discover(site, ask=asker)
+        self.assertEqual(asker.asked, ["extract"])
+
+    def test_book_pages_with_a_block_of_outside_links_still_ask_per_page(self):
+        site = sites.byline_site()
+        for i in range(6):
+            url = f"{HOST}/book/{sites.NAMES[i]}/"
+            block = '<ul class="more">' + "".join(f'<li class="m"><a href="https://b{i}-{n}.test/">Read</a></li>' for n in range(6)) + "</ul>"
+            site.pages[url] = site.pages[url].replace("</main>", block + "</main>")
+        for i in range(0, 6, 2):                  # not on most pages, or the block itself is the list
+            url = f"{HOST}/book/{sites.NAMES[i]}/"
+            site.pages[url] = re.sub(r'<ul class="more">.*?</ul>', "", site.pages[url])
+        asker = FakeAsker()
+        discover(site, ask=asker)
+        self.assertEqual(asker.asked, ["extract"])
+
+
 class TestShapes(unittest.TestCase):
     def test_url_template(self):
         self.assertEqual(url_template("https://a.test/book/jane-doe-2/"), "/book/*")

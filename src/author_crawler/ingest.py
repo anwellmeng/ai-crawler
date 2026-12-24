@@ -54,6 +54,8 @@ class PlannedSite:
     # without repeats. source_url is "" when the row has none. The first pair is
     # the one the `authors` row records.
     sources: list[tuple[str, str]] = field(default_factory=list)
+    # A collection's associations: (award_id, edition_key, source_url), in collection order. Empty for a file.
+    awards: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -236,6 +238,72 @@ def read_list(csv_path: Path | str | None = None) -> ListPlan:
     return plan
 
 
+MAX_FILE_NAME = 120
+
+
+def plan_from_collections(collection_ids) -> ListPlan:
+    """The list a review and a run take from collected editions of one or several awards: one site per
+    `page_key`, in the order of the ids given, each with every page it was found on and the (award, edition,
+    page) behind it. Only complete and partial collections that are not samples can be planned: anything else
+    raises ListError with a sentence fit to show. Reads the database; writes nothing."""
+    from . import awards   # not at the top: ingest is imported by the CLI before anything else
+
+    ids = list(dict.fromkeys(int(i) for i in collection_ids))
+    if not ids:
+        raise ListError("Choose at least one collected edition.")
+    with get_conn() as conn:
+        rows = {}
+        for cid in ids:
+            row = conn.execute("SELECT * FROM collections WHERE id = ?", (cid,)).fetchone()
+            if row is None:
+                raise ListError("That collection no longer exists.")
+            rows[cid] = row
+        for row in rows.values():
+            if row["sample"]:
+                raise ListError("A sample is only for looking at; collect the edition to review it.")
+            if row["state"] not in ("complete", "partial"):
+                raise ListError(f"An edition that is {row['state']} has no list to review.")
+        pairs = {cid: [(r["url"], r["source_url"]) for r in conn.execute(
+            "SELECT url, source_url FROM collection_sites WHERE collection_id = ? ORDER BY position", (cid,))]
+            for cid in ids}
+    library = {a.id: a for a in awards.library().awards}
+    parts: dict[str, list[str]] = {}      # award id -> edition labels, in the order given
+    for cid in ids:
+        award_id, edition = rows[cid]["award_id"], rows[cid]["edition_key"]
+        found = library.get(award_id)
+        label = next((e.label for e in found.editions if e.key == edition), edition) if found else edition
+        if label not in parts.setdefault(award_id, []):
+            parts[award_id].append(label)
+    text = " + ".join(f"{library[a].name if a in library else a}: {', '.join(labels)}" for a, labels in parts.items())
+    plan = ListPlan(file_name=text if len(text) <= MAX_FILE_NAME else text[:MAX_FILE_NAME - 1] + "\u2026")
+    by_key: dict[str, PlannedSite] = {}
+    blocked: set[str] = set()
+    for cid in ids:
+        award_id, edition = rows[cid]["award_id"], rows[cid]["edition_key"]
+        for raw, source_url in pairs[cid]:
+            if is_blocked_url(raw):
+                blocked.add(page_key(raw))
+                continue
+            url = clean_url(raw)
+            key = page_key(url)
+            planned = by_key.get(key)
+            if planned is None:
+                planned = by_key[key] = PlannedSite(url, key)
+                plan.sites.append(planned)
+            else:
+                plan.repeated += 1
+            pair = (source_url, site(source_url) if source_url else award_id)
+            if pair not in planned.sources:
+                planned.sources.append(pair)
+            link = (award_id, edition, source_url)
+            if link not in planned.awards:
+                planned.awards.append(link)
+    plan.blocked = len(blocked)
+    if not plan.sites:
+        raise ListError("These collections hold no usable website.")
+    return plan
+
+
 def stored_urls(conn, keys) -> dict[str, str]:
     """page_key -> the stored URL (the oldest row with that key), for the keys
     asked about. The one way a list's sites are matched to stored rows."""
@@ -290,11 +358,17 @@ def _store(plan: ListPlan, run_id: int | None = None) -> tuple[int, int, int]:
             if run_id is not None:
                 conn.execute("INSERT OR IGNORE INTO run_sites (run_id, url, position) VALUES (?, ?, ?)",
                              (run_id, url, position))
+                if planned.awards:   # a collection: one row per (source, award, edition)
+                    host = dict(planned.sources)
+                    rows = [(run_id, url, src, host.get(src, ""), award_id, edition, i)
+                            for i, (award_id, edition, src) in enumerate(planned.awards)]
+                else:
+                    rows = [(run_id, url, src, award_name, "", "", i)
+                            for i, (src, award_name) in enumerate(planned.sources)]
                 conn.executemany(
-                    """INSERT OR IGNORE INTO run_sources (run_id, url, source_url, source_award, position)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    [(run_id, url, src, award_name, i) for i, (src, award_name) in enumerate(planned.sources)],
-                )
+                    """INSERT OR IGNORE INTO run_sources
+                       (run_id, url, source_url, source_award, award_id, edition, position)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""", rows)
     return batch_id, inserted, existing
 
 

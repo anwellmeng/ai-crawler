@@ -60,6 +60,22 @@ class TestDiscoverCommand(DiscoverCliCase):
                          ("x", "p.json", True, True, 3, True, True))
         self.assertEqual(pipeline._build_parser().parse_args(["discover", "https://x.test/"]).samples, 5)
 
+    def test_library_is_reserved_even_with_force_and_even_as_a_derived_name(self):
+        self.recipes.mkdir()
+        manifest = self.recipes / "library.json"
+        manifest.write_text("MANIFEST", encoding="utf-8")
+        for argv in (["--name", "library"], ["--name", "library", "--force"],
+                     ["--output", str(manifest), "--force"]):
+            code, out = self.main(SITE.start, *argv)
+            self.assertEqual(code, 1, out)
+            self.assertIn("'library' is reserved: recipes/library.json is the list of built-in awards.", out)
+        with patch.object(dsc, "derive_name", return_value="library"):
+            code, out = self.main(SITE.start, "--force")
+        self.assertEqual((code, manifest.read_text(encoding="utf-8")), (1, "MANIFEST"))
+        self.assertIn("'library' is reserved: recipes/library.json is the list of built-in awards.", out)
+        code, out = self.main(SITE.start, "--name", "library", "--output", str(self.tmp / "elsewhere.json"))
+        self.assertEqual(code, 1)   # the name itself is reserved too
+
     def test_writes_the_recipe_and_says_how_to_run_it(self):
         code, out = self.main(SITE.start)
         self.assertEqual(code, 0, out)

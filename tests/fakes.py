@@ -15,13 +15,16 @@ def reply(emails=(), links=(), page_status="ok", contact_page_url=""):
     })
 
 
-def message(text, stop_reason="end_turn", category=None):
+def message(text, stop_reason="end_turn", category=None, usage=None):
     """A Message whose text comes after a thinking block, as Haiku sends it."""
     content = [SimpleNamespace(type="thinking", thinking="")]
     if text is not None:
         content.append(SimpleNamespace(type="text", text=text))
     details = SimpleNamespace(category=category) if category else None
-    return SimpleNamespace(content=content, stop_reason=stop_reason, stop_details=details)
+    reply = SimpleNamespace(content=content, stop_reason=stop_reason, stop_details=details)
+    if usage:   # (input_tokens, output_tokens)
+        reply.usage = SimpleNamespace(input_tokens=usage[0], output_tokens=usage[1])
+    return reply
 
 
 def fake_anthropic(text="{}", raises=None, message_=None, side_effect=None):

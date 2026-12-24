@@ -23,7 +23,7 @@ python3 -m author_crawler discover URL --report-only
 
 Nothing is written. Read the report: each finding (fetcher, pagination, layers, the extract rule) with its evidence and confidence, the `Unsettled` questions, and the sample rows. Summarize it for the user in 3–5 bullets, and check that the sample rows are real author sites (not publishers, shops or the award's own pages). A wrong URL is worse than a missed one.
 
-- **Recipe proposed, rows look right**: write it with `python3 -m author_crawler discover URL --name NAME` (add `--force` to overwrite). It lands in `recipes/NAME.json`.
+- **Recipe proposed, rows look right**: write it with `python3 -m author_crawler discover URL --name NAME` (add `--force` to overwrite). It lands in `recipes/NAME.json`. Then add an entry for NAME to `recipes/library.json` (its display name, and for a recipe whose seeds are `urls`, its editions), so the desktop app's Award Library shows it properly; a test requires every recipe to have one. `library` is a reserved name.
 - **Unsettled** (the page cannot tell which link is the author's, or where the winners list is): with `ANTHROPIC_API_KEY` set, discovery asks Claude to label a few sample links and checks the derived rule itself. Without a key, or if still unsettled, no recipe is written. Set the key, or write/edit the recipe by hand (see below). Never pick a link by position to get a recipe out.
 - Low-confidence findings, a multi-variable seed template (e.g. year and season), or a wrong year range: edit the JSON.
 

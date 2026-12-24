@@ -171,8 +171,8 @@ class TestHistory(ApiBase):
 
     def test_legacy_rows_from_another_batch_and_the_runs_own_are_previously_exported(self):
         with db.get_conn() as conn:
-            conn.execute("INSERT INTO exported VALUES ('jane@a.test', 2, '2026-01-02 03:04:05')")  # another batch
-            conn.execute("INSERT INTO exported VALUES ('agent@b.test', 5, '2026-02-03 04:05:06')")  # the run's own
+            conn.execute("INSERT INTO exported VALUES ('jane@a.test', 2, '2026-01-02 12:00:00')")  # another batch
+            conn.execute("INSERT INTO exported VALUES ('agent@b.test', 5, '2026-02-03 12:00:00')")  # the run's own
         review = self.api.review(self.run_id)
         for person in review["recipients"]:
             self.assertTrue(person["previously_exported"]["legacy"])

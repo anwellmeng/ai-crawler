@@ -63,6 +63,9 @@ def test_rejected_key_ends_the_run_and_can_be_fixed(ui):
     assert "did not accept the API key" in text(ui, "#current-problem")
     title = text(ui, "#current-title")
     assert "Did not finish" in title and "Running" not in title
+    # The error shows while the run's thread is still finishing, so the page polls until the thread is gone;
+    # Start comes back only after that last poll. Then polling must stop for good.
+    ui.wait("!document.getElementById('start').disabled")
     assert ui.stays_quiet("get_status")
     ui.wait("document.querySelectorAll('#runs > li').length === 1")
     assert "did not accept the API key" in text(ui, "#runs")
@@ -364,3 +367,14 @@ def test_results_show_the_effective_status_after_a_list_change(ui):
     ui.wait("document.querySelector('#table tbody').textContent.includes('Do not email') "
             "&& !document.querySelector('#table tbody').textContent.includes('Ready to email')")
     assert "Ready to email" not in text(ui, "#table tbody")
+
+
+def test_start_shows_the_progress_card_in_the_window(ui):
+    page = ui.page
+    page.wait_for_selector("#setup", state="hidden")
+    ui.small_window()
+    ui.choose_list()
+    ui.wait("!document.getElementById('start').disabled")
+    page.click("#start")
+    page.wait_for_selector("#current", state="visible")
+    assert ui.in_view("#current")

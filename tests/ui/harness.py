@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from author_crawler import analyze, crawl, db, keychain, pipeline, runner, runstate, suppress, window_api
+from author_crawler import analyze, awards, crawl, db, keychain, pipeline, runner, runstate, suppress, window_api
 
 UI_INDEX = Path(window_api.__file__).parent / "ui" / "index.html"
 CHROMIUM_FALLBACK = "/opt/pw-browsers/chromium"
@@ -75,6 +75,7 @@ class Harness:
         self.list_path.write_text("url\nhttps://a.example.com\n")
         self.dialogs: list[str] = []
         self.save_to: Path | None = None  # what the save dialog answers
+        self.award_file: Path | None = None  # what the open dialog for an award file answers
         self._stack = ExitStack()
 
     # ── Fakes ──
@@ -145,6 +146,7 @@ class Harness:
                       patch.object(keychain, "_applied", False),
                       patch.object(db, "DB_PATH", self.tmp / "data" / "x.db"),
                       patch.object(runner, "OUTPUTS_DIR", self.tmp / "outputs"),
+                      patch.object(awards, "local_dir", lambda: self.tmp / "awards"),
                       patch.object(suppress, "DO_NOT_EMAIL", self.tmp / "do_not_email.csv"),
                       patch.object(pipeline, "_configure_logging", lambda: None),
                       patch.object(analyze, "check_llm", self._check_llm),
@@ -153,6 +155,7 @@ class Harness:
                 self._stack.enter_context(p)
             os.environ.pop(keychain.ENV_VAR, None)
             self.api = window_api.Api(pick_file=lambda: str(self.list_path),
+                                      pick_award=lambda: str(self.award_file) if self.award_file else None,
                                       pick_save=lambda name: str(self.save_to) if self.save_to else None,
                                       install=self._install,
                                       awake=_no_sleep_guard)
@@ -176,6 +179,17 @@ class Harness:
 
     def wait(self, expression: str, timeout: float = 8000):
         self.page.wait_for_function(expression, timeout=timeout)
+
+    def in_view(self, selector: str) -> bool:
+        """The element is inside the window's visible area (visible is not enough: it may be scrolled away)."""
+        return self.page.evaluate("""(sel) => {
+            const r = document.querySelector(sel).getBoundingClientRect();
+            return r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight
+                && r.left >= 0 && r.right <= window.innerWidth;
+        }""", selector)
+
+    def small_window(self):
+        self.page.set_viewport_size({"width": 1000, "height": 700})   # the app window's size
 
     def pinned_run(self, sites, **kwargs) -> int:
         """A finished run with its results pinned and its files written, as the real pipeline

@@ -72,6 +72,8 @@ DISCOVER_CONCURRENCY = 3
 DISCOVER_DELAY = 0.25
 GENERIC_SUBDOMAINS = frozenset({"store", "shop", "news", "blog", "awards"})   # no use as a recipe name
 CONTEXT_CHARS = 150      # text around an outside link, for Claude's evidence
+MIN_LIST_PAGE_SITES = 10   # distinct sites in one repeated block that make a sampled page an author LIST, not a book page
+                           # (a detail page may carry 5 or 6 outside links; a list of winners has far more)
 ASK_MAX_PAGES = 5        # sample pages sent to Claude in one question
 ASK_MAX_LINKS = 20       # candidate links per page sent to Claude
 ASK_MAX_STRUCTURE_LINKS = 60   # internal links of the start page sent to Claude
@@ -112,6 +114,7 @@ class Discovery:
     sample: RunResult | None
     llm: list[dict] = field(default_factory=list)   # one entry per question put to Claude (kind, model, answer, outcome)
     llm_error: str = ""                             # Claude could not be asked at all (bad key, no credit, spend limit)
+    pages: list[dict] = field(default_factory=list)  # the sample's extract pages with their candidate links (PR 3.4)
 
 
 class AskAborted(Exception):
@@ -484,10 +487,18 @@ def group_keys(info: PageInfo, template: str) -> set[str]:
 class OutsideGroup:
     signature: str
     links: list[Link]      # distinct URLs
+    merged: bool = False   # built from several groups whose signatures differ only in some ancestor classes
+    shape_key: str = ""    # merged groups: the tag path and direct parent, stable from page to page
+    left_out: tuple[str, ...] = ()   # sponsor-like entries beside this group (same shape, a NON_AUTHOR_WORDS class): never taken
 
     @property
     def sites(self) -> set[str]:
         return {site(l.url) for l in self.links}
+
+    @property
+    def shape(self) -> str:
+        """What two pages' groups are compared by: the signature, or for a merged group its stable shape."""
+        return self.shape_key if self.merged else self.signature
 
 
 def eligible_outside(link: Link, info: PageInfo) -> bool:
@@ -506,14 +517,111 @@ def outside_groups(info: PageInfo, chrome_keys: set[str] | frozenset[str] = froz
     return groups
 
 
-def best_outside_group(info: PageInfo, chrome_keys=frozenset(), min_sites: int = MIN_AUTHOR_SITES) -> OutsideGroup | None:
-    """The group of author links on a listing page, if one stands out (>= min_sites sites, strictly the largest)."""
-    groups = outside_groups(info, chrome_keys)
+def _parts(token: str) -> tuple[str, frozenset[str]]:
+    tag, *classes = token.split(".")      # tokens are tag + ".class" with classes that have no dot (_CLASS_OK)
+    return tag, frozenset(classes)
+
+
+def _merge_cluster(members: list[tuple[OutsideGroup, list[tuple[str, frozenset[str]]]]]):
+    """(merged group or None, groups left out, groups remaining) for exact groups of one cluster.
+
+    The merged token of each ancestor keeps the classes all members share. A member whose dropped classes include
+    a NON_AUTHOR_WORDS word is left out (the others may still merge). If the shared selector would still match a
+    left-out member, or a differing ancestor keeps no class, nothing is merged.
+    """
+    members = list(members)
+    left_out: list = []
+    width = len(members[0][1])
+    while True:
+        shared = [frozenset.intersection(*[parts[i][1] for _, parts in members]) for i in range(width)]
+        bad = [m for m in members if any(_non_author(c) for i in range(width) for c in m[1][i][1] - shared[i])]
+        if not bad:
+            break
+        left_out += bad
+        members = [m for m in members if m not in bad]
+        if len(members) < 2:
+            return None, [g for g, _ in left_out], [g for g, _ in members]
+    out, rest = [g for g, _ in left_out], [g for g, _ in members]
+    for i in range(width):
+        if any(parts[i][1] != shared[i] for _, parts in members) and not shared[i]:
+            return None, out, rest            # a differing ancestor with no class in common: nothing to select by
+    for _, parts in left_out:
+        if all(shared[i] <= parts[i][1] for i in range(width)):
+            return None, out, rest            # the selector would take the left-out entries too
+    tags = [t for t, _ in members[0][1]]
+    signature = " > ".join([t + "".join("." + c for c in sorted(shared[i])) for i, t in enumerate(tags)] + ["a"])
+    shape = " > ".join([*tags[:-1], tags[-1] + "".join("." + c for c in sorted(shared[-1])), "a"])
+    return OutsideGroup(signature, [], merged=True, shape_key=shape), out, rest
+
+
+def _grouped(info: PageInfo, chrome_keys: set[str] | frozenset[str] = frozenset()) -> tuple[list[OutsideGroup], list[OutsideGroup]]:
+    """(exact groups, exact groups with the split-by-entry-class ones merged), each largest first.
+
+    Exact groups whose signatures have the same tag path and the same, classed direct parent are merged into one group
+    with the classes they all share; the rest stay as they are. Entries that look like sponsors are never merged in,
+    and are noted on the group beside them (`left_out`).
+    """
+    exact = outside_groups(info, chrome_keys)
+    clusters: dict[tuple, list] = {}
+    for g in exact:
+        chain = g.links[0].chain[-3:]
+        if not chain:
+            continue
+        parts = [_parts(t) for t in chain]
+        if not parts[-1][1]:
+            continue               # the direct parent must carry a class
+        clusters.setdefault((tuple(t for t, _ in parts), chain[-1]), []).append((g, parts))
+    order = {l.key: i for i, l in enumerate(info.links)}
+    swap: dict[int, OutsideGroup] = {}      # id of an exact group -> the same group with `left_out`
+    absorbed: set[int] = set()
+    out: list[OutsideGroup] = []
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        merged, left, rest = _merge_cluster(members)
+        urls = tuple(l.url for g in left for l in g.links)
+        if merged is None:
+            if urls:
+                swap.update({id(g): replace(g, left_out=urls) for g in rest})
+            continue
+        by_key = {l.key: l for g in rest for l in g.links}
+        merged.links = sorted(by_key.values(), key=lambda l: order.get(l.key, 0))
+        merged.left_out = urls
+        out.append(merged)
+        absorbed |= {id(g) for g in rest}
+    exact = [swap.get(id(g), g) for g in exact]
+    combined = out + [g for g in exact if id(g) not in absorbed]
+    combined.sort(key=lambda g: -len(g.sites))
+    return exact, combined
+
+
+def merged_outside_groups(info: PageInfo, chrome_keys: set[str] | frozenset[str] = frozenset()) -> list[OutsideGroup]:
+    """The outside groups with those split only by per-entry classes (`award_category-aging`) merged, largest first."""
+    return _grouped(info, chrome_keys)[1]
+
+
+def _clear_best(groups: list[OutsideGroup], min_sites: int) -> OutsideGroup | None:
     if not groups or len(groups[0].sites) < min_sites:
         return None
     if len(groups) > 1 and len(groups[1].sites) >= len(groups[0].sites):
         return None
     return groups[0]
+
+
+def best_outside_group(info: PageInfo, chrome_keys=frozenset(), min_sites: int = MIN_AUTHOR_SITES) -> OutsideGroup | None:
+    """The group of author links on a listing page, if one stands out (>= min_sites sites, strictly the largest).
+
+    When the exact groups give no clear best, or the best has fewer than half the sites of the merged group
+    (entries split only by per-entry classes), the merged group is used.
+    """
+    exact, combined = _grouped(info, chrome_keys)
+    best = _clear_best(exact, min_sites)
+    merged = _clear_best(combined, min_sites)
+    if merged is None or not merged.merged:
+        return best
+    if best is not None and len(best.sites) * 2 >= len(merged.sites):
+        return best
+    return merged
 
 
 # ── Pagination ────────────────────────────────────────────────────────────────
@@ -752,13 +860,18 @@ def derive_extract(
     return None
 
 
-def derive_many(pages: list[tuple[PageInfo, set[str]]], group: OutsideGroup, chrome_urls: list[str], award: str) -> tuple[dict, str] | None:
+def derive_many(pages: list[tuple[PageInfo, set[str]]], group: OutsideGroup, chrome_urls: list[str], award: str,
+                keep: set[str] | None = None, reject: set[str] | None = None) -> tuple[dict, str] | None:
     """Rule for a listing page that holds the author links itself (per_page "many").
 
     Selects >= 90% of the group's links and at most 10% other links on every page.
     Order: wraps_img, css, link_text, url; each plain, scoped by the group's
     common ancestor, then with the chrome links excluded.
+
+    With `keep` and/or `reject` (page keys of links the user confirmed or turned down) a rule must also
+    select every `keep` link that is on a page, and none of the `reject` links.
     """
+    keep, reject = keep or set(), reject or set()
     links = group.links
     shared = Counter(normalise_text(l.text) for l in links if normalise_text(l.text) and not _urlish(l.text))
     candidates: list[tuple[dict, str]] = []
@@ -778,6 +891,9 @@ def derive_many(pages: list[tuple[PageInfo, set[str]]], group: OutsideGroup, chr
             for info, keys in pages:
                 selected = {page_key(u) for u in select_links(info.html, info.url, (r,), award, extract=True)}
                 if len(selected & keys) < RULE_COVER * len(keys) or len(selected - keys) > RULE_STRAY * len(selected):
+                    ok = False
+                    break
+                if selected & reject or not (keep & {l.key for l in info.links}) <= selected:
                     ok = False
                     break
             if ok:
@@ -908,6 +1024,18 @@ def _author_worded(link: Link) -> bool:
     return link.label in AUTHOR_LINK_WORDS or normalise_text(link.text) in AUTHOR_LINK_WORDS
 
 
+def page_candidates(info: PageInfo, chrome_keys) -> list[Link]:
+    """The outside links of a page that an author extraction could use: eligible, not site chrome, one per URL,
+    preferring the occurrence worded like an author link. In page order. Not capped."""
+    unique: dict[str, Link] = {}
+    for l in info.links:
+        # one entry per URL: the first occurrence, unless a later one is the one that says "author's website"
+        if eligible_outside(l, info) and l.key not in chrome_keys and (
+                l.key not in unique or (_author_worded(l) and not _author_worded(unique[l.key]))):
+            unique[l.key] = l
+    return list(unique.values())
+
+
 def _link_dict(link: Link) -> dict:
     return {"url": link.url, "text": link.text, "label": link.label, "signature": link.signature, "context": link.context}
 
@@ -921,6 +1049,8 @@ class _Discoverer:
         self.llm_error = ""
         self.restarted = False
         self.start_url = url
+        self.structure_asked = 0                    # structure questions put to the asker in this run
+        self._visited: set[str] = set()             # page keys of the start pages used so far
         self._root: tuple[Unsettled, PageInfo] | None = None   # the start page's structure question, if it ended there
         self.name = name
         self.max_samples = max(max_samples, 3)
@@ -969,17 +1099,22 @@ class _Discoverer:
 
     async def _run(self) -> Discovery:
         result = await self._attempt()
-        root, self._root = self._root, None
-        if result.recipe is not None or root is None or self.asker is None or self.restarted:
-            return result
-        target = await self._ask_structure(*root)
-        if target is None:
-            return result
-        # Claude named the page that holds the list: start again from there, once.
-        self.unsettled.remove(root[0])
-        self.restarted = True
-        self.start_url, self.url, self.notes = self.url, target, []
-        return await self._attempt()
+        limit = max(1, getattr(self.asker, "structure_questions", 1))
+        self._visited = {page_key(self.url)}
+        while True:
+            root, self._root = self._root, None
+            if result.recipe is not None or root is None or self.asker is None or self.structure_asked >= limit:
+                return result
+            target = await self._ask_structure(*root)
+            if target is None:
+                return result
+            # The chosen page may hold the list: start again from there. When it is an overview page
+            # that has no list either, its own structure question is asked next (up to `limit`).
+            self.unsettled.remove(root[0])
+            self.restarted = True
+            self._visited.add(page_key(target))
+            self.url, self.notes = target, []
+            result = await self._attempt()
 
     async def _attempt(self) -> Discovery:
         info = await self._start()
@@ -1031,7 +1166,8 @@ class _Discoverer:
         if self.restarted:
             out["discovery"]["start_url"] = self.start_url
         load_recipe(out)
-        return Discovery(out, self.findings, self.unsettled, result)
+        pages = await sample_pages(out, result, self.cache, self.award)
+        return Discovery(out, self.findings, self.unsettled, result, pages=pages)
 
     def _judge_sample(self, result: RunResult) -> None:
         if not result.rows:
@@ -1147,7 +1283,7 @@ class _Discoverer:
 
         Links also found on other pages of the site (sponsors repeated everywhere) are chrome.
         """
-        groups = outside_groups(info)
+        groups = merged_outside_groups(info)
         if not groups or len(groups[0].sites) < MIN_AUTHOR_SITES:
             return None
         probes = []
@@ -1199,15 +1335,7 @@ class _Discoverer:
         award = self.award
         chrome = sample_chrome(infos)
         chrome_urls = sorted({l.url for i in infos for l in i.links if l.key in chrome and not l.internal})
-        cands = []
-        for i in infos:
-            unique: dict[str, Link] = {}
-            for l in i.links:
-                # one entry per URL: the first occurrence, unless a later one is the one that says "author's website"
-                if eligible_outside(l, i) and l.key not in chrome and (
-                        l.key not in unique or (_author_worded(l) and not _author_worded(unique[l.key]))):
-                    unique[l.key] = l
-            cands.append(list(unique.values()))
+        cands = [page_candidates(i, chrome) for i in infos]
         sites = [{site(l.url) for l in c} for c in cands]
         n_single = sum(len(s) == 1 for s in sites)
         n_multi = sum(len(s) >= 2 for s in sites)
@@ -1231,7 +1359,7 @@ class _Discoverer:
         many_group = None
         if n_multi:
             owned = [best_outside_group(i, chrome, MIN_SAMPLE_AUTHOR_SITES) for i in infos]
-            if sum(o is not None for o in owned) >= need and len({o.signature for o in owned if o}) == 1:
+            if sum(o is not None for o in owned) >= need and len({o.shape for o in owned if o}) == 1:
                 many_group = owned
 
         if detail_ok and listing_t:
@@ -1261,6 +1389,13 @@ class _Discoverer:
             found = derive_extract(infos, cands, chrome_urls, award, multi=True)
             if found is not None:
                 return self._detail_plan(found, infos, n_single, n)
+            lists = [(i, best_outside_group(i, chrome, MIN_LIST_PAGE_SITES)) for i in infos]
+            lists = [(i, o) for i, o in lists if o]
+            if lists:   # a menu of lists and other pages, not book pages: ask which link leads to the list instead
+                i, o = max(lists, key=lambda t: len(t[1].sites))
+                self.notes.append(self._note(g, f"the sampled pages are not all book pages: {i.url} holds a list of "
+                                                f"{len(o.sites)} sites, so the question is which link leads to the list"))
+                return None
             return await self._settle_extract(infos, cands, chrome_urls, single=False)
         self.notes.append(self._note(g, f"{n_with} of {n} sampled pages have an outside link and the pages are not listings"))
         return None
@@ -1281,11 +1416,15 @@ class _Discoverer:
 
     async def _many_plan(self, info, peers, group: OutsideGroup, chrome_urls, depth) -> _Plan | None:
         pages = [(info, {l.key for l in group.links})]
+        left_out = set(group.left_out)
         for p in peers:
             og = best_outside_group(p, {page_key(u) for u in chrome_urls}, MIN_AUTHOR_SITES)
             if og:
                 pages.append((p, {l.key for l in og.links}))
-        found = derive_many(pages, group, chrome_urls, self.award)
+                left_out |= set(og.left_out)
+        # sponsor-like entries beside the list are excluded by address, and no rule may select them
+        chrome_urls = sorted(set(chrome_urls) | left_out)
+        found = derive_many(pages, group, chrome_urls, self.award, reject={page_key(u) for u in left_out} or None)
         if found is None:
             self.notes.append({"kind": "group", "signature": group.signature, "template": "(outside links)", "size": len(group.links),
                                "in_chrome": False, "examples": [l.url for l in group.links[:3]],
@@ -1353,6 +1492,10 @@ class _Discoverer:
         logger.warning("discover: Claude could not be asked: %s", exc)
         self.asked |= {"extract", "structure"}
 
+    def _who(self) -> str:
+        """Who answered the questions: "Claude" (the command line) or "you" (the window)."""
+        return getattr(self.asker, "answerer", "Claude")
+
     async def _settle_extract(self, infos, cands, chrome_urls, *, single: bool) -> _Plan | _Stop:
         """The author link cannot be told from the DOM. Ask Claude to label it on each sampled page (once per run);
         its labels must still yield a rule that selects exactly those links and nothing on pages it labelled none."""
@@ -1381,31 +1524,48 @@ class _Discoverer:
         labelled = [[c[picks[u]]] if picks.get(u, -1) >= 0 else [] for u, c in zip(pages, shown)]
         record = {u: (c[picks[u]].url if picks.get(u, -1) >= 0 else None) for u, c in zip(pages, shown)}
         got = sum(bool(l) for l in labelled)
+        who = self._who()
+        user = who != "Claude"
         if got < max(2, math.ceil(DETAIL_SHARE * len(pages))):
-            self._record("extract", record, f"not used: Claude found the author's link on only {got} of {len(pages)} pages", answer.reason)
+            self._record("extract", record, f"not used: {who} found the author's link on only {got} of {len(pages)} pages", answer.reason)
             return _Stop(unsettled)
         found = derive_extract([infos[k] for k in keep], labelled, chrome_urls, self.award, multi=not single, labelled=True)
         if found is None:
-            self._record("extract", record, "not used: no rule selects exactly the links Claude labelled", answer.reason)
+            self._record("extract", record, f"not used: no rule selects exactly the links {who} labelled", answer.reason)
             return _Stop(unsettled)
         rule, confidence, evidence = found
         self._record("extract", record, f"used: {_describe_rule(rule)}", answer.reason)
         finding = Finding("claude", f"the author link is selected by {_describe_rule(rule)}",
-                          f"Claude labelled the author's link on {got}/{len(pages)} sampled pages ({answer.reason or 'no reason given'}); "
+                          f"{'You' if user else 'Claude'} labelled the author's link on {got}/{len(pages)} sampled pages ({answer.reason or 'no reason given'}); "
                           f"derived and checked here: {evidence}", "low" if confidence == "low" else "medium")
         return _Plan([], {"per_page": "one", "rule": rule}, [finding], ("items",))
 
     async def _ask_structure(self, unsettled: Unsettled, info: PageInfo) -> str | None:
-        """The start page holds no list the DOM can see. Ask Claude which of its internal links leads to one (once per run).
-        Returns the URL to start again from, or None."""
-        if "structure" in self.asked:
+        """The start page holds no list the DOM can see. Ask which of its internal links leads to one.
+        Claude is asked once per run; the user (WindowAsker.structure_questions) up to 3 times, each time on
+        the page the last answer led to, never offering a start page already used. Returns the URL to start
+        again from, or None."""
+        if "structure" in self.asked and getattr(self.asker, "structure_questions", 1) <= 1:
             return None
         self.asked.add("structure")
         links: dict[str, Link] = {}
         for l in info.links:
-            if l.internal and l.key != info.key and (l.key not in links or (not links[l.key].text and l.text)):
+            if l.internal and l.key != info.key and l.key not in self._visited and (l.key not in links or (not links[l.key].text and l.text)):
                 links[l.key] = l
-        shown = list(links.values())[:ASK_MAX_STRUCTURE_LINKS]
+        offered = list(links.values())
+        if self.structure_asked:
+            # An overview page: its own links are what is new, though they often repeat in the menu.
+            # A link is the page's own if ANY occurrence is outside a chrome region; those come first,
+            # in the order of that occurrence, shown as that occurrence.
+            own: dict[str, Link] = {}
+            for l in info.links:
+                if l.internal and l.key in links and not l.in_chrome_region and (l.key not in own or (not own[l.key].text and l.text)):
+                    own[l.key] = l
+            offered = list(own.values()) + [l for l in offered if l.key not in own]
+        shown = offered[:ASK_MAX_STRUCTURE_LINKS]
+        if not shown:
+            return None
+        self.structure_asked += 1
         asked = replace(unsettled, candidates=[{
             "kind": "links", "page": info.url, "title": info.title,
             "links": [{"url": l.url, "text": l.text, "in_chrome_region": l.in_chrome_region} for l in shown]}])
@@ -1416,12 +1576,12 @@ class _Discoverer:
             return None
         record = {"page": info.url, "index": answer.index, "url": answer.url}
         if answer.url is None:
-            outcome = f"no usable answer: {answer.error}" if answer.error else "not used: Claude found no link to a list"
+            outcome = f"no usable answer: {answer.error}" if answer.error else f"not used: {self._who()} found no link to a list"
             self._record("structure", record, outcome, answer.reason, answer.error)
             return None
         target = answer.url
         try:
-            valid = on_site(target, self.award) and page_key(target) != info.key and any(l.url == target for l in shown)
+            valid = on_site(target, self.award) and page_key(target) != info.key and page_key(target) not in self._visited and any(l.url == target for l in shown)
         except ValueError:
             valid = False
         if not valid:
@@ -1429,7 +1589,7 @@ class _Discoverer:
             return None
         self._record("structure", record, f"used: starting again from {target}", answer.reason)
         self.findings.append(Finding("claude", f"start from {target}",
-                                     f"Claude chose this link on {info.url} as the one that leads to the list ({answer.reason or 'no reason given'}); discovery restarts there", "medium"))
+                                     f"{'You' if self._who() != 'Claude' else 'Claude'} chose this link on {info.url} as the one that leads to the list ({answer.reason or 'no reason given'}); discovery restarts there", "medium"))
         return target
 
     # step 8
@@ -1537,3 +1697,257 @@ async def discover(
     if not fetchers:
         raise ValueError("at least one fetcher is needed")
     return await _Discoverer(url, fetchers, name or derive_name(url), max_samples, max_fetches, progress, ask).run()
+
+
+# ── The sample's pages, and corrections as labels (PR 3.4) ────────────────────
+
+MAX_SAMPLE_PAGES = 30       # extract pages kept for the window
+MAX_LABELLED_PAGES = 120    # fetch budget of a correction check
+MAX_EXPLAINED = 20          # labelled pages tried one by one to name the one that doesn't fit
+
+
+def _exclude_keys(recipe: dict) -> set[str]:
+    rules = recipe.get("extract", {}).get("rule")
+    rules = rules if isinstance(rules, list) else [rules or {}]
+    return {page_key(u) for r in rules for u in r.get("exclude_urls", ())}
+
+
+async def sample_pages(recipe: dict, result: RunResult, cache: "CachingFetcher", award: str,
+                       limit: int = MAX_SAMPLE_PAGES) -> list[dict]:
+    """The extract pages a sample visited (row sources, pages with no match, ambiguous pages), each with its
+    candidate links, for the window's corrections. Reads through `cache`: the sample fetched these pages
+    already, so this costs no fetch. `current` is the author link the sample took from a detail page (None when
+    nothing was taken, and for a recipe whose listings hold many author links; those list their rows as links)."""
+    many = recipe.get("extract", {}).get("per_page") == "many"
+    order: list[str] = []
+    taken: dict[str, list[str]] = {}
+    for author, source in result.pairs or result.rows:
+        if source not in taken:
+            order.append(source)
+        taken.setdefault(source, []).append(author)
+    order += [u for u in result.no_match if u not in taken] + [u for u, _ in result.ambiguous if u not in taken]
+    order = list(dict.fromkeys(order))[:limit]
+    infos: dict[str, PageInfo] = {}
+    for url in order:
+        try:
+            infos[url] = parse_page(await cache.fetch(url), award)
+        except (FetchError, BudgetExceeded):
+            continue
+    chrome = sample_chrome(list(infos.values())) | _exclude_keys(recipe)
+    out = []
+    for url, info in infos.items():
+        if many:
+            links = [{"url": a, "text": "", "label": "", "context": ""} for a in taken.get(url, [])[:ASK_MAX_LINKS]]
+            current = None
+        else:
+            shown = page_candidates(info, chrome)[:ASK_MAX_LINKS]
+            current = taken[url][0] if taken.get(url) else None
+            # The link the sample took is always offered (it may be chrome by the sample-wide rule, or past the cap),
+            # built from the page's own link for it, so an unchanged row can always be sent back as a label.
+            if current is not None and not any(l.key == page_key(current) for l in shown):
+                own = next((l for l in info.links if l.key == page_key(current)), None)
+                if own is not None:
+                    shown = [own] + shown[:ASK_MAX_LINKS - 1]
+            links = [{"url": l.url, "text": l.text, "label": l.label, "context": l.context} for l in shown]
+        out.append({"page": url, "title": info.title, "current": current, "links": links})
+    return out
+
+
+@dataclass
+class Relabel:
+    """What `relabel` found. `recipe` is None when the check stopped (`reason` says why)."""
+    recipe: dict | None = None
+    rule: str = ""                  # in plain words
+    confidence: str = ""
+    evidence: str = ""
+    sample: RunResult | None = None
+    conflicts: list[dict] = field(default_factory=list)   # {page, problem}
+    unchecked: list[str] = field(default_factory=list)    # labelled pages that could not be loaded
+    warnings: list[str] = field(default_factory=list)
+    reason: str = ""
+    pages: list[dict] = field(default_factory=list)
+    positives: int = 0              # labelled pages with the author's website
+    negatives: int = 0              # labelled pages with none (or, for a listing, rejected links)
+
+    @property
+    def blocking(self) -> bool:
+        return bool(self.conflicts)
+
+    @property
+    def ready(self) -> bool:
+        return self.recipe is not None and not self.conflicts and bool(self.sample and self.sample.rows)
+
+
+def _stopped(reason: str, **fields) -> Relabel:
+    return Relabel(reason=reason, **fields)
+
+
+def judge_sample(labels: dict[str, str | None], result: RunResult) -> tuple[list[dict], list[str]]:
+    """(blocking conflicts, warnings) of a revised sample against the labels of the detail pages it visited.
+    A positive page without a row for its labelled site, or a None page with a row, is a conflict: the
+    derivation rules it out, so the page changed or the engine saw it differently. A positive link the engine's
+    publisher filter dropped costs one author, never precision: a warning."""
+    rows: dict[str, set[str]] = {}
+    for author, source in result.pairs or result.rows:
+        rows.setdefault(page_key(source), set()).add(page_key(author))
+    visited = set(rows) | {page_key(u) for u in result.no_match} | {page_key(u) for u, _ in result.ambiguous}
+    dropped = {(page_key(page), page_key(link)) for link, page, _ in result.publishers}
+    visited |= {k for k, _ in dropped}
+    visited |= {page_key(u) for u, _ in result.failed}
+    conflicts, warnings = [], []
+    for page, author in labels.items():
+        key = page_key(page)
+        if key not in visited:
+            continue
+        if author is None:
+            if rows.get(key):
+                conflicts.append({"page": page, "problem": "You chose none of the links, but the revised sample took one from this page."})
+        elif page_key(author) in rows.get(key, set()):
+            continue
+        elif (key, page_key(author)) in dropped:
+            warnings.append(f"The publisher filter leaves out the link you chose on {page}; that author won't be collected.")
+        else:
+            conflicts.append({"page": page, "problem": "The link you chose was not taken from this page in the revised sample."})
+    return conflicts, warnings
+
+
+def judge_many(labels: dict[str, dict[str, bool]], result: RunResult) -> list[dict]:
+    """Blocking conflicts of a revised sample of a listing recipe: a link the user rejected that is still taken,
+    and a kept link missing from a listing page the sample visited."""
+    pairs = result.pairs or result.rows
+    reject = {page_key(u) for marks in labels.values() for u, ok in marks.items() if not ok}
+    conflicts = [{"page": source, "problem": f"A link you rejected is still taken: {author}"}
+                 for author, source in pairs if page_key(author) in reject]
+    taken = {(page_key(source), page_key(author)) for author, source in pairs}
+    visited = {page_key(source) for _, source in pairs}
+    for page, marks in labels.items():
+        if page_key(page) not in visited:
+            continue
+        conflicts += [{"page": page, "problem": f"A link you kept was not taken: {u}"}
+                      for u, ok in marks.items() if ok and (page_key(page), page_key(u)) not in taken]
+    return conflicts
+
+
+async def relabel(recipe: dict, labels: dict, fetchers: dict[str, Fetcher], *, sample: int,
+                  progress: Callable[[str], None] = print) -> Relabel:
+    """Derive the author rule again from the user's labels and check it against every one of them.
+
+    `recipe` is the proposed recipe (a dict). `labels` maps an extract page URL to the author's URL chosen on it
+    (None: none of the links), for a "one" recipe; for a "many" recipe, whose listings hold the author links,
+    a page URL to {link URL: True (an author website) or False (not one)}. Only `extract.rule` is replaced; the rest
+    of the recipe stays. Nothing is written anywhere, nothing is asked of Claude, and no selector or URL from the
+    user is ever used: the rule is derived from the page and checked on every labelled page."""
+    if not fetchers:
+        raise ValueError("at least one fetcher is needed")
+    if recipe.get("extract", {}).get("per_page") == "many":
+        return await _relabel_many(recipe, labels, fetchers, sample, progress)
+    return await _relabel_one(recipe, labels, fetchers, sample, progress)
+
+
+async def _load_labelled(recipe: dict, labels: dict, fetchers, award: str):
+    """(cache, [(label url, PageInfo)], unchecked, stop reason)."""
+    kind = recipe.get("fetcher", "requests")
+    fetcher = fetchers.get(kind) or next(iter(fetchers.values()))
+    cache = CachingFetcher(fetcher, FetchBudget(MAX_LABELLED_PAGES))
+    loaded, unchecked = [], []
+    for url in labels:
+        try:
+            loaded.append((url, parse_page(await cache.fetch(url), award)))
+        except FetchError:
+            unchecked.append(url)
+        except BudgetExceeded:
+            return cache, loaded, unchecked, "Too many pages to check."
+    return cache, loaded, unchecked, ""
+
+
+def _revised(recipe: dict, rule: dict) -> dict:
+    out = {k: v for k, v in recipe.items() if k != "discovery"}
+    out["extract"] = {**recipe["extract"], "rule": rule}
+    load_recipe(out)     # raises RecipeError if the derived rule is somehow invalid
+    return out
+
+
+async def _relabel_one(recipe, labels, fetchers, sample, progress) -> Relabel:
+    award = site(recipe["site"])
+    progress("Loading the pages you labelled ...")
+    cache, loaded, unchecked, stop = await _load_labelled(recipe, labels, fetchers, award)
+    if stop:
+        return _stopped(stop, unchecked=unchecked)
+    positives = [(u, i) for u, i in loaded if labels[u] is not None]
+    if len(positives) < 2:
+        return _stopped("Choose the author's website on at least two pages.", unchecked=unchecked)
+    # The user said these links are the author's, so they are never treated as chrome.
+    chosen = {page_key(labels[u]) for u, _ in positives}
+    chrome = (sample_chrome([i for _, i in loaded]) | _exclude_keys(recipe)) - chosen
+    chrome_urls = sorted({l.url for _, i in loaded for l in i.links if l.key in chrome and not l.internal})
+    infos, cands, conflicts = [], [], []
+    for url, info in loaded:
+        found = page_candidates(info, chrome)
+        if labels[url] is None:
+            cands.append([])
+        else:
+            hit = next((l for l in found if l.key == page_key(labels[url])), None)
+            if hit is None:
+                conflicts.append({"page": url, "problem": "The link you chose is no longer on this page."})
+            cands.append([hit] if hit else [])
+        infos.append(info)
+    if conflicts:
+        return _stopped("The pages changed since they were shown.", conflicts=conflicts, unchecked=unchecked)
+    multi = any(len({site(l.url) for l in page_candidates(i, chrome)}) >= 2 for i in infos)
+    found = derive_extract(infos, cands, chrome_urls, award, multi=multi, labelled=True)
+    if found is None:
+        for k in range(min(len(infos), MAX_EXPLAINED)):
+            rest_i, rest_c = infos[:k] + infos[k + 1:], cands[:k] + cands[k + 1:]
+            if sum(bool(c) for c in rest_c) >= 2 and derive_extract(rest_i, rest_c, chrome_urls, award, multi=multi, labelled=True):
+                conflicts.append({"page": loaded[k][0], "problem": "Your choice on this page doesn't fit your other choices."})
+        reason = ("No rule fits all your choices."
+                  if conflicts else "No rule picks exactly the links you chose, and no single page stands out as the odd one. Undo some of your corrections and check again, or discard.")
+        return _stopped(reason, conflicts=conflicts, unchecked=unchecked)
+    rule, confidence, evidence = found
+    try:
+        revised = _revised(recipe, rule)
+    except RecipeError as exc:
+        return _stopped(f"The corrected rule was not valid: {exc}", unchecked=unchecked)
+    progress("Trying the corrected rule on a sample ...")
+    result = await run_recipe(load_recipe(revised), cache, sample=sample, progress=lambda _l: None)
+    by_page = {u: labels[u] for u, _ in loaded}
+    conflicts, warnings = judge_sample(by_page, result)
+    pages = await sample_pages(revised, result, cache, award)
+    return Relabel(revised, _describe_rule(rule), confidence, evidence, result, conflicts, unchecked, warnings,
+                   pages=pages, positives=len(positives), negatives=len(loaded) - len(positives))
+
+
+async def _relabel_many(recipe, labels, fetchers, sample, progress) -> Relabel:
+    award = site(recipe["site"])
+    progress("Loading the pages you labelled ...")
+    cache, loaded, unchecked, stop = await _load_labelled(recipe, labels, fetchers, award)
+    if stop:
+        return _stopped(stop, unchecked=unchecked)
+    keep = {page_key(u) for url, _ in loaded for u, ok in labels[url].items() if ok}
+    reject = {page_key(u) for url, _ in loaded for u, ok in labels[url].items() if not ok}
+    if not reject:
+        return _stopped("Mark at least one link as not an author website.", unchecked=unchecked)
+    chrome = (sample_chrome([i for _, i in loaded]) | _exclude_keys(recipe) | reject) - keep
+    chrome_urls = sorted({l.url for _, i in loaded for l in i.links if l.key in chrome and not l.internal})
+    pages, group = [], None
+    for url, info in loaded:
+        og = best_outside_group(info, chrome, MIN_SAMPLE_AUTHOR_SITES)
+        if og:
+            group = group or og
+            pages.append((info, {l.key for l in og.links}))
+    if group is None:
+        return _stopped("No group of author links stands out on these pages once your choices are applied.", unchecked=unchecked)
+    found = derive_many(pages, group, chrome_urls, award, keep=keep, reject=reject)
+    if found is None:
+        return _stopped("No rule can drop the links you marked and keep the others.", unchecked=unchecked)
+    rule, what = found
+    try:
+        revised = _revised(recipe, rule)
+    except RecipeError as exc:
+        return _stopped(f"The corrected rule was not valid: {exc}", unchecked=unchecked)
+    progress("Trying the corrected rule on a sample ...")
+    result = await run_recipe(load_recipe(revised), cache, sample=sample, progress=lambda _l: None)
+    conflicts = judge_many({url: labels[url] for url, _ in loaded}, result)
+    out_pages = await sample_pages(revised, result, cache, award)
+    return Relabel(revised, _describe_rule(rule), "medium", what, result, conflicts, unchecked, [], pages=out_pages,
+                   positives=len(keep), negatives=len(reject))
