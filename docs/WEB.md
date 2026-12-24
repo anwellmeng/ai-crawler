@@ -6,9 +6,9 @@ Three approved people open a URL, start a collection or a contact search and can
 
 | Stage | State |
 |---|---|
-| 0.1 Isolation: filtering proxy, sandboxed browser, crawl image | this PR |
-| 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | next |
-| Cloud pilot (needs the owner's go-ahead), then a stop and a report | |
+| 0.1 Isolation: filtering proxy, sandboxed browser, crawl image | merged (#20) |
+| 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | this PR |
+| Cloud pilot (needs the owner's go-ahead), then a stop and a report | next |
 | 1 Identity and storage · 2 Working slice · 3 Awards · 4 Results and protection · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -54,8 +54,48 @@ docker run --rm --security-opt seccomp=deploy/seccomp-chromium.json \
 
 Docker's default seccomp profile blocks the user namespaces the sandbox needs; `deploy/seccomp-chromium.json` is Playwright's published profile, for local use. Whether Cloud Run allows them is the first thing the pilot tests. If it doesn't, the work stops there: production never runs without the sandbox.
 
+## The crawl job
+
+`web/worker.py` claims an attempt from the web service, runs the existing `crawl()` on a scratch database with only those sites, and sends each site as it finishes. All calls are `POST /internal/attempts/{id}/…` with the attempt's own token:
+
+| Call | Does |
+|---|---|
+| `claim` | Returns the sites that aren't final yet, and the limits. Every claim raises the attempt's *generation*, which locks out a worker that was killed or replaced (409). |
+| `sites` | Results. `final: false` while the slow second pass may still improve a blocked site. A final site is never overwritten. |
+| `heartbeat` | Progress numbers. This reply and that of `sites` can say `stop`. |
+| `finish` | `done`, `stopped`, `out_of_time` or `failed`. All but `done` can be claimed again, which is how a job resumes. |
+
+A stop (from the reply, or SIGTERM) sends what is finished within 8 seconds; Cloud Run allows 10. Logs carry counts, never site names. The data limit (`max_bytes`) ends the job as failed, and sites that failed because of it are tried again on resume.
+
+`web/pilot.py` is the web service for the pilot only: attempts and sites in Postgres, an admin token instead of sign-in, and made-up author sites under `/fake/`. Stages 1 and 2 replace its storage and sign-in and keep the `/internal` contract.
+
+To settle in Stage 2: the attempt token is readable in the job's settings by people with access to the Google Cloud project, and by other processes of the same user in the container; the service reads up to 32 MB before it checks the token.
+
+```bash
+# Tests that need Postgres are skipped without TEST_DATABASE_URL
+docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
+pip install -e ".[dev,web]"
+TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests -q -rs
+```
+
+## Running the pilot
+
+Costs money and creates cloud resources: only with the owner's go-ahead. `PROJECT` goes in `deploy/pilot.env` (untracked). `--dry-run` prints every command without running it.
+
+```bash
+deploy/pilot.sh setup       # APIs, image store, two accounts (the crawl one has no permissions), two secrets
+deploy/pilot.sh build       # amd64 images
+deploy/pilot.sh deploy      # the web service and the two jobs; prints the service's address
+deploy/pilot.sh check       # the isolation check, on Cloud Run
+export PILOT_ADMIN_TOKEN=... PILOT_SERVICE_URL=...
+python3 deploy/pilot_run.py --fake 40                  # made-up sites
+python3 deploy/pilot_run.py --urls FILE [--local]      # a list; --local crawls from this computer
+python3 deploy/pilot_run.py compare ID_A ID_B          # blocked and failed, side by side
+deploy/pilot.sh teardown    # removes everything above
+```
+
 ## Pilot: what to measure on Cloud Run
 
-1. The isolation check above, two jobs at once: sandbox, metadata address, memory, time, cold start.
+1. The isolation check above, two jobs at once: sandbox, metadata address, memory, time, cold start. Locally, 27 made-up sites took 12 seconds and 380 MB at 5 at a time.
 2. A full quiet period after a job: no instances, and the database asleep.
 3. With separate approval: about 100 live author sites from the Mac and from Cloud Run, without Claude, to compare how many are blocked. More than 5 percentage points worse goes back to the owner.
