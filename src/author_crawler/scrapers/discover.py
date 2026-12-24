@@ -72,6 +72,8 @@ DISCOVER_CONCURRENCY = 3
 DISCOVER_DELAY = 0.25
 GENERIC_SUBDOMAINS = frozenset({"store", "shop", "news", "blog", "awards"})   # no use as a recipe name
 CONTEXT_CHARS = 150      # text around an outside link, for Claude's evidence
+MIN_LIST_PAGE_SITES = 10   # distinct sites in one repeated block that make a sampled page an author LIST, not a book page
+                           # (a detail page may carry 5 or 6 outside links; a list of winners has far more)
 ASK_MAX_PAGES = 5        # sample pages sent to Claude in one question
 ASK_MAX_LINKS = 20       # candidate links per page sent to Claude
 ASK_MAX_STRUCTURE_LINKS = 60   # internal links of the start page sent to Claude
@@ -485,10 +487,18 @@ def group_keys(info: PageInfo, template: str) -> set[str]:
 class OutsideGroup:
     signature: str
     links: list[Link]      # distinct URLs
+    merged: bool = False   # built from several groups whose signatures differ only in some ancestor classes
+    shape_key: str = ""    # merged groups: the tag path and direct parent, stable from page to page
+    left_out: tuple[str, ...] = ()   # sponsor-like entries beside this group (same shape, a NON_AUTHOR_WORDS class): never taken
 
     @property
     def sites(self) -> set[str]:
         return {site(l.url) for l in self.links}
+
+    @property
+    def shape(self) -> str:
+        """What two pages' groups are compared by: the signature, or for a merged group its stable shape."""
+        return self.shape_key if self.merged else self.signature
 
 
 def eligible_outside(link: Link, info: PageInfo) -> bool:
@@ -507,14 +517,111 @@ def outside_groups(info: PageInfo, chrome_keys: set[str] | frozenset[str] = froz
     return groups
 
 
-def best_outside_group(info: PageInfo, chrome_keys=frozenset(), min_sites: int = MIN_AUTHOR_SITES) -> OutsideGroup | None:
-    """The group of author links on a listing page, if one stands out (>= min_sites sites, strictly the largest)."""
-    groups = outside_groups(info, chrome_keys)
+def _parts(token: str) -> tuple[str, frozenset[str]]:
+    tag, *classes = token.split(".")      # tokens are tag + ".class" with classes that have no dot (_CLASS_OK)
+    return tag, frozenset(classes)
+
+
+def _merge_cluster(members: list[tuple[OutsideGroup, list[tuple[str, frozenset[str]]]]]):
+    """(merged group or None, groups left out, groups remaining) for exact groups of one cluster.
+
+    The merged token of each ancestor keeps the classes all members share. A member whose dropped classes include
+    a NON_AUTHOR_WORDS word is left out (the others may still merge). If the shared selector would still match a
+    left-out member, or a differing ancestor keeps no class, nothing is merged.
+    """
+    members = list(members)
+    left_out: list = []
+    width = len(members[0][1])
+    while True:
+        shared = [frozenset.intersection(*[parts[i][1] for _, parts in members]) for i in range(width)]
+        bad = [m for m in members if any(_non_author(c) for i in range(width) for c in m[1][i][1] - shared[i])]
+        if not bad:
+            break
+        left_out += bad
+        members = [m for m in members if m not in bad]
+        if len(members) < 2:
+            return None, [g for g, _ in left_out], [g for g, _ in members]
+    out, rest = [g for g, _ in left_out], [g for g, _ in members]
+    for i in range(width):
+        if any(parts[i][1] != shared[i] for _, parts in members) and not shared[i]:
+            return None, out, rest            # a differing ancestor with no class in common: nothing to select by
+    for _, parts in left_out:
+        if all(shared[i] <= parts[i][1] for i in range(width)):
+            return None, out, rest            # the selector would take the left-out entries too
+    tags = [t for t, _ in members[0][1]]
+    signature = " > ".join([t + "".join("." + c for c in sorted(shared[i])) for i, t in enumerate(tags)] + ["a"])
+    shape = " > ".join([*tags[:-1], tags[-1] + "".join("." + c for c in sorted(shared[-1])), "a"])
+    return OutsideGroup(signature, [], merged=True, shape_key=shape), out, rest
+
+
+def _grouped(info: PageInfo, chrome_keys: set[str] | frozenset[str] = frozenset()) -> tuple[list[OutsideGroup], list[OutsideGroup]]:
+    """(exact groups, exact groups with the split-by-entry-class ones merged), each largest first.
+
+    Exact groups whose signatures have the same tag path and the same, classed direct parent are merged into one group
+    with the classes they all share; the rest stay as they are. Entries that look like sponsors are never merged in,
+    and are noted on the group beside them (`left_out`).
+    """
+    exact = outside_groups(info, chrome_keys)
+    clusters: dict[tuple, list] = {}
+    for g in exact:
+        chain = g.links[0].chain[-3:]
+        if not chain:
+            continue
+        parts = [_parts(t) for t in chain]
+        if not parts[-1][1]:
+            continue               # the direct parent must carry a class
+        clusters.setdefault((tuple(t for t, _ in parts), chain[-1]), []).append((g, parts))
+    order = {l.key: i for i, l in enumerate(info.links)}
+    swap: dict[int, OutsideGroup] = {}      # id of an exact group -> the same group with `left_out`
+    absorbed: set[int] = set()
+    out: list[OutsideGroup] = []
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        merged, left, rest = _merge_cluster(members)
+        urls = tuple(l.url for g in left for l in g.links)
+        if merged is None:
+            if urls:
+                swap.update({id(g): replace(g, left_out=urls) for g in rest})
+            continue
+        by_key = {l.key: l for g in rest for l in g.links}
+        merged.links = sorted(by_key.values(), key=lambda l: order.get(l.key, 0))
+        merged.left_out = urls
+        out.append(merged)
+        absorbed |= {id(g) for g in rest}
+    exact = [swap.get(id(g), g) for g in exact]
+    combined = out + [g for g in exact if id(g) not in absorbed]
+    combined.sort(key=lambda g: -len(g.sites))
+    return exact, combined
+
+
+def merged_outside_groups(info: PageInfo, chrome_keys: set[str] | frozenset[str] = frozenset()) -> list[OutsideGroup]:
+    """The outside groups with those split only by per-entry classes (`award_category-aging`) merged, largest first."""
+    return _grouped(info, chrome_keys)[1]
+
+
+def _clear_best(groups: list[OutsideGroup], min_sites: int) -> OutsideGroup | None:
     if not groups or len(groups[0].sites) < min_sites:
         return None
     if len(groups) > 1 and len(groups[1].sites) >= len(groups[0].sites):
         return None
     return groups[0]
+
+
+def best_outside_group(info: PageInfo, chrome_keys=frozenset(), min_sites: int = MIN_AUTHOR_SITES) -> OutsideGroup | None:
+    """The group of author links on a listing page, if one stands out (>= min_sites sites, strictly the largest).
+
+    When the exact groups give no clear best, or the best has fewer than half the sites of the merged group
+    (entries split only by per-entry classes), the merged group is used.
+    """
+    exact, combined = _grouped(info, chrome_keys)
+    best = _clear_best(exact, min_sites)
+    merged = _clear_best(combined, min_sites)
+    if merged is None or not merged.merged:
+        return best
+    if best is not None and len(best.sites) * 2 >= len(merged.sites):
+        return best
+    return merged
 
 
 # ── Pagination ────────────────────────────────────────────────────────────────
@@ -1169,7 +1276,7 @@ class _Discoverer:
 
         Links also found on other pages of the site (sponsors repeated everywhere) are chrome.
         """
-        groups = outside_groups(info)
+        groups = merged_outside_groups(info)
         if not groups or len(groups[0].sites) < MIN_AUTHOR_SITES:
             return None
         probes = []
@@ -1245,7 +1352,7 @@ class _Discoverer:
         many_group = None
         if n_multi:
             owned = [best_outside_group(i, chrome, MIN_SAMPLE_AUTHOR_SITES) for i in infos]
-            if sum(o is not None for o in owned) >= need and len({o.signature for o in owned if o}) == 1:
+            if sum(o is not None for o in owned) >= need and len({o.shape for o in owned if o}) == 1:
                 many_group = owned
 
         if detail_ok and listing_t:
@@ -1275,6 +1382,13 @@ class _Discoverer:
             found = derive_extract(infos, cands, chrome_urls, award, multi=True)
             if found is not None:
                 return self._detail_plan(found, infos, n_single, n)
+            lists = [(i, best_outside_group(i, chrome, MIN_LIST_PAGE_SITES)) for i in infos]
+            lists = [(i, o) for i, o in lists if o]
+            if lists:   # a menu of lists and other pages, not book pages: ask which link leads to the list instead
+                i, o = max(lists, key=lambda t: len(t[1].sites))
+                self.notes.append(self._note(g, f"the sampled pages are not all book pages: {i.url} holds a list of "
+                                                f"{len(o.sites)} sites, so the question is which link leads to the list"))
+                return None
             return await self._settle_extract(infos, cands, chrome_urls, single=False)
         self.notes.append(self._note(g, f"{n_with} of {n} sampled pages have an outside link and the pages are not listings"))
         return None
@@ -1295,11 +1409,15 @@ class _Discoverer:
 
     async def _many_plan(self, info, peers, group: OutsideGroup, chrome_urls, depth) -> _Plan | None:
         pages = [(info, {l.key for l in group.links})]
+        left_out = set(group.left_out)
         for p in peers:
             og = best_outside_group(p, {page_key(u) for u in chrome_urls}, MIN_AUTHOR_SITES)
             if og:
                 pages.append((p, {l.key for l in og.links}))
-        found = derive_many(pages, group, chrome_urls, self.award)
+                left_out |= set(og.left_out)
+        # sponsor-like entries beside the list are excluded by address, and no rule may select them
+        chrome_urls = sorted(set(chrome_urls) | left_out)
+        found = derive_many(pages, group, chrome_urls, self.award, reject={page_key(u) for u in left_out} or None)
         if found is None:
             self.notes.append({"kind": "group", "signature": group.signature, "template": "(outside links)", "size": len(group.links),
                                "in_chrome": False, "examples": [l.url for l in group.links[:3]],
@@ -1367,6 +1485,10 @@ class _Discoverer:
         logger.warning("discover: Claude could not be asked: %s", exc)
         self.asked |= {"extract", "structure"}
 
+    def _who(self) -> str:
+        """Who answered the questions: "Claude" (the command line) or "you" (the window)."""
+        return getattr(self.asker, "answerer", "Claude")
+
     async def _settle_extract(self, infos, cands, chrome_urls, *, single: bool) -> _Plan | _Stop:
         """The author link cannot be told from the DOM. Ask Claude to label it on each sampled page (once per run);
         its labels must still yield a rule that selects exactly those links and nothing on pages it labelled none."""
@@ -1395,17 +1517,19 @@ class _Discoverer:
         labelled = [[c[picks[u]]] if picks.get(u, -1) >= 0 else [] for u, c in zip(pages, shown)]
         record = {u: (c[picks[u]].url if picks.get(u, -1) >= 0 else None) for u, c in zip(pages, shown)}
         got = sum(bool(l) for l in labelled)
+        who = self._who()
+        user = who != "Claude"
         if got < max(2, math.ceil(DETAIL_SHARE * len(pages))):
-            self._record("extract", record, f"not used: Claude found the author's link on only {got} of {len(pages)} pages", answer.reason)
+            self._record("extract", record, f"not used: {who} found the author's link on only {got} of {len(pages)} pages", answer.reason)
             return _Stop(unsettled)
         found = derive_extract([infos[k] for k in keep], labelled, chrome_urls, self.award, multi=not single, labelled=True)
         if found is None:
-            self._record("extract", record, "not used: no rule selects exactly the links Claude labelled", answer.reason)
+            self._record("extract", record, f"not used: no rule selects exactly the links {who} labelled", answer.reason)
             return _Stop(unsettled)
         rule, confidence, evidence = found
         self._record("extract", record, f"used: {_describe_rule(rule)}", answer.reason)
         finding = Finding("claude", f"the author link is selected by {_describe_rule(rule)}",
-                          f"Claude labelled the author's link on {got}/{len(pages)} sampled pages ({answer.reason or 'no reason given'}); "
+                          f"{'You' if user else 'Claude'} labelled the author's link on {got}/{len(pages)} sampled pages ({answer.reason or 'no reason given'}); "
                           f"derived and checked here: {evidence}", "low" if confidence == "low" else "medium")
         return _Plan([], {"per_page": "one", "rule": rule}, [finding], ("items",))
 
@@ -1430,7 +1554,7 @@ class _Discoverer:
             return None
         record = {"page": info.url, "index": answer.index, "url": answer.url}
         if answer.url is None:
-            outcome = f"no usable answer: {answer.error}" if answer.error else "not used: Claude found no link to a list"
+            outcome = f"no usable answer: {answer.error}" if answer.error else f"not used: {self._who()} found no link to a list"
             self._record("structure", record, outcome, answer.reason, answer.error)
             return None
         target = answer.url
@@ -1443,7 +1567,7 @@ class _Discoverer:
             return None
         self._record("structure", record, f"used: starting again from {target}", answer.reason)
         self.findings.append(Finding("claude", f"start from {target}",
-                                     f"Claude chose this link on {info.url} as the one that leads to the list ({answer.reason or 'no reason given'}); discovery restarts there", "medium"))
+                                     f"{'You' if self._who() != 'Claude' else 'Claude'} chose this link on {info.url} as the one that leads to the list ({answer.reason or 'no reason given'}); discovery restarts there", "medium"))
         return target
 
     # step 8

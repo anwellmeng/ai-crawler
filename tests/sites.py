@@ -8,6 +8,7 @@ own Facebook/Instagram and a newsletter link. Hosts are made up (award.test, *-b
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 HOST = "https://award.test"
@@ -180,6 +181,43 @@ def one_layer_site(authors_count: int = 12, pages_count: int = 1) -> Site:
             "Finalists", f"<h1>Finalists</h1>{grid}{strip}{widget}")
         authors.update(author_site(i) for i in chunk)
     return Site(pages, f"{HOST}/finalists/", authors)
+
+
+# ── (e) a WordPress listing: every entry has classes of its own ───────────────
+
+CATEGORIES = [   # no digits: discovery ignores classes that hold a number
+              "aging", "anthology", "humor", "memoir", "travel", "poetry", "fantasy", "health", "history", "parenting", "nature", "cooking"]
+
+
+def entry_card(url: str, category: str) -> str:
+    """One entry as a page builder writes it: a column of its own, and the category among the entry's classes."""
+    return (f'<div class="post-column"><div class="grid-post hentry award_entry award_category-{category}">'
+            f'<div class="entry-card"><p class="entry-card__web"><a href="{url}">{url.split("/")[2]}</a></p></div></div></div>')
+
+
+def category_site(per_page: int = 12, shared: int = 0, extra: str = "") -> Site:
+    """Two editions of winners pages that hold the authors' links themselves, reached from a home page whose menu
+    mixes them with other pages. `shared` entries of a page have the same category; `extra` goes among the entries.
+    """
+    pages, authors = {}, set()
+    names = {"rules-guidelines": "Rules", "2nd-annual-winners": "2nd Annual Winners", "1st-annual-winners": "1st Annual Winners",
+             "sponsor-prizes": "Sponsorships", "contact-us": "Contact"}
+    menu = '<nav><ul class="menu">' + "".join(f'<li><a href="/{s}/">{t}</a></li>' for s, t in names.items()) + "</ul></nav>"
+    for edition, slug in ((2, "2nd-annual-winners"), (1, "1st-annual-winners")):
+        cards_html = []
+        for i in range(per_page):
+            url = f"https://{NAMES[i]}-{edition}-books.test/"
+            authors.add(url)
+            cards_html.append(entry_card(url, "fiction" if i < shared else CATEGORIES[i]))
+        pages[f"{HOST}/{slug}/"] = page(names[slug], f'{menu}<h1>{names[slug]}</h1><div class="grid">{"".join(cards_html)}{extra}</div>')
+    for slug in ("rules-guidelines", "contact-us"):
+        pages[f"{HOST}/{slug}/"] = page(names[slug], f"{menu}<h1>{names[slug]}</h1><p>Some text.</p>")
+    logos = "".join(f'<figure class="logo"><a href="https://partner-{n}.test/">Visit</a></figure>' for n in range(5))
+    pages[f"{HOST}/sponsor-prizes/"] = page("Sponsorships", f'{menu}<h1>Sponsorships</h1><div class="logos">{logos}</div>')
+    pages[f"{HOST}/"] = page("Award", f"{menu}<h1>The Award</h1><p>Welcome.</p>")
+    # the only menu is the one above: the usual one leads to pages this site doesn't have
+    pages = {url: re.sub(r"<nav><ul class=\"menu\"><li><a href=\"/about/\">.*?</nav>", "", html, flags=re.S) for url, html in pages.items()}
+    return Site(pages, f"{HOST}/2nd-annual-winners/", authors)
 
 
 # ── (f) two outside links per page, nothing to tell them apart ───────────────

@@ -71,9 +71,11 @@ class WindowPasses(FakeStages, Base):
         api = self.api()
         first = self.start(api)
         self.crawl_fails = {}
-        self.list.write_text(f"url\n{BETA}\n")
-        second = self.start(api, hang_after=BETA)
+        new = "https://gamma.example.com"        # not BETA: its fresh result is reused, so that run would end at once
+        self.list.write_text(f"url\n{new}\n")
+        second = self.start(api, hang_after=new)
         try:
+            self.assertEqual(self.crawled[-1], new)
             self.assertEqual(api.retry(first), {"error": window_api.BUSY})
             self.assertEqual(api.refresh(first), {"error": window_api.BUSY})
             self.assertEqual(api.refresh(second)["error"], "This run is still going.")

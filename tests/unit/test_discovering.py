@@ -114,6 +114,34 @@ class Case(unittest.TestCase):
         return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
 
 
+class WhoAnsweredTest(Case):
+    def test_an_answer_that_is_not_enough_is_said_to_be_yours_not_claudes(self):
+        self.site = BYLINE
+        self.start()
+        q = self.question()
+        picks = dict.fromkeys((p["page"] for p in q["pages"]), -1)
+        first = q["pages"][0]["page"]
+        picks[first] = right_picks(q)[first]
+        self.job.answer(q["id"], {"picks": picks})
+        outcome = self.finish()["result"]["answers"][0]["outcome"]
+        self.assertIn("only 1 of 5 pages", outcome)
+        self.assertNotIn("Claude", outcome)
+
+    def test_a_used_answer_is_said_to_be_yours(self):
+        self.site = BYLINE
+        self.start()
+        q = self.question()
+        self.job.answer(q["id"], {"picks": right_picks(q)})
+        self.assertNotIn("Claude", json.dumps(self.finish()["result"]["findings"]))
+
+    def test_a_chosen_list_is_said_to_be_yours(self):
+        self.site = home_site()
+        self.start()
+        q = self.question()
+        self.job.answer(q["id"], {"index": next(i for i, l in enumerate(q["links"]) if l["url"].endswith("/books/"))})
+        self.assertNotIn("Claude", json.dumps(self.finish()["result"]["findings"]))
+
+
 class JobTest(Case):
     def test_a_settled_site_gives_a_recipe_ready_to_approve_and_asks_nothing(self):
         award_id = self.start()

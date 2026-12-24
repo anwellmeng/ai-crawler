@@ -93,6 +93,7 @@ class WindowAsker:
     """Asks the user, in the window. Satisfies discover.Asker. One question at a time."""
 
     model = "you"
+    answerer = "you"       # discover.py's messages name who answered
 
     def __init__(self, owner: "Discoverer", loop: asyncio.AbstractEventLoop) -> None:
         self.owner = owner
@@ -143,6 +144,7 @@ class ChainAsker:
         self.notify = notify
         self.down = False
         self.model = claude.model if claude is not None else window.model
+        self.answerer = "you"   # Claude only proposes; the user's answer is what discovery gets
 
     async def _claude(self, ask):
         """(answer, note): the answer only when Claude gave a usable one."""
