@@ -42,6 +42,7 @@ from urllib.parse import urldefrag, urljoin, urlparse
 
 from crawl4ai import AsyncWebCrawler
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
+from . import browser
 from .config import (
     CRAWL_CONCURRENCY,
     CRAWL_KEYWORDS,
@@ -314,7 +315,7 @@ def _mark_rescanned(
 async def check_browser() -> str | None:
     """Launch and close the browser. Returns a problem, or None."""
     try:
-        async with AsyncWebCrawler(config=BrowserConfig(verbose=False)):
+        async with browser.open_crawler(AsyncWebCrawler, BrowserConfig(verbose=False)):
             pass
     except Exception as exc:  # Playwright raises its own Error subclass
         if "Executable doesn't exist" in str(exc):
@@ -382,7 +383,9 @@ async def _run_browser(
     semaphore = asyncio.Semaphore(concurrency)
 
     try:
-        async with AsyncWebCrawler(config=browser_config or BrowserConfig(verbose=False)) as crawler:
+        async with browser.open_crawler(
+            AsyncWebCrawler, browser_config or BrowserConfig(verbose=False)
+        ) as crawler:
             tasks = [
                 asyncio.create_task(worker(crawler, item, run_config, semaphore))
                 for item in items

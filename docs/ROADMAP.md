@@ -7,6 +7,8 @@ One item at a time: finish it, do a real run, then pick the next. Counts below c
 
 **Desktop app.** The plan, progress and next steps are in `docs/HANDOFF.md`.
 
+**Private web app.** Design, decisions and status are in `docs/WEB.md`.
+
 ## Next
 
 ### 1. Check the six recipes against the live sites
