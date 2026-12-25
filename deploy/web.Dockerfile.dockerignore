@@ -1,0 +1,22 @@
+# Used instead of .dockerignore: the same, and no node_modules or page built on
+# this computer, which the image makes itself.
+.git
+**/.env
+**/.env.*
+data/
+logs/
+dist/
+build/
+**/node_modules
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.venv/
+venv/
+*.egg-info/
+tests/
+docs/
+deploy/pilot.env
+.neon
+src/author_crawler/web/static/app/
+webui/dist/

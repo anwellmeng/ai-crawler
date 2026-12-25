@@ -15,8 +15,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 1.2 Sign-in and keys | merged (#25), live on the test service |
 | 1.3 Workspace and parity | merged (#26) |
 | 2.1 Jobs, slots, claims, leases, watchdog | merged (#27) |
-| 2.2 Worker phases, paid-call records | this PR |
-| 2.3 React shell, upload, review, progress, results | next |
+| 2.2 Worker phases, paid-call records | merged (#28), live on the test service; one search of 10 made-up sites ran there on 25 December 2026 |
+| 2.3 React shell, upload, review, progress, results | this PR |
 | 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -75,7 +75,7 @@ For Stage 2: two jobs must not work on the same site at once (the claims see to 
 
 ## Jobs
 
-A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks. Not deployed yet.
+A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks.
 
 - **Every job transaction takes one lock first** (advisory lock 781203), so the rules hold with several web instances. Anything that changes a `users` row takes it before that row (`web/people.py`), or the two can deadlock.
 - **Two places** for everyone together, oldest ready job first. `app.job_queue` holds what must be compared between people. Like `sessions` it isn't forced and has no grants: the service reaches it only through narrow functions, and a person learns only their position.
@@ -104,7 +104,29 @@ All calls are `POST /internal/work/{attempt}/…` (`web/internal.py`), with the 
 
 **Paid requests** (`migrations/0004_paid_calls.sql`). Each is recorded before it leaves; if it can't be, it isn't sent. If the container dies before the answer is stored, the request is `unknown` and its site `failed` with a fixed reason, so nothing asks Claude again by itself. The person agrees with `POST /api/runs/{id}/retry-charged`, which queues just those sites; the job view counts them (`charge_unknown`). A run's tokens and cost are the sum of its requests, lost attempts included; what an `unknown` one cost isn't known and isn't in it. Refused keys, spend limits and a missing model end a job at once with a message.
 
-For 2.3: a new search that includes such a site asks Claude again, so the review must say so first.
+A new search that includes such a site asks first (`ask_again`, below).
+
+First live search, 10 made-up sites: 199 seconds, of which 103 and 65 were spent waiting for the two containers to start and 26 working; $0.004 of Claude. The attempt's token is readable in the project's activity log, and is refused once the attempt has ended.
+
+## The page
+
+`webui/`: React and TypeScript, built by Vite into `src/author_crawler/web/static/app/` (not in git; `deploy/web.Dockerfile` builds it). Without it the service shows the plain page in `web/static/`. Its routes are in `web/screens.py`. The words for each state are in `webui/src/words.ts`, the choices before a search in `review.ts`, polling in `jobs.ts`.
+
+- **Lists:** an upload is read by `ingest.read_list`, kept as a review (`migrations/0005_reviews.sql`) and thrown away. `web/upload.py` bounds what a file can cost: 5 MB, 5,000 websites, and limits on what a workbook unpacks to. 20 unstarted lists, 10 starts an hour and 30 a day; lists go after 30 days.
+- **Starting:** the page sends back the review's `stamp`. If anything the person decides on has changed, nothing starts and they see the new numbers. A review gives one search, however often it is started. Choices that cost money are dropped, not stretched, when more websites fall under them.
+- **`starting`** in a job: its container hasn't reported yet. The page says "Starting…" and how long that takes, at every step.
+- **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
+- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4, the Award library in stage 3.
+
+```bash
+cd webui && npm ci --ignore-scripts
+npm run typecheck && npm test && npm run build
+python3 dev/mock_server.py            # the page with made-up answers, for looking at it
+# in real browsers against the real service (needs the built page; skips a browser that doesn't open):
+TEST_DATABASE_URL=... python3 -m pytest tests/web -q -rs
+```
+
+Playwright 1.55's Firefox doesn't open on macOS 27; a newer Playwright in a separate environment does. Don't upgrade the project's: it decides the crawler's browser.
 
 ## Sign-in and keys
 

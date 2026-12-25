@@ -476,30 +476,42 @@ def _domains(run_id: int, entries) -> set[str]:
     return {_domain(a) for a in eligibility._sendable(rows, entries or set())} - {""}
 
 
-def evaluate(conn, run_id: UUID, *, entries, history) -> eligibility.Evaluation:
-    """eligibility.evaluate from the person's stored results. No DNS here: a
-    domain never checked counts as one that could not be, so nothing on it can be
-    sent until it has been (see domains_to_check)."""
-    with open_run(conn, run_id, markdown=False) as ws:
-        with db.get_conn() as local:
-            known = dict(local.execute("SELECT domain, problem FROM domain_checks").fetchall())
-        problems = {d: p for d, p in known.items() if p}
-        problems.update({d: mail._UNCHECKED for d in _domains(ws.run_id, entries) - set(known)})
-        result = eligibility.evaluate(ws.run_id, entries=entries, problems=problems, history=history,
-                                      exclusions=eligibility.exclusions(ws.run_id))
-    result.run_id = run_id
+def evaluate_open(ws: Workspace, *, entries, history, answers=None) -> eligibility.Evaluation:
+    """eligibility.evaluate on a workspace that is entered; no connection needed.
+    No DNS here: a domain never checked counts as one that could not be, so
+    nothing on it can be sent until it has been. answers: domain -> problem ('' takes
+    mail) looked up since the workspace was filled."""
+    with db.get_conn() as local:
+        known = dict(local.execute("SELECT domain, problem FROM domain_checks").fetchall())
+    known.update(answers or {})
+    problems = {d: p for d, p in known.items() if p}
+    problems.update({d: mail._UNCHECKED for d in _domains(ws.run_id, entries) - set(known)})
+    result = eligibility.evaluate(ws.run_id, entries=entries, problems=problems, history=history,
+                                  exclusions=eligibility.exclusions(ws.run_id))
+    result.run_id = ws.run_uuid
     return result
 
 
-def domains_to_check(conn, run_id: UUID, *, entries) -> set[str]:
-    """The domains evaluate has no answer for: never checked, or not answered a
+def unknown_domains(ws: Workspace, *, entries) -> set[str]:
+    """The domains there is no answer for: never checked, or not answered a
     while ago. Look them up (mail.check_domains), then store_domain_checks."""
+    with db.get_conn() as local:
+        known = {r[0] for r in local.execute(
+            "SELECT domain FROM domain_checks WHERE NOT (problem = ? AND checked_at <= datetime('now', ?))",
+            (mail._UNCHECKED, f"-{mail.RETRY_UNANSWERED_MINUTES} minutes"))}
+    return _domains(ws.run_id, entries) - known
+
+
+def evaluate(conn, run_id: UUID, *, entries, history) -> eligibility.Evaluation:
+    """evaluate_open on the person's stored results."""
     with open_run(conn, run_id, markdown=False) as ws:
-        with db.get_conn() as local:
-            known = {r[0] for r in local.execute(
-                "SELECT domain FROM domain_checks WHERE NOT (problem = ? AND checked_at <= datetime('now', ?))",
-                (mail._UNCHECKED, f"-{mail.RETRY_UNANSWERED_MINUTES} minutes"))}
-        return _domains(ws.run_id, entries) - known
+        return evaluate_open(ws, entries=entries, history=history)
+
+
+def domains_to_check(conn, run_id: UUID, *, entries) -> set[str]:
+    """unknown_domains of the person's run."""
+    with open_run(conn, run_id, markdown=False) as ws:
+        return unknown_domains(ws, entries=entries)
 
 
 def store_domain_checks(conn, checked: set[str], problems: dict[str, str]) -> None:

@@ -117,6 +117,8 @@ Schema v3 (`user_version = 3`) only adds tables, so it makes no backup: `run_exc
 
 **Hosted containers** — `web/internal.py` (routes), `web/work.py` (what a container may report; mirrors `crawl._mark_*` and `analyze._mark_*`: change both), `web/worker.py jobs` (crawl, rescan), `web/analyze_worker.py` (the key, no pages). Every paid request is recorded before it is sent, through `analyze()`'s optional `gate`; without one nothing changes for the CLI and desktop. See "The containers of a job" in `docs/WEB.md`; tests in `tests/unit/test_web_work.py`.
 
+**Hosted page** — `webui/` (React, TypeScript, Vite; no router, state or UI library) and its routes: `web/screens.py`, `web/upload.py`, `web/reviews.py`, `web/results.py`. Text from sites and files is rendered as text only; the content policy allows no inline script or style. See "The page" in `docs/WEB.md`; tests in `webui/test/`, `tests/unit/test_web_screens.py` and `tests/web/` (real browsers).
+
 **Hosted web service** — `web/main.py` (`from_env`), `web/api.py` (`create_app`; every `/api` route needs a session and uses `store.as_user`), `web/auth.py` (Google sign-in and cookies), `web/keys.py` (Secret Manager: add and destroy only, never read), `web/people.py` (the three approved people, from a terminal). Never log or echo an address, a key or a code. See "Sign-in and keys" in `docs/WEB.md`; tests in `tests/unit/test_web_api.py`.
 
 **`utils.py`** — `is_blocked_url(url, domains=BLOCKED_DOMAINS)`: true if the host (minus `www.`) is in or under an entry. `clean_url`, `page_key` and `site` are the only URL normalization; `site`/`page_key` raise `ValueError` on malformed URLs.

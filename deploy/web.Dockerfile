@@ -1,6 +1,14 @@
 # The web service (src/author_crawler/web/main.py): no browser and none of the
 # crawler's dependencies, only the "web" extra, so it starts quickly and has
 # little in it. src/ carries the page (web/static) and the migrations.
+# The page is built here; the image that runs has no Node.
+FROM node:22.16.0-bookworm-slim AS page
+WORKDIR /build/webui
+COPY webui/package.json webui/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY webui ./
+RUN npm run build && test -f /build/src/author_crawler/web/static/app/index.html
+
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -15,6 +23,7 @@ RUN python3 -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.tom
  && pip install -r /tmp/requirements.txt -c packaging/constraints.txt
 
 COPY src /app/src
+COPY --from=page /build/src/author_crawler/web/static/app /app/src/author_crawler/web/static/app
 
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin web
 USER 10001
