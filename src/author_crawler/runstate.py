@@ -8,14 +8,39 @@ analysis of the site (by another run) doesn't change what this run shows.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import date, datetime, timezone, tzinfo
+from zoneinfo import ZoneInfo
 
-from .db import WORK_SITES, get_conn
+from .db import RESCAN_CANDIDATE, WORK_SITES, get_conn
 from .diagnostics import redact
 
 _REASON_LENGTH = 200
 _NO_NEWER = "no newer result"
 _EARLIER_CHECK = "an earlier check"
+
+# Whose calendar dates are counted in: None is this computer's. The hosted app sets
+# each person's (web/workspace.py), since its own clock is in UTC.
+_ZONE: ContextVar[tzinfo | None] = ContextVar("time_zone", default=None)
+
+
+@contextmanager
+def in_time_zone(name: str):
+    """Dates in this context are the calendar dates of the zone `name` (IANA)."""
+    token = _ZONE.set(ZoneInfo(name))
+    try:
+        yield
+    finally:
+        _ZONE.reset(token)
+
+
+def local_now() -> datetime:
+    return datetime.now(timezone.utc).astimezone(_ZONE.get())
+
+
+def today() -> date:
+    return local_now().date()
 
 
 def has_list(run_id: int) -> bool:
@@ -29,7 +54,6 @@ def has_work(run_id: int) -> bool:
     unpinned or has a refresh request (see db.WORK_SITES), and its `authors`
     row is waiting to be crawled, or crawled and waiting for analysis, or is
     one the rescan would fetch a contact page for."""
-    from .crawl import RESCAN_CANDIDATE
     with get_conn() as conn:
         return conn.execute(
             f"""SELECT 1 FROM authors
@@ -45,7 +69,6 @@ def has_work(run_id: int) -> bool:
 def _rescan_pending(conn, url: str) -> bool:
     """True if the site's row is one whose rescan hasn't been tried: a candidate,
     or a rescanned page still waiting for its analysis."""
-    from .crawl import RESCAN_CANDIDATE
     return conn.execute(
         f"""SELECT 1 FROM authors WHERE url = ?
               AND (({RESCAN_CANDIDATE})
@@ -118,7 +141,7 @@ def _note_refresh_failure(conn, run_id: int, url: str) -> None:
     reason = " ".join(redact(reason).split())[:_REASON_LENGTH] or _NO_NEWER
     conn.execute(
         "UPDATE run_sites SET refresh_requested_at = NULL, refresh_error = ? WHERE run_id = ? AND url = ?",
-        (f"{datetime.now():%Y-%m-%d}: {reason}", run_id, url),
+        (f"{local_now():%Y-%m-%d}: {reason}", run_id, url),
     )
 
 
@@ -128,7 +151,7 @@ def local_date(stamp: str | None) -> str | None:
         moment = datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return None
-    return f"{moment.astimezone():%Y-%m-%d}"
+    return f"{moment.astimezone(_ZONE.get()):%Y-%m-%d}"
 
 
 def snapshot_dates(run_id: int) -> dict[str, str | None]:
@@ -161,7 +184,6 @@ STATUSES = ("done", "pending", "failed", "refreshing", "refresh_failed")
 
 def _site_rows() -> str:
     """The query behind site_status, counts, retryable_urls and prepare."""
-    from .crawl import RESCAN_CANDIDATE
     return f"""SELECT rs.url, rs.result_id, rs.refresh_requested_at, rs.refresh_error,
                        a.crawl_status, a.analyze_status, a.author_emails,
                        EXISTS (SELECT 1 FROM authors x WHERE x.url = rs.url AND ({RESCAN_CANDIDATE})) AS deferred,

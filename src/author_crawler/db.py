@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Generator
@@ -43,13 +44,34 @@ _ADDED_COLUMNS = {
 }
 
 
+# The hosted app works on a throwaway database per person and job (web/workspace.py).
+# A context variable, so requests and jobs running at once never see each other's.
+_PATH: ContextVar[Path | None] = ContextVar("db_path", default=None)
+
+
+def db_path() -> Path:
+    """The database in use: the one `using` named, else DB_PATH."""
+    return _PATH.get() or DB_PATH
+
+
+@contextmanager
+def using(path) -> Generator[None, None, None]:
+    """Everything in this context (and tasks started in it) works on `path`.
+    A thread does not inherit it unless given the context."""
+    token = _PATH.set(Path(path))
+    try:
+        yield
+    finally:
+        _PATH.reset(token)
+
+
 @contextmanager
 def get_conn() -> Generator[sqlite3.Connection, None, None]:
     """
     Yield a WAL-mode connection that auto-commits on clean exit
     and rolls back on exception.
     """
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path())
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")   # safe for repeated opens
     conn.execute("PRAGMA foreign_keys=ON")
@@ -263,11 +285,11 @@ _V5_TABLES = (
 def backup_db(suffix: str = "") -> Path:
     """Copy the database with SQLite's backup API, which includes WAL contents.
     The copy goes to backups/pipeline-<time><suffix>.db beside the database."""
-    backup_dir = DB_PATH.parent / "backups"
+    backup_dir = db_path().parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
     (backup_dir / ".gitignore").write_text("*\n")  # keep backups out of git
     target = backup_dir / f"pipeline-{datetime.now():%Y%m%d-%H%M%S-%f}{suffix}.db"
-    source = sqlite3.connect(DB_PATH)
+    source = sqlite3.connect(db_path())
     copy = sqlite3.connect(target)
     try:
         source.backup(copy)
@@ -279,7 +301,7 @@ def backup_db(suffix: str = "") -> Path:
 
 def _holds_rows() -> bool:
     """True if the database file below schema v2 has any row in authors or runs."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(db_path())
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] >= _V2:
             return False
@@ -294,7 +316,7 @@ def _holds_rows() -> bool:
 
 def backup_before_migration() -> Path | None:
     """Called first thing in init_db: the database as it was, if it is old and not empty."""
-    if DB_PATH.exists() and _holds_rows():
+    if db_path().exists() and _holds_rows():
         return backup_db("-before-v2")
     return None
 
@@ -308,7 +330,7 @@ def _migrate() -> None:
     """Bring the schema to the current version. A fresh file gets it directly.
     Runs on its own connection in one transaction; if anything fails nothing
     changes (the backup stays) and the error is raised."""
-    conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=30)
+    conn = sqlite3.connect(db_path(), isolation_level=None, timeout=30)
     try:
         if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
             return
@@ -376,6 +398,17 @@ def reconcile_snapshots() -> int:
 # pinned site shows its snapshot whatever its `authors` row says (another run may
 # be refreshing it), so this run must not spend the browser or the model on it.
 WORK_SITES = "SELECT url FROM run_sites WHERE run_id = ? AND (result_id IS NULL OR refresh_requested_at IS NOT NULL)"
+
+
+# Which rows rescan() may fetch a contact page for. One definition: runstate.has_work
+# uses it too, to know whether a run still needs the browser and the model. Here, so
+# that code without the crawler's dependencies can read it.
+RESCAN_CANDIDATE = """crawl_status = 'crawled' AND analyze_status = 'done'
+                 AND rescanned = 0 AND page_status = 'contact_page_missing'
+                 AND COALESCE(contact_page_url, '') != ''
+                 AND COALESCE(author_emails, '') = ''
+                 AND COALESCE(rep_emails, '') = ''
+                 AND COALESCE(check_emails, '') = ''"""
 
 
 def scope(run_id: int | None = None, batch_id: int | None = None) -> tuple[str, tuple]:

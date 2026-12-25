@@ -382,17 +382,12 @@ def _quiet_logs():
 @contextlib.contextmanager
 def _scratch_db(urls: list[str]):
     """A database with just these sites, pending, for as long as the job runs."""
-    real = db.DB_PATH
-    with tempfile.TemporaryDirectory(prefix="crawl-job-") as folder:
-        db.DB_PATH = Path(folder) / "scratch.db"
-        try:
-            db.init_db()
-            with db.get_conn() as conn:
-                conn.executemany("INSERT OR IGNORE INTO authors (url, batch_id) VALUES (?, 1)",
-                                 [(u,) for u in urls])
-            yield
-        finally:
-            db.DB_PATH = real
+    with tempfile.TemporaryDirectory(prefix="crawl-job-") as folder, db.using(Path(folder) / "scratch.db"):
+        db.init_db()
+        with db.get_conn() as conn:
+            conn.executemany("INSERT OR IGNORE INTO authors (url, batch_id) VALUES (?, 1)",
+                             [(u,) for u in urls])
+        yield
 
 
 def _say(**line) -> None:

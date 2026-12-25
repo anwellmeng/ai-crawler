@@ -111,6 +111,8 @@ Schema v3 (`user_version = 3`) only adds tables, so it makes no backup: `run_exc
 
 **Hosted storage** — `web/store.py` (`Store.as_user(user_id)`: the only way into Postgres, one transaction as that person), `web/migrate.py` and `web/migrations/NNNN_*.sql`. Row security, owner-carrying foreign keys and the role `crawler_app` keep people apart; see "Storage" in `docs/WEB.md`. Never edit an applied migration. The CLI and desktop use SQLite (`db.py`) only.
 
+**Hosted pipeline** — `web/workspace.py` (one person's rows as a throwaway SQLite file; the pipeline's own modules run on it) and `web/phases.py` (`run_pipeline`'s order, one phase per job: keep the two in step). `db.using`, `runstate.in_time_zone` select the database and calendar per context; the defaults are the CLI's and desktop's. Modules the web service imports (`runstate`, `planning`, `ingest`, `eligibility`, `export`, `mail`, `suppress`) must not import crawl4ai, anthropic or tiktoken at the top.
+
 **Hosted web service** — `web/main.py` (`from_env`), `web/api.py` (`create_app`; every `/api` route needs a session and uses `store.as_user`), `web/auth.py` (Google sign-in and cookies), `web/keys.py` (Secret Manager: add and destroy only, never read), `web/people.py` (the three approved people, from a terminal). Never log or echo an address, a key or a code. See "Sign-in and keys" in `docs/WEB.md`; tests in `tests/unit/test_web_api.py`.
 
 **`utils.py`** — `is_blocked_url(url, domains=BLOCKED_DOMAINS)`: true if the host (minus `www.`) is in or under an entry. `clean_url`, `page_key` and `site` are the only URL normalization; `site`/`page_key` raise `ValueError` on malformed URLs.

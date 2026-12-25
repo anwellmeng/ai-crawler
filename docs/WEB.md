@@ -12,8 +12,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
 | 0.3 Unrecognised bot walls, failures under load | merged (#23) |
 | 1.1 Schema, migrations, row security | merged (#24) |
-| 1.2 Sign-in and keys | this PR |
-| 1.3 Workspace and parity | next |
+| 1.2 Sign-in and keys | merged (#25), live on the test service |
+| 1.3 Workspace and parity | this PR |
+| 2.1 Jobs, slots, claims, leases, watchdog | next |
 | 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -58,6 +59,17 @@ MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's
 # once per database, for the service's own login:
 #   CREATE ROLE <login> LOGIN PASSWORD '<generated>' IN ROLE crawler_app;
 ```
+
+## Running the pipeline on a person's rows
+
+The web app doesn't have its own copy of the rules. `web/workspace.py` fills a throwaway SQLite file from the person's rows, the existing modules (`planning`, `ingest`, `crawl`, `analyze`, `runstate`, `eligibility`) work on it, and `save()` writes back only what changed. Results are only ever added.
+
+- `db.using(path)` and `runstate.in_time_zone(name)` choose the database and the calendar for the current context, so requests at the same moment never mix. Without them everything is as on the desktop. Threads don't inherit them unless given the context.
+- `web/phases.py` is `runner.run_pipeline`'s order one phase at a time (crawl, analyze, rescan, analyze, finish). What comes next is read from the tables, so each phase can be its own job. Change the order in both places.
+- `tests/unit/test_web_workspace.py` runs random lists both ways and compares every site, status, address, count and token. If a rule changes for the desktop, this says whether the web still agrees.
+- A mail domain nobody has looked up counts as a problem, so an address on it can't be sent until it is checked (`domains_to_check`, `store_domain_checks`).
+
+For Stage 2: two jobs must not work on the same site at once (the claims see to that), and a stopped job calls `bind_results(final=False)` before it saves.
 
 ## Sign-in and keys
 
