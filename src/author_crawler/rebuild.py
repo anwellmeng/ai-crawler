@@ -70,7 +70,7 @@ def rebuild_runs(conn: sqlite3.Connection) -> None:
     runs = conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
     if not runs:
         return
-    _copy_csvs(runs, db.DB_PATH.parent / "backups" / _BACKUP_FOLDER)
+    _copy_csvs(runs, db.db_path().parent / "backups" / _BACKUP_FOLDER)
 
     stored: dict[str, sqlite3.Row] = {}  # page key -> first stored row, oldest first
     for row in conn.execute("SELECT rowid, url, batch_id, source_url, source_award, updated_at "

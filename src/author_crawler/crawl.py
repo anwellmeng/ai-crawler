@@ -57,7 +57,7 @@ from .config import (
     CRAWL_SITE_BUDGET,
 )
 
-from .db import get_conn, scope
+from .db import RESCAN_CANDIDATE, get_conn, scope
 from .utils import page_key, site
 from .emails import IMAGE_EXTENSIONS, links_on_page, page_marker, split_pages
 
@@ -556,16 +556,6 @@ async def _rescan_one(crawler, job, run_config, semaphore):
         if problem:
             return url, None, problem
         return url, ((final, markdown) if gained else None), None
-
-
-# Which rows rescan() may fetch a contact page for. One definition: runstate.has_work
-# uses it too, to know whether a run still needs the browser and the model.
-RESCAN_CANDIDATE = """crawl_status = 'crawled' AND analyze_status = 'done'
-                 AND rescanned = 0 AND page_status = 'contact_page_missing'
-                 AND COALESCE(contact_page_url, '') != ''
-                 AND COALESCE(author_emails, '') = ''
-                 AND COALESCE(rep_emails, '') = ''
-                 AND COALESCE(check_emails, '') = ''"""
 
 
 async def rescan(concurrency: int | None = None, on_progress=None, batch_id: int | None = None,

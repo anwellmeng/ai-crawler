@@ -8,12 +8,12 @@ result. It reads the database and writes nothing.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date
 
 from . import db
 from .config import LLM_PRICE_INPUT, LLM_PRICE_OUTPUT
 from .ingest import ListPlan, stored_urls
-from .runstate import local_date
+from .runstate import local_date, today as local_today
 
 DEFAULT_REUSE_DAYS = 180
 MIN_REUSE_DAYS, MAX_REUSE_DAYS = 1, 3650
@@ -60,7 +60,7 @@ def _days_ago(stamp: str | None, today: date) -> int | None:
 
 
 def classify(plan: ListPlan, reuse_days: int, today: date | None = None) -> Review:
-    today = today or datetime.now().astimezone().date()
+    today = today or local_today()
     review = Review(unusable=list(plan.unusable), blocked=plan.blocked, repeated=plan.repeated,
                     reuse_days=reuse_days)
     with db.get_conn() as conn:
