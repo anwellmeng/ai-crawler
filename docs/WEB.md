@@ -9,7 +9,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 0.1 Isolation: filtering proxy, sandboxed browser, crawl image | merged (#20) |
 | 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | merged (#21) |
 | Cloud pilot with made-up sites | passed 24 December 2026 (results below) |
-| Live comparison of about 100 author sites | waits for the owner's go-ahead, and Neon on Launch |
+| Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
+| 0.3 Unrecognised bot walls, failures under load | next |
 | 1 Identity and storage · 2 Working slice · 3 Awards · 4 Results and protection · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -21,6 +22,7 @@ Each of these needs its own go-ahead from the owner: creating cloud resources, c
 - **Budget:** designed for $10 a month, with alerts. Alerts don't stop spending, so jobs have hard limits.
 - **Clean start:** no old runs, contacts, exports or do-not-email entries are imported, so the web app can't warn about earlier outreach.
 - **Keys:** each person's own Claude key, in Secret Manager.
+- **Sites that refuse Google's servers** (24 December 2026): the web app lists them, and when its user chooses, the desktop app on a Mac visits only those and sends the results back. Nobody needs a Mac for the rest. No residential proxies and no disguise: a site that says no is left alone from there.
 
 ## Design
 
@@ -111,4 +113,17 @@ Cloud Run in us-central1, Neon Free in Ohio, made-up sites served by the pilot's
 
 Found and fixed: a cancelled job's log named the page it was loading.
 
-Not answered by made-up sites: speed and memory on real, heavier pages, and whether real sites block Google's addresses more often. For the second: about 100 live author sites from the Mac (`--local`) and from Cloud Run, without Claude, then `compare`. More than 5 percentage points worse goes back to the owner. The pilot stores page text, so Neon must be on Launch first.
+## Live comparison
+
+100 random author sites from collected award lists, visited at the same moment from the owner's Mac (home connection, local container) and from Cloud Run, without Claude. The page text was deleted afterwards.
+
+| | Mac | Cloud Run |
+|---|---|---|
+| Read properly | 89 | about 78 (after a slower retry of the failures) |
+| Refused: a bot wall, or no connection at all | 0 | about 11 |
+| Dead or broken on both sides | 11 | 11 |
+
+That is over the 5-point line, hence the decision above. It is one sample, so the true gap may be 6 to 19 points, and the two sides also differ in processor type.
+
+- **Walls that `check_page()` doesn't know** ("Performing security verification", "Checking the site connection security", "your request is being verified") were stored as the author's page. The `blocked` count alone said 2, not 11.
+- **Failures under load:** at 10 sites at a time, about 10 sites failed on Cloud Run (mostly `ERR_SOCKET_NOT_CONNECTED`) and loaded at 3 at a time. 153 seconds and 2.0 GB there, against 64 seconds on the Mac.
