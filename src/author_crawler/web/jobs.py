@@ -36,11 +36,12 @@ import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator, Protocol
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import psycopg
 
 from .. import db, runstate
+from ..config import LLM_PRICE_INPUT, LLM_PRICE_OUTPUT
 from ..diagnostics import redact
 from . import phases, workspace
 from .store import Store
@@ -54,7 +55,9 @@ LAUNCH_RETRY_SECONDS = 60    # after a launch that failed, or whose reply was lo
 LIMIT_SECONDS = 2 * 3600     # of work per job
 MAX_FAILURES = 3             # attempts of one phase in a row that finished no site, or tries to prepare a job
 OVERDUE_SECONDS = 60         # past a lease, before a person's list of jobs does the watchdog's work
-OUTCOMES = ("done", "stopped", "failed", "out_of_time", "key_rejected")
+# What a worker may say it ended with. The crawl container is untrusted and can say less.
+_CRAWL_OUTCOMES = ("done", "stopped", "failed", "out_of_time", "cannot_start")
+OUTCOMES = (*_CRAWL_OUTCOMES, "key_rejected", "no_credit", "no_model")
 _LOCK = 781203               # the same as in migrations/0003
 _LIVE = ("new", "claimed")
 _ENDED = ("done", "stopped", "failed")
@@ -63,10 +66,30 @@ _ERROR_LENGTH = 300
 # A site of the run that still needs a phase: the phases' own conditions.
 _NEEDS = f"url IN ({db.WORK_SITES}) AND ({' OR '.join(f'({w})' for w in phases._WHERE.values())})"
 
+# A site that needs one of the phases, in Postgres (phases._WHERE, for app.sites).
+_STILL_NEEDS = ("s.crawl_status = 'pending' OR (s.crawl_status = 'crawled' AND s.analyze_status = 'pending') "
+                "OR (s.crawl_status = 'crawled' AND s.analyze_status = 'done' AND NOT s.rescanned "
+                "AND s.page_status = 'contact_page_missing' AND coalesce(s.contact_page_url, '') != '' "
+                "AND coalesce(s.author_emails, '') = '' AND coalesce(s.rep_emails, '') = '' "
+                "AND coalesce(s.check_emails, '') = '')")
+
+# A run's sites whose last paid call ended unknown and that still show for it.
+_UNKNOWN = ("FROM app.run_sites rs JOIN app.sites s ON s.owner_id = rs.owner_id AND s.id = rs.site_id "
+            "WHERE rs.run_id = %s AND s.analyze_status = 'failed' "
+            "AND (rs.result_id IS NULL OR rs.refresh_requested_at IS NOT NULL OR rs.refresh_error IS NOT NULL) "
+            "AND (SELECT c.state FROM app.paid_calls c WHERE c.owner_id = s.owner_id AND c.site_id = s.id "
+            "     ORDER BY c.id DESC LIMIT 1) = 'unknown'")
+
 _TOO_LONG = "Stopped at the 2-hour limit. Resume to carry on."
 _GAVE_UP = "Stopped after three tries in a row that finished no website. Resume to try again."
 _NO_KEY = "Claude didn't accept a saved key. Save a working key, then resume."
 _BROKEN = "Something went wrong preparing this search, so it was stopped. Resume to try again."
+_FATAL = {  # outcomes that another attempt would only repeat
+    "no_credit": "Anthropic refused the requests, most likely because of a spend limit or no credit on your "
+                 "account. Fix that, then resume.",
+    "no_model": "Anthropic doesn't offer the model this app uses to your account. Nothing more was sent.",
+    "cannot_start": "The program that does this step couldn't start. Resume to try again.",
+}
 
 
 class NotFound(Exception):
@@ -120,9 +143,27 @@ def _clean(error: str | None) -> str | None:
 class Jobs:
     def __init__(self, store: Store, launcher: Launcher, watchdog: Watchdog, *, lease: float = LEASE_SECONDS,
                  launch_grace: float = LAUNCH_GRACE_SECONDS, launch_retry: float = LAUNCH_RETRY_SECONDS,
-                 limit: int = LIMIT_SECONDS) -> None:
+                 limit: int = LIMIT_SECONDS, secret: str | None = None) -> None:
+        """secret: signs attempt tokens; the same on every web instance."""
         self.store, self.launcher, self.watchdog = store, launcher, watchdog
+        self._key = hmac.new((secret or secrets.token_urlsafe(48)).encode(), b"attempt-token", hashlib.sha256).digest()
         self.lease, self.launch_grace, self.launch_retry, self.limit = lease, launch_grace, launch_retry, limit
+
+    # ── Tokens ────────────────────────────────────────────────────────────────
+
+    def _sign(self, attempt_id: UUID, nonce: str) -> str:
+        return hmac.new(self._key, f"{attempt_id}.{nonce}".encode(), hashlib.sha256).hexdigest()
+
+    def _token(self, attempt_id: UUID) -> str:
+        nonce = secrets.token_urlsafe(32)
+        return f"{nonce}.{self._sign(attempt_id, nonce)}"
+
+    def genuine(self, attempt_id: UUID, token: str) -> bool:
+        """Whether this service made the token for this attempt: asked before the
+        database is, so strangers can't wake it. Whether the attempt is still
+        live is for the database."""
+        nonce, _, signature = token.partition(".")
+        return hmac.compare_digest(signature.encode(), self._sign(attempt_id, nonce).encode())
 
     # ── Transactions ──────────────────────────────────────────────────────────
 
@@ -247,7 +288,7 @@ class Jobs:
         """A new job for a run whose last one stopped or failed."""
         return self._start(user_id, run_id, idempotency_key or secrets.token_urlsafe(16), resume=True)
 
-    def _start(self, user_id: UUID, run_id: UUID, key: str, *, resume: bool) -> dict:
+    def _start(self, user_id: UUID, run_id: UUID, key: str, *, resume: bool, before=None) -> dict:
         with self._locked(user_id) as conn:
             first = conn.execute("SELECT id FROM app.jobs WHERE idempotency_key = %s", (key,)).fetchone()
             if first is None:
@@ -264,6 +305,8 @@ class Jobs:
                     raise Conflict("This search is already going.")
                 if resume and (last is None or last["state"] == "done"):
                     raise Conflict("Only a stopped or failed search can be resumed.")
+                if before is not None:
+                    before(conn, run_id)
                 first = conn.execute("INSERT INTO app.jobs (owner_id, run_id, idempotency_key) "
                                      "VALUES (app.current_user_id(), %s, %s) RETURNING id", (run_id, key)).fetchone()
                 conn.execute("SELECT app.queue_add(%s)", (first["id"],))
@@ -271,6 +314,26 @@ class Jobs:
                              "ended_at = NULL, error = NULL WHERE id = %s", (run_id,))
         self._after(_Effects())
         return self.status(user_id, first["id"])
+
+    def retry_unknown(self, user_id: UUID, run_id: UUID, idempotency_key: str) -> dict:
+        """The person agrees to pay again for the sites whose answer was lost, and
+        only those are queued, in a new job of the run."""
+        return self._start(user_id, run_id, idempotency_key, resume=False, before=self._queue_unknown)
+
+    @staticmethod
+    def _queue_unknown(conn, run_id: UUID) -> None:
+        rows = conn.execute(f"""SELECT rs.site_id, rs.result_id IS NOT NULL AS pinned {_UNKNOWN}""",
+                            (run_id,)).fetchall()
+        if not rows:
+            raise Conflict("There is nothing in this search to ask Claude about again.")
+        ids = [r["site_id"] for r in rows if not r["pinned"]]
+        conn.execute("UPDATE app.sites SET analyze_status = 'pending', analyze_error = NULL WHERE id = ANY(%s)", (ids,))
+        # A site that was being refreshed keeps its old result, so it is refreshed again.
+        again = [r["site_id"] for r in rows if r["pinned"]]
+        conn.execute("UPDATE app.run_sites SET refresh_requested_at = now(), refresh_error = NULL "
+                     "WHERE run_id = %s AND site_id = ANY(%s)", (run_id, again))
+        conn.execute("UPDATE app.sites SET crawl_status = 'pending', analyze_status = 'pending', analyze_error = NULL "
+                     "WHERE id = ANY(%s)", (again,))
 
     def stop(self, user_id: UUID, job_id: UUID) -> dict:
         """At once, unless a worker is on it: then it is asked, and has its lease to finish."""
@@ -316,7 +379,8 @@ class Jobs:
             """SELECT j.id, j.run_id, j.kind, j.state, j.phase, j.error, j.stop_requested,
                       j.created_at, j.started_at, j.ended_at, a.done, a.total,
                       CASE WHEN j.state = 'queued' THEN app.queue_position(j.id) END AS position,
-                      r.total AS sites, r.total - r.left_over AS finished
+                      r.total AS sites, r.total - r.left_over AS finished,
+                      (SELECT count(*) """ + _UNKNOWN.replace("%s", "j.run_id") + """) AS unknown
                FROM app.jobs j
                LEFT JOIN app.attempts a ON a.owner_id = j.owner_id AND a.job_id = j.id AND a.state IN ('new', 'claimed')
                CROSS JOIN LATERAL (
@@ -333,7 +397,7 @@ class Jobs:
                  "phase": r["phase"], "position": r["position"], "stopping": r["stop_requested"],
                  "sites": {"done": r["finished"], "total": r["sites"]},
                  "progress": {"done": r["done"] or 0, "total": r["total"] or 0},
-                 "error": r["error"], "created_at": stamp(r["created_at"]),
+                 "charge_unknown": r["unknown"], "error": r["error"], "created_at": stamp(r["created_at"]),
                  "started_at": stamp(r["started_at"]), "ended_at": stamp(r["ended_at"])} for r in rows]
 
     # ── What a worker asks (its routes come in 2.2) ───────────────────────────
@@ -345,10 +409,10 @@ class Jobs:
             raise Refused("no live attempt")
         return found["owner_id"], found["job_id"]
 
-    def _checked(self, conn, attempt_id: UUID, token: str, generation: int | None) -> dict:
+    def _checked(self, conn, attempt_id: UUID, token: str, generation: int | None, *, lock: bool = True) -> dict:
         """The attempt, locked, if the caller is its current worker."""
         attempt = conn.execute("SELECT a.*, a.lease_until <= clock_timestamp() AS expired FROM app.attempts a "
-                               "WHERE id = %s FOR UPDATE", (attempt_id,)).fetchone()
+                               "WHERE id = %s" + (" FOR UPDATE" if lock else ""), (attempt_id,)).fetchone()
         if attempt is None or not hmac.compare_digest(attempt["token_hash"], _hash(token)):
             raise Refused("unknown attempt or token")
         if attempt["state"] not in _LIVE or attempt["expired"]:
@@ -368,13 +432,24 @@ class Jobs:
                 raise Refused("the job is stopping")
             generation = conn.execute("UPDATE app.jobs SET generation = generation + 1 WHERE id = %s "
                                       "RETURNING generation", (job_id,)).fetchone()["generation"]
+            conn.execute("SELECT app.lose_calls(%s)", (attempt_id,))  # of whoever claimed before
+            key = conn.execute("SELECT version FROM app.key_refs").fetchone() if attempt["phase"] == "analyze" else None
             due = conn.execute(
                 "UPDATE app.attempts SET state = 'claimed', generation = %s, claimed_at = clock_timestamp(), "
                 "lease_until = clock_timestamp() + make_interval(secs => %s) WHERE id = %s RETURNING lease_until",
                 (generation, self.lease, attempt_id)).fetchone()["lease_until"]
             conn.execute("SELECT app.queue_working(%s, %s, %s)", (job_id, attempt_id, due))
         return {"generation": generation, "phase": attempt["phase"], "sites": len(attempt["todo"]),
-                "seconds_left": max(self.limit - job["seconds_worked"], 0)}
+                "seconds_left": max(self.limit - job["seconds_worked"], 0),
+                "key_version": key["version"] if key else None}
+
+    @contextmanager
+    def reading(self, attempt_id: UUID, token: str, generation: int) -> Iterator[psycopg.Connection]:
+        """As as_attempt, for reading only: it takes no lock."""
+        owner, _ = self._owner_of(attempt_id)
+        with self.store.as_user(owner) as conn:
+            self._checked(conn, attempt_id, token, generation, lock=False)
+            yield conn
 
     @contextmanager
     def as_attempt(self, attempt_id: UUID, token: str, generation: int) -> Iterator[psycopg.Connection]:
@@ -393,6 +468,39 @@ class Jobs:
         attempt = conn.execute("SELECT j.run_id, a.todo FROM app.attempts a JOIN app.jobs j ON j.owner_id = a.owner_id "
                                "AND j.id = a.job_id WHERE a.id = %s", (attempt_id,)).fetchone()
         return workspace.open_run(conn, attempt["run_id"], markdown=markdown, only=attempt["todo"])
+
+    def must_stop(self, conn, attempt_id: UUID) -> bool:
+        """Whether the attempt's job is to stop: asked for, or out of time."""
+        row = conn.execute(
+            "SELECT j.stop_requested OR j.seconds_worked + extract(epoch FROM clock_timestamp() - "
+            "coalesce(a.launched_at, a.claimed_at)) >= %s AS stop FROM app.attempts a JOIN app.jobs j "
+            "ON j.owner_id = a.owner_id AND j.id = a.job_id WHERE a.id = %s", (self.limit, attempt_id)).fetchone()
+        return row["stop"]
+
+    def release(self, conn, job_id: UUID, sites: list[int]) -> bool:
+        """Let go of those of `sites` that need nothing more. True if that made
+        another job ready: call wake() after the transaction."""
+        released = conn.execute(
+            f"DELETE FROM app.site_claims c USING app.sites s WHERE c.job_id = %s AND c.site_id = ANY(%s::bigint[]) "
+            f"AND s.owner_id = c.owner_id AND s.id = c.site_id AND NOT ({_STILL_NEEDS})", (job_id, sites)).rowcount
+        if not released:
+            return False
+        conn.execute("SELECT app.queue_wake()")
+        return conn.execute("UPDATE app.jobs SET state = 'queued' WHERE state = 'waiting'").rowcount > 0
+
+    def wake(self) -> None:
+        """Start what can start now."""
+        self._after(_Effects())
+
+    def count_tokens(self, conn, run_id: UUID) -> None:
+        """A run's tokens and cost are what its paid calls say, dead attempts' too.
+        Set from the sum, never added to, so nothing is counted twice."""
+        conn.execute(
+            "UPDATE app.runs r SET input_tokens = t.i, output_tokens = t.o, "
+            "cost = round((t.i * %s::numeric + t.o * %s::numeric) / 1000000, 6) FROM "
+            "(SELECT coalesce(sum(input_tokens), 0) AS i, coalesce(sum(output_tokens), 0) AS o "
+            "FROM app.paid_calls WHERE run_id = %s) t WHERE r.id = %s",
+            (str(LLM_PRICE_INPUT), str(LLM_PRICE_OUTPUT), run_id, run_id))
 
     def save(self, conn, ws: Workspace, attempt_id: UUID) -> None:
         """ws.save, then let go of the sites that need nothing more. conn from as_attempt."""
@@ -440,14 +548,22 @@ class Jobs:
         effects = _Effects()
         with self._locked(owner) as conn:
             attempt = self._checked(conn, attempt_id, token, generation)
+            if outcome not in (OUTCOMES if attempt["phase"] == "analyze" else _CRAWL_OUTCOMES):
+                raise ValueError(f"a {attempt['phase']} attempt can't end with {outcome!r}")
             job = self._close(conn, attempt, "done", error)
-            if job["stop_requested"] or outcome == "stopped":
+            # A worker told to stop says "stopped" whatever the reason: it is found here.
+            key = conn.execute("SELECT state FROM app.key_refs").fetchone()
+            if job["stop_requested"]:  # the person, or a heartbeat that saw the limit
                 self._end(conn, job, "stopped", job["error"], effects)
-            elif outcome == "out_of_time":
+            elif outcome == "out_of_time" or (outcome == "stopped" and job["seconds_worked"] >= self.limit):
                 self._end(conn, job, "stopped", _TOO_LONG, effects)
+            elif outcome == "stopped" and attempt["phase"] == "analyze" and (key is None or key["state"] != "active"):
+                self._end(conn, job, "failed", _NO_KEY, effects)
             elif outcome == "key_rejected":
                 conn.execute("UPDATE app.key_refs SET state = 'rejected'")
                 self._end(conn, job, "failed", _NO_KEY, effects)
+            elif outcome in _FATAL:
+                self._end(conn, job, "failed", _FATAL[outcome], effects)
             elif job["failures"] >= MAX_FAILURES:
                 self._end(conn, job, "failed", _GAVE_UP, effects)
             else:
@@ -516,6 +632,7 @@ class Jobs:
 
     def _close(self, conn, attempt: dict, state: str, error: str | None) -> dict:
         """End an attempt and count its time and whether it got anywhere. Returns the job."""
+        conn.execute("SELECT app.lose_calls(%s)", (attempt["id"],))
         conn.execute("UPDATE app.attempts SET state = %s, finished_at = clock_timestamp(), error = %s WHERE id = %s",
                      (state, _clean(error), attempt["id"]))
         job = conn.execute(
@@ -611,16 +728,17 @@ class Jobs:
             if saved is None or saved["state"] != "active":
                 return self._end(conn, job, "failed", _NO_KEY, effects)
             key_slot = conn.execute("SELECT key_slot FROM app.users WHERE id = app.current_user_id()").fetchone()["key_slot"]
-        token = secrets.token_urlsafe(32)
+        attempt_id = uuid4()
+        token = self._token(attempt_id)
         generation = conn.execute(
             "UPDATE app.jobs SET state = 'running', generation = generation + 1, "
             "failures = CASE WHEN phase IS DISTINCT FROM %s THEN 0 ELSE failures END, phase = %s "
             "WHERE id = %s RETURNING generation", (phase, phase, job["id"])).fetchone()["generation"]
         attempt = conn.execute(
-            "INSERT INTO app.attempts (owner_id, job_id, phase, generation, token_hash, lease_until, todo, total) "
-            "VALUES (app.current_user_id(), %s, %s, %s, %s, clock_timestamp() + make_interval(secs => %s), %s, %s) "
+            "INSERT INTO app.attempts (owner_id, id, job_id, phase, generation, token_hash, lease_until, todo, total) "
+            "VALUES (app.current_user_id(), %s, %s, %s, %s, %s, clock_timestamp() + make_interval(secs => %s), %s, %s) "
             "RETURNING id, owner_id, lease_until",
-            (job["id"], phase, generation, _hash(token), self.launch_grace, todo, len(todo))).fetchone()
+            (attempt_id, job["id"], phase, generation, _hash(token), self.launch_grace, todo, len(todo))).fetchone()
         conn.execute("SELECT app.queue_working(%s, %s, %s)", (job["id"], attempt["id"], attempt["lease_until"]))
         effects.launches.append((attempt["owner_id"], job["id"], attempt["id"],
                                  "analyze" if phase == "analyze" else "crawl", token, key_slot))

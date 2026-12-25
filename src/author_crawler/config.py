@@ -40,6 +40,7 @@ CRAWL_RETRY_DELAY = 8.0   # seconds to wait before reading a blank or bot-wall p
 # Hosted only: sites at a time on a crawl job's 2 vCPUs. At 10 the processor can't keep
 # up: pages run out of time or lose their connection, and a list takes longer.
 HOSTED_CRAWL_CONCURRENCY = 4
+HOSTED_MARKDOWN_LIMIT = 1_000_000  # hosted only: characters of page text kept per site; workers cut at it too
 CRAWL_RECONNECT_CONCURRENCY = 3  # hosted only: sites at a time when lost connections are tried again
 CRAWL_SECOND_PASS_PAUSE = 5.0  # seconds before each site in the second pass, which takes blocked sites one at a time
 # -------

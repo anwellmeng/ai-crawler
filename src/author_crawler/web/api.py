@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
-from . import auth
+from . import auth, internal
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -59,10 +59,11 @@ class NewKey(BaseModel):
 
 class _Guard:
     """Around every request, before a route sees it: the headers on every reply, a
-    small body limit, and no change to anything unless our own page asked."""
+    small body limit, and no change to anything unless our own page asked. The
+    containers' routes have no cookie: a genuine token instead, and their own limits."""
 
-    def __init__(self, app, origin: str) -> None:
-        self.app, self.origin = app, origin
+    def __init__(self, app, origin: str, jobs=None) -> None:
+        self.app, self.origin, self.jobs = app, origin, jobs
 
     def _forged(self, method: str, headers: dict) -> bool:
         if method in ("GET", "HEAD"):
@@ -93,11 +94,17 @@ class _Guard:
             await JSONResponse({"detail": detail}, status)(scope, receive, add_headers)
 
         headers = dict(scope["headers"])
+        limit = MAX_BODY
+        if self.jobs is not None and scope["path"].startswith(internal.PREFIX):
+            # Before the body is read or the database asked: strangers cost nothing.
+            limit = internal.admit(self.jobs, scope["path"], headers.get(b"authorization", b"").decode("latin-1"))
+            if limit is None:
+                return await refuse(401, "not authorized")
         # The watchdog is a machine with a token of its own, and uses no cookie.
-        if scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
+        elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
         length = headers.get(b"content-length", b"")
-        if length.isdigit() and int(length) > MAX_BODY:
+        if length.isdigit() and int(length) > limit:
             return await refuse(413, "body too large")
         body = b""
         while True:  # counted as it arrives: the length header may be missing or wrong
@@ -105,7 +112,7 @@ class _Guard:
             if message["type"] != "http.request":
                 return
             body += message.get("body", b"")
-            if len(body) > MAX_BODY:
+            if len(body) > limit:
                 return await refuse(413, "body too large")
             if not message.get("more_body"):
                 break
@@ -130,7 +137,7 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
     if len(cookie_secret or "") < 32:
         raise ValueError("the cookie secret must be at least 32 characters")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(_Guard, origin=base_url.rstrip("/"))
+    app.add_middleware(_Guard, origin=base_url.rstrip("/"), jobs=jobs)
 
     @app.exception_handler(RequestValidationError)
     def invalid(request: Request, exc: RequestValidationError):
@@ -350,6 +357,15 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
         with job_errors():
             return jobs.resume(who["id"], known(run_id), idempotency_key(request))
 
+    @app.post("/api/runs/{run_id}/retry-charged")
+    def retry_charged(run_id: str, request: Request, who: dict = Depends(person)):
+        """Their agreement to pay again for the sites whose answer was lost."""
+        key = idempotency_key(request)
+        if key is None:
+            raise HTTPException(422, "an Idempotency-Key header is needed")
+        with job_errors():
+            return jobs.retry_unknown(who["id"], known(run_id), key)
+
     @app.post("/api/jobs/{job_id}/stop")
     def stop_job(job_id: str, who: dict = Depends(person)):
         with job_errors():
@@ -366,6 +382,9 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
                 raise HTTPException(401, "not authorized")
             jobs.sweep()  # a failure answers 500, and Cloud Tasks calls again
             return {"ok": True}
+
+    if jobs is not None:
+        internal.register(app, jobs)
 
     # ── The page ──────────────────────────────────────────────────────────────
 
