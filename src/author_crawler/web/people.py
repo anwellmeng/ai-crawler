@@ -18,6 +18,7 @@ from psycopg.rows import dict_row
 
 MAX_ACTIVE = 3
 _LOCK = 781202  # the same as the trigger's (migrations/0002)
+_JOBS_LOCK = 781203  # web/jobs.py's
 
 
 class PeopleError(RuntimeError):
@@ -68,9 +69,17 @@ def _person(conn: psycopg.Connection, user_id: UUID) -> dict:
     raise PeopleError("No such person.")
 
 
+def _wait_for_jobs(conn: psycopg.Connection) -> None:
+    """Before touching a person's row, always and before _LOCK. A job's transaction
+    holds this lock and needs that row for its foreign keys, and deactivating
+    takes this lock in a trigger: the other order can deadlock."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s)", (_JOBS_LOCK,))
+
+
 def set_active(conn: psycopg.Connection, user_id: UUID, active: bool) -> int | None:
     """Deactivating signs them out at once. Returns the key slot given up or given."""
     with conn.transaction():
+        _wait_for_jobs(conn)
         conn.execute("SELECT pg_advisory_xact_lock(%s)", (_LOCK,))
         person = _person(conn, user_id)
         if not active:
@@ -88,6 +97,7 @@ def set_active(conn: psycopg.Connection, user_id: UUID, active: bool) -> int | N
 def unbind(conn: psycopg.Connection, user_id: UUID) -> None:
     """Forget which Google account they signed in with, and sign them out."""
     with conn.transaction():
+        _wait_for_jobs(conn)
         _person(conn, user_id)
         conn.execute("UPDATE app.users SET google_sub = NULL WHERE id = %s", (user_id,))
         conn.execute("DELETE FROM app.sessions WHERE owner_id = %s", (user_id,))

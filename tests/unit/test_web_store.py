@@ -24,6 +24,9 @@ DENIED = (psycopg.errors.InsufficientPrivilege,)
 REFUSED = (psycopg.errors.InsufficientPrivilege, psycopg.errors.ForeignKeyViolation)
 
 
+UNREADABLE = ("sessions", "job_queue")      # nothing granted: reached only through narrow functions
+
+
 @unittest.skipUnless(URL, "TEST_DATABASE_URL is not set")
 class Base(unittest.TestCase):
     migrated = True
@@ -92,8 +95,13 @@ class TestPrivacy(Base):
                 "WHERE n.nspname = 'app' AND c.relkind IN ('r', 'p') ORDER BY 1")]
 
     def readable(self):
-        """All but sessions, which the app reaches only through functions."""
-        return [t for t in self.tables() if t != "sessions"]
+        """All but those the app reaches only through functions."""
+        return [t for t in self.tables() if t not in UNREADABLE]
+
+    def test_the_app_cannot_read_the_queue(self):
+        for sql in ("SELECT * FROM app.job_queue", "UPDATE app.job_queue SET slot = NULL", "DELETE FROM app.job_queue"):
+            with self.subTest(sql), self.assertRaises(DENIED), self.store.as_user(self.a) as conn:
+                conn.execute(sql)
 
     def test_the_app_cannot_read_sessions(self):
         for sql in ("SELECT * FROM app.sessions", "DELETE FROM app.sessions",
@@ -116,7 +124,7 @@ class TestPrivacy(Base):
                         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (f"app.{table}",)).fetchone()
                     self.assertTrue(enabled)
                     # Forced: also for the tables' owner. Not where sign-in must look before anyone is signed in.
-                    self.assertEqual(forced, table not in ("users", "sessions"))
+                    self.assertEqual(forced, table not in ("users", *UNREADABLE))
                     policies = conn.execute("SELECT qual, with_check FROM pg_policies WHERE schemaname = 'app' AND tablename = %s", (table,)).fetchall()
                     self.assertTrue(policies)
                     for qual, check in policies:

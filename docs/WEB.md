@@ -13,8 +13,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | 0.3 Unrecognised bot walls, failures under load | merged (#23) |
 | 1.1 Schema, migrations, row security | merged (#24) |
 | 1.2 Sign-in and keys | merged (#25), live on the test service |
-| 1.3 Workspace and parity | this PR |
-| 2.1 Jobs, slots, claims, leases, watchdog | next |
+| 1.3 Workspace and parity | merged (#26) |
+| 2.1 Jobs, slots, claims, leases, watchdog | this PR |
+| 2.2 Worker phases, paid-call records | next |
 | 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -70,6 +71,19 @@ The web app doesn't have its own copy of the rules. `web/workspace.py` fills a t
 - A mail domain nobody has looked up counts as a problem, so an address on it can't be sent until it is checked (`domains_to_check`, `store_domain_checks`).
 
 For Stage 2: two jobs must not work on the same site at once (the claims see to that), and a stopped job calls `bind_results(final=False)` before it saves.
+
+## Jobs
+
+A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks. Nothing is deployed yet, and the workers don't use it until 2.2.
+
+- **Every job transaction takes one lock first** (advisory lock 781203), so the rules hold with several web instances. Anything that changes a `users` row takes it before that row (`web/people.py`), or the two can deadlock.
+- **Two places** for everyone together, oldest ready job first. `app.job_queue` holds what must be compared between people. Like `sessions` it isn't forced and has no grants: the service reaches it only through narrow functions, and a person learns only their position.
+- **Claims:** one person's two jobs never work on the same site. A job left with only the other's sites gives its place back and waits, then adopts the results without a second charge. A refresh only accepts a crawl that began after it was asked for (`crawl_started_at`).
+- **Leases:** a worker's write is checked (token, generation, lease) in the transaction that makes it, so one that was replaced can change nothing.
+- **Giving up:** three attempts of a phase in a row that finish no site, or three failures to prepare a job, end it. So does 2 hours of work. It can be resumed.
+- **The watchdog** is one delayed Cloud Tasks call, set again only while a job is being worked on. It calls `POST /internal/watchdog` with a Google identity token. `GET /api/jobs` does its work if it was missed. With no jobs, nothing wakes the database.
+
+For 2.2: refuse a made-up attempt token before the database is asked, as session cookies are; use another prefix than `/internal/attempts/`, which is the pilot's; tokens spent by an attempt that died aren't counted yet. Known: stopping a queued job that can't be prepared gives an error until the job gives up by itself, about 7 minutes.
 
 ## Sign-in and keys
 

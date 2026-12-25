@@ -141,6 +141,11 @@ class Workspace:
             db.init_db()
             db.set_setting("reuse_days", reuse_days)
 
+    @property
+    def site_ids(self) -> dict[str, int]:
+        """url -> app.sites.id of the sites stored in Postgres."""
+        return dict(self._site_ids)
+
     def __enter__(self) -> Workspace:
         self._contexts = [db.using(self.path), runstate.in_time_zone(self.time_zone)]
         for context in self._contexts:
@@ -366,10 +371,11 @@ def _settings(row: dict | None) -> tuple[str, int]:
     return row.get("time_zone") or "UTC", row.get("reuse_days") or planning.DEFAULT_REUSE_DAYS
 
 
-def open_run(conn, run_id: UUID, *, markdown: bool = True) -> Workspace:
+def open_run(conn, run_id: UUID, *, markdown: bool = True, only: list[int] | None = None) -> Workspace:
     """A run of the person's, with its sites. conn is only used here. LookupError
     if they have no such run. markdown=False leaves page text out, for screens;
-    such a workspace never writes any."""
+    such a workspace never writes any. only: app.sites ids to take, for a job that
+    works on part of a run; the run's other sites are then not in it at all."""
     run = conn.execute(
         f"SELECT {', '.join('r.' + c for c in _RUN)}, r.created_at, s.time_zone, s.reuse_days "
         "FROM app.runs r LEFT JOIN app.user_settings s ON s.owner_id = r.owner_id WHERE r.id = %s",
@@ -383,7 +389,8 @@ def open_run(conn, run_id: UUID, *, markdown: bool = True) -> Workspace:
                         THEN s.markdown END AS markdown,
                    {', '.join('rs.' + c for c in _RUN_SITE)}
             FROM app.run_sites rs JOIN app.sites s ON s.owner_id = rs.owner_id AND s.id = rs.site_id
-            WHERE rs.run_id = %s ORDER BY rs.position""", (markdown, run_id)).fetchall()
+            WHERE rs.run_id = %s AND (%s::bigint[] IS NULL OR rs.site_id = ANY(%s::bigint[]))
+            ORDER BY rs.position""", (markdown, run_id, only, only)).fetchall()
     sources = conn.execute(f"SELECT site_id, {', '.join(_SOURCE)} FROM app.run_sources WHERE run_id = %s",
                            (run_id,)).fetchall()
     exclusions = conn.execute("SELECT address, excluded_at FROM app.run_exclusions WHERE run_id = %s",
@@ -401,7 +408,8 @@ def open_run(conn, run_id: UUID, *, markdown: bool = True) -> Workspace:
                           [[ws.run_id, s["url"], *_from_postgres(s, _RUN_SITE)] for s in sites])
         columns = ("run_id", "url", *_SOURCE)
         local.executemany(_insert("run_sources", columns, columns),
-                          [[ws.run_id, urls[s["site_id"]], *(s[c] for c in _SOURCE)] for s in sources])
+                          [[ws.run_id, urls[s["site_id"]], *(s[c] for c in _SOURCE)] for s in sources
+                           if s["site_id"] in urls])
         local.executemany("INSERT INTO run_exclusions (run_id, address, excluded_at) VALUES (?, ?, ?)",
                           [(ws.run_id, e["address"], _stamp(e["excluded_at"])) for e in exclusions])
     ws._seen = ws._read()
