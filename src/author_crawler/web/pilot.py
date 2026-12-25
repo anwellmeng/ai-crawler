@@ -28,6 +28,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
+from ..config import HOSTED_CRAWL_CONCURRENCY
 from ..utils import page_key
 
 MAX_BODY = 32 * 1024 * 1024
@@ -71,7 +72,7 @@ _TABLES = (
 
 class NewAttempt(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=MAX_URLS)
-    concurrency: int = Field(10, ge=1, le=20)
+    concurrency: int = Field(HOSTED_CRAWL_CONCURRENCY, ge=1, le=20)
     max_seconds: int = Field(3600, ge=1, le=7200)
     max_bytes: int | None = Field(None, ge=1)
 

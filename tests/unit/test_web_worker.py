@@ -124,6 +124,14 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
         self.assertIn("blocked:", c.rows[A]["error"])
         self.assertEqual(c.finished[0][0], "done")
 
+    async def test_a_dropped_connection_is_not_final_until_its_second_try(self):
+        lost = _fake_result(success=False, error_message=f"net::ERR_SOCKET_NOT_CONNECTED at {A}")
+        c = FakeCoordinator([A, B])
+        self.assertEqual(await self.go(c, FakeSite({A: [lost, _fake_result()]})), 0)
+        sends = [s for s in c.sends if s["url"] == A]
+        self.assertEqual((sends[-1]["status"], sends[-1]["final"]), ("crawled", True))
+        self.assertTrue(all(not s["final"] for s in sends[:-1]))
+
     async def test_stop_keeps_what_finished_and_the_next_attempt_does_the_rest(self):
         c = FakeCoordinator([A, B, C], stop_after=2)
         self.assertEqual(await self.go(c, SlowSite(slow=[C])), 0)

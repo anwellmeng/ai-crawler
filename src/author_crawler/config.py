@@ -37,6 +37,10 @@ CRAWL_KEYWORDS = ["contact","email"]
 CRAWL_PAGE_TIMEOUT = 30.0  # seconds a page may take to load (crawl4ai's own default is 60)
 CRAWL_SITE_BUDGET = 120.0  # seconds per site; once spent, its remaining contact pages are skipped
 CRAWL_RETRY_DELAY = 8.0   # seconds to wait before reading a blank or bot-wall page on the second try
+# Hosted only: sites at a time on a crawl job's 2 vCPUs. At 10 the processor can't keep
+# up: pages run out of time or lose their connection, and a list takes longer.
+HOSTED_CRAWL_CONCURRENCY = 4
+CRAWL_RECONNECT_CONCURRENCY = 3  # hosted only: sites at a time when lost connections are tried again
 CRAWL_SECOND_PASS_PAUSE = 5.0  # seconds before each site in the second pass, which takes blocked sites one at a time
 # -------
 # Blocked domains — URLs on these domains are skipped at ingest and stripped

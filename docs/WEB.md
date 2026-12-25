@@ -10,7 +10,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | merged (#21) |
 | Cloud pilot with made-up sites | passed 24 December 2026 (results below) |
 | Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
-| 0.3 Unrecognised bot walls, failures under load | next |
+| 0.3 Unrecognised bot walls, failures under load | this PR |
+| 1.1 Schema, migrations, row security | next |
 | 1 Identity and storage · 2 Working slice · 3 Awards · 4 Results and protection · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -127,3 +128,14 @@ That is over the 5-point line, hence the decision above. It is one sample, so th
 
 - **Walls that `check_page()` doesn't know** ("Performing security verification", "Checking the site connection security", "your request is being verified") were stored as the author's page. The `blocked` count alone said 2, not 11.
 - **Failures under load:** at 10 sites at a time, about 10 sites failed on Cloud Run (mostly `ERR_SOCKET_NOT_CONNECTED`) and loaded at 3 at a time. 153 seconds and 2.0 GB there, against 64 seconds on the Mac.
+
+Both are dealt with in 0.3. `check_page()` knows the three walls, for the CLI and desktop too. A hosted job crawls 4 sites at a time (`HOSTED_CRAWL_CONCURRENCY`) and tries a homepage that lost its connection once more at the end. Measured with heavy made-up HTTPS sites and the real worker:
+
+| Processors, sites | At a time | Failed | Seconds | Peak memory |
+|---|---|---|---|---|
+| 2, 30 | 10 | 0 | 104 to 118 | 2.9 to 3.2 GB |
+| 2, 30 | 4 | 0 | 74 to 76 | 1.4 GB |
+| 1, 20 | 10 | 8 to 20 | 75 to 122 | 2.7 to 2.9 GB |
+| 1, 20 | 4 | 0 | 99 | 1.4 GB |
+
+Moving the proxy to its own thread or process shortened its waits and saved no site, so it stayed where it is. The exact Cloud Run errors were not reproduced locally; that 4 at a time cures them there is likely, not shown.

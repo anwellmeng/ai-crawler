@@ -183,7 +183,7 @@ class _Job:
 
     def _changed(self, crawl_done: bool):
         """(url, what, item) for every finished site not yet sent as it is now."""
-        from ..crawl import _blocked_links
+        from ..crawl import _blocked_links, _lost_connection
 
         over = self.over_budget()
         with db.get_conn() as conn:
@@ -202,7 +202,9 @@ class _Job:
                                         (url,)).fetchone()["markdown"]
             # A failed re-crawl keeps earlier text in the row; it isn't this result.
             markdown = _clean(markdown[:BATCH_BYTES]) if status == "crawled" and markdown else None
-            final = not over and (crawl_done or not _blocked_links(error))
+            # A later pass of crawl() may still read a blocked or a dropped site.
+            unsettled = _blocked_links(error) or (status == "failed" and _lost_connection(error))
+            final = not over and (crawl_done or not unsettled)
             what = (status, hashlib.sha256((markdown or "").encode()).digest(), error, final)
             if self.sent.get(url) != what:
                 yield url, what, {"url": url, "status": status, "markdown": markdown,
