@@ -32,7 +32,8 @@ web = ["fastapi==0.168.4", "uvicorn==0.58.0", "psycopg[binary]==3.3.11",
        "openpyxl==3.1.5", "dnspython==2.9.2"]
 
 [tool.setuptools.package-data]
-author_crawler = ["ui/*", "web/migrations/*.sql", "web/static/*"]
+author_crawler = ["ui/*", "web/migrations/*.sql", "web/static/*",
+                  "web/static/app/index.html", "web/static/app/assets/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

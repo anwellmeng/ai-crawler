@@ -35,6 +35,7 @@ import logging
 import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Iterator, Protocol
 from uuid import UUID, uuid4
 
@@ -138,6 +139,54 @@ def _unavailable(exc: Exception) -> bool:
 
 def _clean(error: str | None) -> str | None:
     return redact(str(error))[:_ERROR_LENGTH] if error else None
+
+
+def iso(moment: datetime | None) -> str | None:
+    """ISO 8601 in UTC, whatever zone the database's connection is in."""
+    return moment.astimezone(timezone.utc).isoformat() if moment else None
+
+
+# Unfinished, or ended so lately that the page may not have seen it end.
+_ACTIVE = "j.state NOT IN ('done', 'stopped', 'failed') OR j.ended_at > now() - interval '10 minutes'"
+_STEPS = {"crawl": 1, "analyze": 2, "rescan": 3}
+
+
+def job_views(conn, where: str, params: list, limit: int) -> list[dict]:
+    """Jobs as the page shows them, newest first. `where` is on app.jobs as j."""
+    rows = conn.execute(
+        """SELECT j.id, j.run_id, j.kind, j.state, j.phase, j.error, j.stop_requested,
+                  j.created_at, j.started_at, j.ended_at, a.done, a.total, a.state AS attempt,
+                  CASE WHEN j.state = 'queued' THEN app.queue_position(j.id) END AS position,
+                  r.total AS sites, r.total - r.left_over AS finished, r.again, u.file_name, u.name,
+                  p.input, p.output,
+                  (SELECT count(*) """ + _UNKNOWN.replace("%s", "j.run_id") + """) AS unknown
+           FROM app.jobs j
+           JOIN app.runs u ON u.owner_id = j.owner_id AND u.id = j.run_id
+           LEFT JOIN app.attempts a ON a.owner_id = j.owner_id AND a.job_id = j.id AND a.state IN ('new', 'claimed')
+           CROSS JOIN LATERAL (
+               SELECT count(*) AS total,
+                      count(*) FILTER (WHERE (rs.result_id IS NULL OR rs.refresh_requested_at IS NOT NULL)
+                          AND (s.crawl_status = 'pending'
+                               OR (s.crawl_status = 'crawled' AND s.analyze_status = 'pending'))) AS left_over,
+                      -- analysing pages the rescan added
+                      coalesce(bool_or(s.rescanned AND rs.site_id = ANY(a.todo)), false) AS again
+               FROM app.run_sites rs JOIN app.sites s ON s.owner_id = rs.owner_id AND s.id = rs.site_id
+               WHERE rs.owner_id = j.owner_id AND rs.run_id = j.run_id) r
+           CROSS JOIN LATERAL (
+               SELECT coalesce(sum(c.input_tokens), 0) AS input, coalesce(sum(c.output_tokens), 0) AS output
+               FROM app.paid_calls c WHERE c.owner_id = j.owner_id AND c.run_id = j.run_id AND c.job_id = j.id) p
+           WHERE """ + where + " ORDER BY j.created_at DESC LIMIT %s", (*params, limit)).fetchall()
+    return [{"id": str(r["id"]), "run_id": str(r["run_id"]), "kind": r["kind"], "state": r["state"],
+             "phase": r["phase"], "position": r["position"], "stopping": r["stop_requested"],
+             "sites": {"done": r["finished"], "total": r["sites"]},
+             "progress": {"done": r["done"] or 0, "total": r["total"] or 0},
+             "charge_unknown": r["unknown"], "error": r["error"], "created_at": iso(r["created_at"]),
+             "started_at": iso(r["started_at"]), "ended_at": iso(r["ended_at"]),
+             # Its container hasn't asked for work yet: a minute or two on Google, each phase.
+             "starting": r["state"] == "running" and r["attempt"] == "new",
+             "step": 4 if r["phase"] == "analyze" and r["again"] else _STEPS.get(r["phase"]),
+             "cost": round((int(r["input"]) * LLM_PRICE_INPUT + int(r["output"]) * LLM_PRICE_OUTPUT) / 1_000_000, 6),
+             "file_name": r["file_name"], "name": r["name"]} for r in rows]
 
 
 class Jobs:
@@ -351,20 +400,21 @@ class Jobs:
 
     def status(self, user_id: UUID, job_id: UUID) -> dict:
         with self.store.as_user(user_id) as conn:
-            found = self._views(conn, job_id)
+            found = job_views(conn, "j.id = %s", [job_id], 1)
         if not found:
             raise NotFound("no such job")
         return found[0]
 
-    def list(self, user_id: UUID, limit: int = 50) -> list[dict]:
-        """Newest first. Does the watchdog's work first if it has been missed."""
+    def list(self, user_id: UUID, limit: int = 50, *, active: bool = False) -> list[dict]:
+        """Newest first; active: only the unfinished and the just ended. Does the
+        watchdog's work first if it has been missed."""
         try:
             if self._missed(user_id):
                 self.sweep()
         except Exception as exc:  # the list is still worth showing
             logger.error("could not sweep while listing: %s", type(exc).__name__)
         with self.store.as_user(user_id) as conn:
-            return self._views(conn, None, limit)
+            return job_views(conn, _ACTIVE if active else "true", [], limit)
 
     def _missed(self, user_id: UUID) -> bool:
         """An attempt of theirs long past its lease, or a job ready with a place free."""
@@ -373,32 +423,6 @@ class Jobs:
             if any(row["owner_id"] == user_id for row in overdue):
                 return True
             return conn.execute("SELECT 1 FROM app.queue_next('{}'::uuid[])").fetchone() is not None
-
-    def _views(self, conn, job_id: UUID | None, limit: int = 1) -> list[dict]:
-        rows = conn.execute(
-            """SELECT j.id, j.run_id, j.kind, j.state, j.phase, j.error, j.stop_requested,
-                      j.created_at, j.started_at, j.ended_at, a.done, a.total,
-                      CASE WHEN j.state = 'queued' THEN app.queue_position(j.id) END AS position,
-                      r.total AS sites, r.total - r.left_over AS finished,
-                      (SELECT count(*) """ + _UNKNOWN.replace("%s", "j.run_id") + """) AS unknown
-               FROM app.jobs j
-               LEFT JOIN app.attempts a ON a.owner_id = j.owner_id AND a.job_id = j.id AND a.state IN ('new', 'claimed')
-               CROSS JOIN LATERAL (
-                   SELECT count(*) AS total,
-                          count(*) FILTER (WHERE (rs.result_id IS NULL OR rs.refresh_requested_at IS NOT NULL)
-                              AND (s.crawl_status = 'pending'
-                                   OR (s.crawl_status = 'crawled' AND s.analyze_status = 'pending'))) AS left_over
-                   FROM app.run_sites rs JOIN app.sites s ON s.owner_id = rs.owner_id AND s.id = rs.site_id
-                   WHERE rs.owner_id = j.owner_id AND rs.run_id = j.run_id) r
-               WHERE %s::uuid IS NULL OR j.id = %s
-               ORDER BY j.created_at DESC LIMIT %s""", (job_id, job_id, limit)).fetchall()
-        stamp = lambda moment: moment.isoformat() if moment else None
-        return [{"id": str(r["id"]), "run_id": str(r["run_id"]), "kind": r["kind"], "state": r["state"],
-                 "phase": r["phase"], "position": r["position"], "stopping": r["stop_requested"],
-                 "sites": {"done": r["finished"], "total": r["sites"]},
-                 "progress": {"done": r["done"] or 0, "total": r["total"] or 0},
-                 "charge_unknown": r["unknown"], "error": r["error"], "created_at": stamp(r["created_at"]),
-                 "started_at": stamp(r["started_at"]), "ended_at": stamp(r["ended_at"])} for r in rows]
 
     # ── What a worker asks (its routes come in 2.2) ───────────────────────────
 

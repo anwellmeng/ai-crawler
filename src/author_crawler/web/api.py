@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
-from . import auth, internal
+from . import auth, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -31,7 +31,11 @@ from .keys import check_key as ask_anthropic
 logger = logging.getLogger(__name__)
 
 STATIC = Path(__file__).resolve().parent / "static"
+APP = STATIC / "app"          # the built page (npm run build in webui/); not in git
 MAX_BODY = 64 * 1024
+MAX_START_BODY = 4 * 1024 * 1024   # a start can name thousands of websites
+_UPLOAD_PATH = "/api/reviews"
+_ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
 SIGNIN_COOKIE = "__Host-signin"
@@ -62,8 +66,9 @@ class _Guard:
     small body limit, and no change to anything unless our own page asked. The
     containers' routes have no cookie: a genuine token instead, and their own limits."""
 
-    def __init__(self, app, origin: str, jobs=None) -> None:
-        self.app, self.origin, self.jobs = app, origin, jobs
+    def __init__(self, app, origin: str, jobs=None, signed_in=None) -> None:
+        """signed_in(scope) -> bool: asked before a large body is read."""
+        self.app, self.origin, self.jobs, self.signed_in = app, origin, jobs, signed_in
 
     def _forged(self, method: str, headers: dict) -> bool:
         if method in ("GET", "HEAD"):
@@ -80,12 +85,16 @@ class _Guard:
             return await self.app(scope, receive, send)
         started = False
         static = scope["path"].startswith("/static/")
+        asset = scope["path"].startswith(_ASSETS)
 
         async def add_headers(message):
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
-                extra = dict(_HEADERS, **({} if static else {"cache-control": "no-store"}))
+                if asset and message["status"] in (200, 304):
+                    extra = dict(_HEADERS, **{"cache-control": "public, max-age=31536000, immutable"})
+                else:
+                    extra = dict(_HEADERS, **({} if static and not asset else {"cache-control": "no-store"}))
                 kept = [(k, v) for k, v in message.get("headers", []) if k.decode("latin-1") not in extra]
                 message = {**message, "headers": kept + [(k.encode(), v.encode()) for k, v in extra.items()]}
             await send(message)
@@ -94,7 +103,7 @@ class _Guard:
             await JSONResponse({"detail": detail}, status)(scope, receive, add_headers)
 
         headers = dict(scope["headers"])
-        limit = MAX_BODY
+        limit, too_large = MAX_BODY, "body too large"
         if self.jobs is not None and scope["path"].startswith(internal.PREFIX):
             # Before the body is read or the database asked: strangers cost nothing.
             limit = internal.admit(self.jobs, scope["path"], headers.get(b"authorization", b"").decode("latin-1"))
@@ -103,20 +112,31 @@ class _Guard:
         # The watchdog is a machine with a token of its own, and uses no cookie.
         elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
+        elif scope["method"] == "POST" and scope["path"].startswith(_UPLOAD_PATH):
+            try:
+                known = await asyncio.to_thread(self.signed_in, scope)
+            except psycopg.Error:
+                return await refuse(503, "the database is unavailable; try again")
+            if not known:
+                return await refuse(401, "not signed in")
+            if scope["path"] == _UPLOAD_PATH:
+                limit, too_large = upload.MAX_UPLOAD, "That file is larger than 5 MB."
+            else:
+                limit = MAX_START_BODY
         length = headers.get(b"content-length", b"")
         if length.isdigit() and int(length) > limit:
-            return await refuse(413, "body too large")
-        body = b""
+            return await refuse(413, too_large)
+        body = bytearray()
         while True:  # counted as it arrives: the length header may be missing or wrong
             message = await receive()
             if message["type"] != "http.request":
                 return
             body += message.get("body", b"")
             if len(body) > limit:
-                return await refuse(413, "body too large")
+                return await refuse(413, too_large)
             if not message.get("more_body"):
                 break
-        replay = [{"type": "http.request", "body": body, "more_body": False}]
+        replay = [{"type": "http.request", "body": bytes(body), "more_body": False}]
 
         async def again():
             return replay.pop() if replay else await receive()
@@ -137,7 +157,12 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
     if len(cookie_secret or "") < 32:
         raise ValueError("the cookie secret must be at least 32 characters")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(_Guard, origin=base_url.rstrip("/"), jobs=jobs)
+
+    def signed_in(scope) -> bool:
+        hashed = session_hash(Request(scope))
+        return bool(hashed) and store.session_user(hashed) is not None
+
+    app.add_middleware(_Guard, origin=base_url.rstrip("/"), jobs=jobs, signed_in=signed_in)
 
     @app.exception_handler(RequestValidationError)
     def invalid(request: Request, exc: RequestValidationError):
@@ -328,8 +353,8 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
             raise HTTPException(404, "not found") from None
 
     @contextmanager
-    def job_errors():
-        if jobs is None:
+    def job_errors(needs_jobs: bool = True):
+        if jobs is None and needs_jobs:
             raise HTTPException(503, "searches can't be run here yet")
         try:
             yield
@@ -372,8 +397,8 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
             return jobs.stop(who["id"], known(job_id))
 
     @app.get("/api/jobs")
-    def list_jobs(who: dict = Depends(person)):
-        return {"jobs": [] if jobs is None else jobs.list(who["id"])}
+    def list_jobs(active: bool = False, who: dict = Depends(person)):
+        return {"jobs": [] if jobs is None else jobs.list(who["id"], active=active)}
 
     if jobs is not None and watchdog_caller is not None:
         @app.post(WATCHDOG_PATH)
@@ -386,6 +411,9 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
     if jobs is not None:
         internal.register(app, jobs)
 
+    screens.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
+                     idempotency_key=idempotency_key)
+
     # ── The page ──────────────────────────────────────────────────────────────
 
     @app.get("/health")
@@ -394,7 +422,8 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
 
     @app.get("/")
     def page():
-        return FileResponse(STATIC / "page.html")
+        built = APP / "index.html"  # without it (tests, a checkout without Node) the plain page
+        return FileResponse(built if built.is_file() else STATIC / "page.html")
 
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
     return app

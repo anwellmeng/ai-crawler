@@ -42,3 +42,8 @@ data/pipeline.db-wal
 deploy/pilot.env
 .neon
 node_modules/
+
+# The web page (webui/): packages and built files
+webui/node_modules/
+webui/dist/
+src/author_crawler/web/static/app/
