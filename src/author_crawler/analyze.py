@@ -29,7 +29,7 @@ _create_with_retry and _reply_text.
 """
 from __future__ import annotations
 
-import asyncio, json, logging, os, random
+import asyncio, json, logging, os, random, re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -155,6 +155,17 @@ ABORTED = 2
 class StageAbort(Exception):
     """Raised by a worker to stop the whole analyze stage."""
 
+
+class Held(Exception):
+    """A gate's refusal: this request mustn't be sent. The row stays pending."""
+
+# A gate, for a caller that has to account for every paid request (the hosted
+# analyze worker), passed to analyze():
+#   await gate.before_send(url)        before each HTTP try; raises Held
+#   gate.after_reply(url, message, error)   what came of that try
+#   gate.abort()                       the stage is stopping; send nothing more
+# url is None for the test request (_probe).
+
 try:
     import tiktoken
     _ENC = tiktoken.get_encoding("cl100k_base")
@@ -162,16 +173,30 @@ except Exception:
     _ENC = None
 
 
+# tiktoken takes time quadratic in an unbroken run of characters (80,000 emoji:
+# 26 s; a million: an hour), so a page with a long one is encoded in pieces.
+_LONG_RUN = 1_000
+
+
+def _encode(text: str) -> list[int]:
+    """The tokens of a page's text, whatever a page holds: "<|endoftext|>" written
+    on it is just text, not a reason to fail."""
+    runs = max(map(len, text.split()), default=0), max(map(len, re.findall(r"\s+", text)), default=0)
+    step = _LONG_RUN if max(runs) > _LONG_RUN else max(len(text), 1)
+    return [token for i in range(0, len(text), step)
+            for token in _ENC.encode(text[i:i + step], disallowed_special=())]
+
+
 def _token_count(text: str) -> int:
     if _ENC:
-        return len(_ENC.encode(text))
+        return len(_encode(text))
     return len(text) // 4
 
 
 def _truncate(text: str, limit: int) -> str:
     if _ENC is None:
         return text[: limit * 4]
-    tokens = _ENC.encode(text)
+    tokens = _encode(text)
     if len(tokens) <= limit:
         return text
     return _ENC.decode(tokens[:limit])
@@ -364,14 +389,14 @@ def _is_transient(exc: APIError) -> bool:
     return isinstance(exc, _RETRYABLE) and not isinstance(exc, _SPEND_LIMIT)
 
 
-async def _stops_stage(client: AsyncAnthropic, exc: APIStatusError) -> bool:
+async def _stops_stage(client: AsyncAnthropic, exc: APIStatusError, gate=None) -> bool:
     """True if this error would fail every row, not just this one."""
     if isinstance(exc, _SPEND_LIMIT) or exc.status_code in _FATAL_STATUS:
         return True
     if exc.status_code in _AMBIGUOUS_STATUS:
         # Bad page, or our own spend limit / permissions? Ask with a request
         # that is known to be good.
-        problem = await _probe(client)
+        problem = await _probe(client, gate)
         return problem is not None and not _is_transient(problem)
     return False
 
@@ -383,11 +408,12 @@ async def _analyze_one(
     markdown: str,
     aborted: asyncio.Event,
     usage: Usage | None = None,
+    gate=None,
 ) -> Outcome:
     async with semaphore:
         # A queued worker can get the slot before the main coroutine cancels it.
         if aborted.is_set():
-            raise asyncio.CancelledError
+            raise Held if gate else asyncio.CancelledError
         tok = _token_count(markdown)
 
         if tok < _MIN_USEFUL_TOKENS:
@@ -399,7 +425,7 @@ async def _analyze_one(
             logger.info("Truncated %s (%d → %d tokens)", url, tok, LLM_TOKEN_LIMIT)
 
         try:
-            message = await _create_with_retry(client, url, text)
+            message = await _create_with_retry(client, url, text, gate)
             mine = Usage()
             mine.add(message)
             if usage is not None:
@@ -416,10 +442,12 @@ async def _analyze_one(
                 _email_sources(author + rep + check, markdown),
                 mine.input_tokens, mine.output_tokens,
             )
+        except Held:
+            raise
         except (json.JSONDecodeError, ValueError) as exc:
             return Outcome(url, "failed", f"invalid response: {exc}")
         except APIStatusError as exc:
-            if await _stops_stage(client, exc):
+            if await _stops_stage(client, exc, gate):
                 aborted.set()
                 raise StageAbort(f"HTTP {exc.status_code}: {exc}") from exc
             return Outcome(url, "failed", str(exc))
@@ -443,9 +471,10 @@ def build_request(markdown: str) -> dict:
     }
 
 
-def make_client() -> AsyncAnthropic | None:
-    """Return an Anthropic client, or None if no API key is set."""
-    api_key = os.getenv("ANTHROPIC_API_KEY")
+def make_client(api_key: str | None = None) -> AsyncAnthropic | None:
+    """Return an Anthropic client for api_key, or for the one in the environment;
+    None if there is neither."""
+    api_key = api_key or os.getenv("ANTHROPIC_API_KEY")
     if not api_key:
         return None
     return AsyncAnthropic(
@@ -471,12 +500,26 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
     return min(delay, _MAX_DELAY) + random.uniform(0, 0.5)
 
 
-async def _create_with_retry(client: AsyncAnthropic, url: str, markdown: str):
+async def _send(client: AsyncAnthropic, url: str | None, markdown: str, gate):
+    """One HTTP try, through the gate if there is one."""
+    if gate is None:
+        return await client.messages.create(**build_request(markdown))
+    await gate.before_send(url)
+    try:
+        message = await client.messages.create(**build_request(markdown))
+    except Exception as exc:
+        gate.after_reply(url, None, exc)
+        raise
+    gate.after_reply(url, message, None)
+    return message
+
+
+async def _create_with_retry(client: AsyncAnthropic, url: str, markdown: str, gate=None, *, probe: bool = False):
     """Call the messages endpoint, retrying transient errors with exponential
     backoff. Non-transient errors, and spend limits, propagate immediately."""
     for attempt in range(_MAX_RETRIES):
         try:
-            return await client.messages.create(**build_request(markdown))
+            return await _send(client, None if probe else url, markdown, gate)
         except _RETRYABLE as exc:
             if isinstance(exc, _SPEND_LIMIT) or attempt == _MAX_RETRIES - 1:
                 raise
@@ -488,10 +531,10 @@ async def _create_with_retry(client: AsyncAnthropic, url: str, markdown: str):
             await asyncio.sleep(delay)
 
 
-async def _probe(client: AsyncAnthropic) -> APIError | None:
+async def _probe(client: AsyncAnthropic, gate=None) -> APIError | None:
     """Send one small request of the real shape. Returns its error, or None."""
     try:
-        await _create_with_retry(client, "preflight", _PREFLIGHT_TEXT)
+        await _create_with_retry(client, "preflight", _PREFLIGHT_TEXT, gate, probe=True)
     except APIError as exc:
         return exc
     return None
@@ -518,10 +561,13 @@ async def check_llm() -> str | None:
 async def analyze(
     concurrency: int | None = None, on_progress=None, batch_id: int | None = None,
     usage: Usage | None = None, run_id: int | None = None,
+    client: AsyncAnthropic | None = None, gate=None,
 ) -> int:
     """on_progress("analyze", done, total) follows every row; batch_id limits
     the work to that ingestion's rows, run_id to a run's sites (it wins);
-    `usage` is filled in as replies arrive."""
+    `usage` is filled in as replies arrive. A `client` passed in is the caller's
+    to close. With a `gate`, a stage that stops early lets the requests in flight
+    finish, since they are paid for, and stores their results."""
     where, params = scope(run_id, batch_id)
     with get_conn() as conn:
         rows = conn.execute(
@@ -534,7 +580,9 @@ async def analyze(
         print("No rows ready to analyze.")
         return 0
 
-    client = make_client()
+    ours = client is None
+    if ours:
+        client = make_client()
     if client is None:
         print("Error: ANTHROPIC_API_KEY is not set.")
         return ABORTED
@@ -550,14 +598,24 @@ async def analyze(
         on_progress("analyze", 0, len(rows))
     tasks = [
         asyncio.create_task(
-            _analyze_one(client, semaphore, row["url"], row["markdown"] or "", aborted, usage)
+            _analyze_one(client, semaphore, row["url"], row["markdown"] or "", aborted, usage, gate)
         )
         for row in rows
     ]
 
+    stopped: StageAbort | None = None
     try:
         for coro in asyncio.as_completed(tasks):
-            out = await coro
+            try:
+                out = await coro
+            except Held:
+                continue
+            except StageAbort as abort:
+                if gate is None:
+                    raise
+                stopped = stopped or abort
+                gate.abort()
+                continue
             if out.status == "done":
                 _mark_done(
                     out.url, out.author, out.rep, out.check, out.contact_links,
@@ -577,6 +635,8 @@ async def analyze(
                 print(f"  {completed}/{len(rows)} complete …")
             if on_progress:
                 on_progress("analyze", completed, len(rows))
+        if stopped:
+            raise stopped
     except StageAbort as abort:
         left = len(rows) - done - failed - skipped
         print(f"Analyze aborted: {abort}")
@@ -588,7 +648,8 @@ async def analyze(
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        await client.close()
+        if ours:
+            await client.close()
 
     print(f"Analyze complete: {done} done, {failed} failed, {skipped} skipped.")
     return 1 if failed and not done else 0

@@ -14,8 +14,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | 1.1 Schema, migrations, row security | merged (#24) |
 | 1.2 Sign-in and keys | merged (#25), live on the test service |
 | 1.3 Workspace and parity | merged (#26) |
-| 2.1 Jobs, slots, claims, leases, watchdog | this PR |
-| 2.2 Worker phases, paid-call records | next |
+| 2.1 Jobs, slots, claims, leases, watchdog | merged (#27) |
+| 2.2 Worker phases, paid-call records | this PR |
+| 2.3 React shell, upload, review, progress, results | next |
 | 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -74,7 +75,7 @@ For Stage 2: two jobs must not work on the same site at once (the claims see to 
 
 ## Jobs
 
-A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks. Nothing is deployed yet, and the workers don't use it until 2.2.
+A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks. Not deployed yet.
 
 - **Every job transaction takes one lock first** (advisory lock 781203), so the rules hold with several web instances. Anything that changes a `users` row takes it before that row (`web/people.py`), or the two can deadlock.
 - **Two places** for everyone together, oldest ready job first. `app.job_queue` holds what must be compared between people. Like `sessions` it isn't forced and has no grants: the service reaches it only through narrow functions, and a person learns only their position.
@@ -83,7 +84,27 @@ A job is one search over one run; an attempt is one container's work on one phas
 - **Giving up:** three attempts of a phase in a row that finish no site, or three failures to prepare a job, end it. So does 2 hours of work. It can be resumed.
 - **The watchdog** is one delayed Cloud Tasks call, set again only while a job is being worked on. It calls `POST /internal/watchdog` with a Google identity token. `GET /api/jobs` does its work if it was missed. With no jobs, nothing wakes the database.
 
-For 2.2: refuse a made-up attempt token before the database is asked, as session cookies are; use another prefix than `/internal/attempts/`, which is the pilot's; tokens spent by an attempt that died aren't counted yet. Known: stopping a queued job that can't be prepared gives an error until the job gives up by itself, about 7 minutes.
+Known: stopping a queued job that can't be prepared gives an error until the job gives up by itself, about 7 minutes.
+
+## The containers of a job
+
+All calls are `POST /internal/work/{attempt}/…` (`web/internal.py`), with the attempt's token. The token is signed, so a made-up one is refused before its body is read or the database asked. `/internal/attempts/` is the pilot's older contract.
+
+| Call | Does |
+|---|---|
+| `claim` | Takes the attempt over; returns the phase, the limits and, for an analysis, which version of the key to read. |
+| `sites` | The attempt's sites, a page at a time, with their text where the phase needs it. |
+| `sending` | Analysis only: records requests that are about to leave, and says which may. |
+| `results` | What became of each site, by its number in the attempt's list. |
+| `heartbeat`, `finish` | As under Jobs. |
+
+- **What a container may say** is decided in `web/work.py`. The crawl container opens strangers' pages and isn't trusted: it can report a page, once, for the sites it was given, and nothing else (no addresses, no other sites, nothing about the key). The analyze container (`web/analyze_worker.py`, `deploy/analyze.Dockerfile`) has one person's key and opens no page.
+- **One bad site** never ends a search: text is cut at `HOSTED_MARKDOWN_LIMIT`, and a report the service refuses is sent again site by site, the refused one as failed.
+- `web/work.py` writes what `crawl._mark_*` and `analyze._mark_*` write, in SQL of its own: change both together. `tests/unit/test_web_work.py` compares the two.
+
+**Paid requests** (`migrations/0004_paid_calls.sql`). Each is recorded before it leaves; if it can't be, it isn't sent. If the container dies before the answer is stored, the request is `unknown` and its site `failed` with a fixed reason, so nothing asks Claude again by itself. The person agrees with `POST /api/runs/{id}/retry-charged`, which queues just those sites; the job view counts them (`charge_unknown`). A run's tokens and cost are the sum of its requests, lost attempts included; what an `unknown` one cost isn't known and isn't in it. Refused keys, spend limits and a missing model end a job at once with a message.
+
+For 2.3: a new search that includes such a site asks Claude again, so the review must say so first.
 
 ## Sign-in and keys
 
@@ -152,7 +173,7 @@ TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m
 Costs money and creates cloud resources: only with the owner's go-ahead. `PROJECT` goes in `deploy/pilot.env` (untracked). `--dry-run` prints every command without running it.
 
 ```bash
-deploy/pilot.sh setup       # APIs, image store, two accounts (the crawl one has no permissions), two secrets
+deploy/pilot.sh setup       # APIs, image store, accounts (the crawl one has no permissions), secrets, the watchdog's queue
 deploy/pilot.sh build       # amd64 images
 deploy/pilot.sh deploy      # the web service and the two jobs; prints the service's address
 deploy/pilot.sh check       # the isolation check, on Cloud Run

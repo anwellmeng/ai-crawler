@@ -44,7 +44,8 @@ def from_env():
     if queue:
         project, region, account = _env("GOOGLE_CLOUD_PROJECT"), _env("CLOUD_REGION"), _env("WATCHDOG_ACCOUNT")
         url = base_url + api.WATCHDOG_PATH
-        jobs = Jobs(store, CloudRunJobs(project, region), CloudTasks(project, region, queue, url, account))
+        jobs = Jobs(store, CloudRunJobs(project, region), CloudTasks(project, region, queue, url, account),
+                    secret=_env("COOKIE_SECRET"))  # also signs attempt tokens, under another label
         caller = google_caller(url, account)
     app = api.create_app(
         store=store, jobs=jobs, watchdog_caller=caller,

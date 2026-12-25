@@ -101,7 +101,8 @@ def _contact_links(result, base_url: str, limit: int) -> list[str]:
 
 # ── Page health ───────────────────────────────────────────────────────────────
 
-_EMAIL_RE = re.compile(r"[\w.+%-]+@[\w-]+\.[\w.-]+")
+# Bounded as a real address is: unbounded, a long run of letters takes quadratic time.
+_EMAIL_RE = re.compile(r"[\w.+%-]{1,64}@[\w-]{1,255}\.[\w.-]+")
 _SHORT = 1_000  # a bot wall or parked notice is short; a real page is not
 _BOT_WALL = (
     "checking your browser", "just a moment", "verify you are human",

@@ -7,6 +7,9 @@
 # PROJECT and REGION come from the environment, else from deploy/pilot.env (untracked).
 # deploy also needs GOOGLE_CLIENT_ID (the sign-in's OAuth client) and BASE_URL
 # (the service's own https address, known after the first deploy) from there.
+# The app's own searches use the jobs crawl and analyze-1..3, one Cloud Tasks
+# queue (the watchdog) and an account per analyze job. Apply the migrations
+# (web/migrate.py) before deploying a version that has new ones.
 # Images are tagged with the git commit ("-dirty" with uncommitted changes), and
 # deploy uses that tag; IMAGE_TAG=... picks another, e.g. to roll back.
 # Creating cloud resources costs money and needs the owner's go-ahead.
@@ -58,6 +61,15 @@ CLIENT_SECRET=web-oauth-client-secret
 COOKIE_SECRET=web-cookie-secret
 CONFIG_SECRETS=("$DB_SECRET" "$ADMIN_SECRET" "$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
 KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web service fills them
+APP_CRAWL_JOB=crawl         # the job system's, run by the web service (web/launch.py)
+ANALYZE_JOBS=(analyze-1 analyze-2 analyze-3)   # each with its own account, reading only its own key
+QUEUE=watchdog
+WATCHDOG_ACCOUNT=watchdog   # no roles: its identity token is how the service knows the watchdog
+# Running a job with another environment (the attempt and its token) needs
+# run.jobs.runWithOverrides, which plain run.invoker lacks. This is the narrowest
+# predefined role with it and run.executions.cancel; it is granted on each job only.
+RUN_ROLE=roles/run.jobsExecutorWithOverrides
+WATCHDOG_EMAIL="$WATCHDOG_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 WEB_EMAIL="$WEB_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 CRAWL_EMAIL="$CRAWL_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 REGISTRY="$REGION-docker.pkg.dev"
@@ -148,7 +160,7 @@ create_key_secret() {
 
 setup() {
   run gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
-    secretmanager.googleapis.com iam.googleapis.com --project="$PROJECT"
+    secretmanager.googleapis.com iam.googleapis.com cloudtasks.googleapis.com --project="$PROJECT"
 
   if ! exists gcloud artifacts repositories describe "$REPO" --project="$PROJECT" --location="$REGION"; then
     run gcloud artifacts repositories create "$REPO" --project="$PROJECT" --location="$REGION" \
@@ -169,7 +181,7 @@ JSON
   rm -f "$policy"
 
   local account
-  for account in "$WEB_ACCOUNT" "$CRAWL_ACCOUNT"; do
+  for account in "$WEB_ACCOUNT" "$CRAWL_ACCOUNT" "$WATCHDOG_ACCOUNT" "${ANALYZE_JOBS[@]}"; do
     if ! exists gcloud iam service-accounts describe "$account@$PROJECT.iam.gserviceaccount.com" \
         --project="$PROJECT"; then
       run gcloud iam service-accounts create "$account" --project="$PROJECT"
@@ -185,6 +197,26 @@ JSON
   for name in "${KEY_SECRETS[@]}"; do
     create_key_secret "$name"
   done
+  # analyze-N reads claude-key-N and nothing else.
+  local number
+  for number in 1 2 3; do
+    run gcloud secrets add-iam-policy-binding "claude-key-$number" --project="$PROJECT" \
+      --member="serviceAccount:analyze-$number@$PROJECT.iam.gserviceaccount.com" \
+      --role=roles/secretmanager.secretAccessor
+  done
+
+  if ! exists gcloud tasks queues describe "$QUEUE" --project="$PROJECT" --location="$REGION"; then
+    run gcloud tasks queues create "$QUEUE" --project="$PROJECT" --location="$REGION"
+  fi
+  # A sweep that keeps failing must not be repeated for ever; the service sets a
+  # new one at the next thing that happens.
+  run gcloud tasks queues update "$QUEUE" --project="$PROJECT" --location="$REGION" \
+    --max-attempts=10 --min-backoff=10s --max-backoff=300s --max-doublings=5
+  # The web service may add tasks to this queue, signed as the watchdog's account.
+  run gcloud tasks queues add-iam-policy-binding "$QUEUE" --project="$PROJECT" --location="$REGION" \
+    --member="serviceAccount:$WEB_EMAIL" --role=roles/cloudtasks.enqueuer
+  run gcloud iam service-accounts add-iam-policy-binding "$WATCHDOG_EMAIL" --project="$PROJECT" \
+    --member="serviceAccount:$WEB_EMAIL" --role=roles/iam.serviceAccountUser
 }
 
 build() {
@@ -192,6 +224,7 @@ build() {
   run docker buildx build --platform linux/amd64 -f deploy/crawl.Dockerfile -t "$IMAGES/crawl:$IMAGE_TAG" -t "$IMAGES/crawl:latest" --push .
   run docker buildx build --platform linux/amd64 -f deploy/pilot.Dockerfile \
     --build-arg "BASE=$IMAGES/crawl:$IMAGE_TAG" -t "$IMAGES/pilot:$IMAGE_TAG" -t "$IMAGES/pilot:latest" --push .
+  run docker buildx build --platform linux/amd64 -f deploy/analyze.Dockerfile -t "$IMAGES/analyze:$IMAGE_TAG" -t "$IMAGES/analyze:latest" --push .
   run docker buildx build --platform linux/amd64 -f deploy/web.Dockerfile -t "$IMAGES/web:$IMAGE_TAG" -t "$IMAGES/web:latest" --push .
 }
 
@@ -203,10 +236,29 @@ deploy() {
   # Open to the internet on purpose: the service does its own sign-in, checks its
   # own tokens, and the job has no Google identity worth anything to present.
   # A request body of up to 32 MB is held in memory, so few requests at once.
+  # The app's jobs first, so the service never names one that isn't there. The
+  # attempt and its token are given per execution; COORDINATOR_URL is the service.
+  local coordinator="COORDINATOR_URL=${BASE_URL:-https://BASE_URL}" number job
+  run gcloud run jobs deploy "$APP_CRAWL_JOB" --project="$PROJECT" --region="$REGION" \
+    --image="$IMAGES/crawl:$IMAGE_TAG" --service-account="$CRAWL_EMAIL" --cpu=2 --memory=4Gi \
+    --max-retries=0 --task-timeout=120m --tasks=1 "--set-env-vars=$coordinator" \
+    --command=python3 "--args=-m,author_crawler.web.worker,jobs"
+  for number in 1 2 3; do
+    # The key is read once, from Secret Manager, at the version the service names.
+    run gcloud run jobs deploy "analyze-$number" --project="$PROJECT" --region="$REGION" \
+      --image="$IMAGES/analyze:$IMAGE_TAG" --service-account="analyze-$number@$PROJECT.iam.gserviceaccount.com" \
+      --cpu=1 --memory=1Gi --max-retries=0 --task-timeout=120m --tasks=1 \
+      "--set-env-vars=$coordinator,CLAUDE_KEY_SECRET=projects/$PROJECT/secrets/claude-key-$number"
+  done
+  for job in "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
+    run gcloud run jobs add-iam-policy-binding "$job" --project="$PROJECT" --region="$REGION" \
+      --member="serviceAccount:$WEB_EMAIL" --role="$RUN_ROLE"
+  done
+
   run gcloud run deploy "$SERVICE" --project="$PROJECT" --region="$REGION" \
     --image="$IMAGES/web:$IMAGE_TAG" --service-account="$WEB_EMAIL" --allow-unauthenticated \
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
-    "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT" \
+    "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL" \
     "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,PILOT_DATABASE_URL=$DB_SECRET:latest,PILOT_ADMIN_TOKEN=$ADMIN_SECRET:latest"
 
   # Jobs always run in the second generation environment. COORDINATOR_URL and the
@@ -246,9 +298,10 @@ remove() {
 }
 
 teardown() {
-  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CRAWL_JOB and $CHECK_JOB,"
+  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CRAWL_JOB, $CHECK_JOB,"
+  echo "$APP_CRAWL_JOB and ${ANALYZE_JOBS[*]}, the queue $QUEUE (its name can't be used again for some days),"
   echo "the secrets ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
-  echo "the service accounts $WEB_ACCOUNT and $CRAWL_ACCOUNT,"
+  echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT and ${ANALYZE_JOBS[*]},"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
   if [ "$DRY_RUN" -eq 0 ]; then
     local answer=""
@@ -262,17 +315,21 @@ teardown() {
   remove gcloud run services describe "$SERVICE" "${where[@]}" -- \
     gcloud run services delete "$SERVICE" "${where[@]}" --quiet
   local job
-  for job in "$CRAWL_JOB" "$CHECK_JOB"; do
+  for job in "$CRAWL_JOB" "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
     remove gcloud run jobs describe "$job" "${where[@]}" -- \
       gcloud run jobs delete "$job" "${where[@]}" --quiet
   done
+  remove gcloud tasks queues describe "$QUEUE" --project="$PROJECT" --location="$REGION" -- \
+    gcloud tasks queues delete "$QUEUE" --project="$PROJECT" --location="$REGION" --quiet
   local secret
   for secret in "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
     remove gcloud secrets describe "$secret" --project="$PROJECT" -- \
       gcloud secrets delete "$secret" --project="$PROJECT" --quiet
   done
   local email
-  for email in "$WEB_EMAIL" "$CRAWL_EMAIL"; do
+  local analyze_emails=()
+  for job in "${ANALYZE_JOBS[@]}"; do analyze_emails+=("$job@$PROJECT.iam.gserviceaccount.com"); done
+  for email in "$WEB_EMAIL" "$CRAWL_EMAIL" "$WATCHDOG_EMAIL" "${analyze_emails[@]}"; do
     remove gcloud iam service-accounts describe "$email" --project="$PROJECT" -- \
       gcloud iam service-accounts delete "$email" --project="$PROJECT" --quiet
   done
