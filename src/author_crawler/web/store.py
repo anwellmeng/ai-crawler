@@ -61,6 +61,13 @@ class Store:
         with self._as_app(user_id) as conn:
             yield conn
 
+    @contextmanager
+    def as_service(self) -> Iterator[psycopg.Connection]:
+        """A connection with nobody set, which sees no rows: only for the functions
+        that say which person's job is next (web/jobs.py)."""
+        with self._as_app(None) as conn:
+            yield conn
+
     def sign_in(self, sub: str, email: str, name: str, token_hash: str,
                 lifetime: timedelta) -> UUID | None:
         """A new session for an approved account, and whose; None for anyone else."""

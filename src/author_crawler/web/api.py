@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import uuid
 import zoneinfo
 from contextlib import contextmanager
 from datetime import timedelta
@@ -23,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
 from . import auth
+from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
 
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 STATIC = Path(__file__).resolve().parent / "static"
 MAX_BODY = 64 * 1024
+WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
 SIGNIN_COOKIE = "__Host-signin"
 SESSION_LIFETIME = timedelta(days=14)
@@ -90,7 +93,8 @@ class _Guard:
             await JSONResponse({"detail": detail}, status)(scope, receive, add_headers)
 
         headers = dict(scope["headers"])
-        if self._forged(scope["method"], headers):
+        # The watchdog is a machine with a token of its own, and uses no cookie.
+        if scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
         length = headers.get(b"content-length", b"")
         if length.isdigit() and int(length) > MAX_BODY:
@@ -119,8 +123,10 @@ class _Guard:
 
 
 def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
-               check_key=ask_anthropic) -> FastAPI:
-    """store: web.store.Store. google: auth.Google. keys: keys.SecretManager."""
+               check_key=ask_anthropic, jobs=None, watchdog_caller=None) -> FastAPI:
+    """store: web.store.Store. google: auth.Google. keys: keys.SecretManager.
+    jobs: jobs.Jobs; without it nothing can be started. watchdog_caller: says
+    whether an Authorization header is the watchdog's (launch.google_caller)."""
     if len(cookie_secret or "") < 32:
         raise ValueError("the cookie secret must be at least 32 characters")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -304,6 +310,62 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
             logger.error("key not removed: %s", exc)
             raise HTTPException(503, "the key couldn't be removed; try again") from None
         return key_status(who["id"])
+
+    # ── Jobs ──────────────────────────────────────────────────────────────────
+
+    def known(text: str) -> uuid.UUID:
+        """An id from the address. One that isn't an id is as unknown as anyone else's."""
+        try:
+            return uuid.UUID(text)
+        except ValueError:
+            raise HTTPException(404, "not found") from None
+
+    @contextmanager
+    def job_errors():
+        if jobs is None:
+            raise HTTPException(503, "searches can't be run here yet")
+        try:
+            yield
+        except NotFound:
+            raise HTTPException(404, "not found") from None
+        except Conflict as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    def idempotency_key(request: Request) -> str | None:
+        key = request.headers.get("idempotency-key")
+        if key is not None and not (8 <= len(key) <= 200 and all("!" <= c <= "~" for c in key)):
+            raise HTTPException(422, "the Idempotency-Key header must be 8 to 200 characters")
+        return key
+
+    @app.post("/api/runs/{run_id}/start")
+    def start_run(run_id: str, request: Request, who: dict = Depends(person)):
+        key = idempotency_key(request)
+        if key is None:
+            raise HTTPException(422, "an Idempotency-Key header is needed")
+        with job_errors():
+            return jobs.start(who["id"], known(run_id), key)
+
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_run(run_id: str, request: Request, who: dict = Depends(person)):
+        with job_errors():
+            return jobs.resume(who["id"], known(run_id), idempotency_key(request))
+
+    @app.post("/api/jobs/{job_id}/stop")
+    def stop_job(job_id: str, who: dict = Depends(person)):
+        with job_errors():
+            return jobs.stop(who["id"], known(job_id))
+
+    @app.get("/api/jobs")
+    def list_jobs(who: dict = Depends(person)):
+        return {"jobs": [] if jobs is None else jobs.list(who["id"])}
+
+    if jobs is not None and watchdog_caller is not None:
+        @app.post(WATCHDOG_PATH)
+        def watchdog(request: Request):
+            if not watchdog_caller(request.headers.get("authorization", "")):
+                raise HTTPException(401, "not authorized")
+            jobs.sweep()  # a failure answers 500, and Cloud Tasks calls again
+            return {"ok": True}
 
     # ── The page ──────────────────────────────────────────────────────────────
 
