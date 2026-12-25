@@ -167,7 +167,7 @@ def main() -> int:
     parser.add_argument("--local", action="store_true", help="run the job in local Docker")
     parser.add_argument("--image", default="author-crawler-crawl:dev", help="the local crawl image")
     parser.add_argument("--print-only", action="store_true", help="print the gcloud command, don't run it")
-    parser.add_argument("--concurrency", type=int, default=10)
+    parser.add_argument("--concurrency", type=int, help="sites at a time (default: the service's)")
     parser.add_argument("--max-seconds", type=int, default=3600)
     parser.add_argument("--max-bytes", type=int)
     args = parser.parse_args()
@@ -196,9 +196,10 @@ def main() -> int:
             urls = [f"{service.url}/fake/{n}/" for n in range(args.fake)]
         else:
             parser.error("give --urls, --fake or --resume")
-        made = service.call("POST", "/pilot/attempts", {
-            "urls": urls, "concurrency": args.concurrency, "max_seconds": args.max_seconds,
-            "max_bytes": args.max_bytes})
+        wanted = {"urls": urls, "max_seconds": args.max_seconds, "max_bytes": args.max_bytes}
+        if args.concurrency:
+            wanted["concurrency"] = args.concurrency
+        made = service.call("POST", "/pilot/attempts", wanted)
         attempt_id, attempt_token, before = made["id"], made["token"], 0
         print(f"Attempt {attempt_id} (to continue it: --resume {attempt_id} {attempt_token})")
 

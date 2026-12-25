@@ -19,6 +19,9 @@ Design notes
   are never stored. A blank or bot-wall page is fetched once more after a wait,
   since many clear by themselves. A bad sub-page does not fail the site; it is
   noted in crawl_error. A bad root page does.
+- Hosted only (browser.isolated()): a homepage that lost its connection is tried
+  once more after the first pass, a few sites at a time, since a loaded machine
+  drops connections that are fine on a quieter one.
 - Sites that still show a bot wall get one slow second pass at the end of the
   stage: one site at a time, with the browser's real identity (_own_identity).
   Whoever refuses that is left alone.
@@ -48,6 +51,7 @@ from .config import (
     CRAWL_KEYWORDS,
     CRAWL_MAX_PAGES,
     CRAWL_PAGE_TIMEOUT,
+    CRAWL_RECONNECT_CONCURRENCY,
     CRAWL_RETRY_DELAY,
     CRAWL_SECOND_PASS_PAUSE,
     CRAWL_SITE_BUDGET,
@@ -104,6 +108,8 @@ _BOT_WALL = (
     "verifying you are human", "are you a robot",
     "enable javascript and cookies to continue", "attention required",
     "confirm you are human", "not a robot",
+    "performing security verification", "checking the site connection security",
+    "request is being verified",
 )
 # Not "coming soon": authors say that about books.
 _PARKED = (
@@ -185,6 +191,20 @@ def _logged(start: float, outcome: tuple) -> tuple:
     what = f"{len(split_pages(markdown))} page(s) stored" if markdown is not None else "failed"
     logger.info("%s: %s%s (%.0f s)", url, what, f" [{note}]" if note else "", time.monotonic() - start)
     return outcome
+
+
+# Failures of the connection itself. A name that doesn't resolve or a bad
+# certificate would only fail again. (The hosted proxy reports a failed lookup as
+# a failed tunnel, so that one does get its second try.)
+_CONNECTION_ERRORS = (
+    "ERR_SOCKET_NOT_CONNECTED", "ERR_CONNECTION_CLOSED", "ERR_CONNECTION_RESET",
+    "ERR_TUNNEL_CONNECTION_FAILED", "ERR_TIMED_OUT", "ERR_NETWORK_CHANGED",
+)
+
+
+def _lost_connection(note: str | None) -> bool:
+    """Whether a failed site's note says its homepage lost the connection."""
+    return (note or "").startswith(tuple(f"unreachable: net::{e}: " for e in _CONNECTION_ERRORS))
 
 
 # ── Per-author crawl ──────────────────────────────────────────────────────────
@@ -427,6 +447,7 @@ async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int 
 
     counts = {"succeeded": 0, "failed": 0}
     blocked: dict[str, tuple] = {}  # url -> first outcome, for the second pass
+    lost: list[str] = []            # homepages to try again (isolated mode only)
 
     def handle(outcome: tuple[str, Optional[str], Optional[str]]) -> None:
         url, markdown, note = outcome
@@ -438,6 +459,8 @@ async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int 
             counts["succeeded"] += 1
         if _blocked_links(note):
             blocked[url] = outcome
+        if browser.isolated() and markdown is None and _lost_connection(note):
+            lost.append(url)
         completed = counts["succeeded"] + counts["failed"]
         if completed % 25 == 0:
             print(f"  {completed}/{len(urls)} complete …")
@@ -447,6 +470,27 @@ async def crawl(concurrency: int | None = None, on_progress=None, batch_id: int 
     if on_progress:
         on_progress("crawl", 0, len(urls))
     await _run_browser(urls, _crawl_one, handle, concurrency)
+
+    def handle_again(outcome: tuple[str, Optional[str], Optional[str]]) -> None:
+        url, markdown, note = outcome
+        if markdown is None:
+            _mark_crawl_failed(url, note or "No successful pages returned")
+        else:
+            _mark_crawled(url, markdown, note)
+            counts["failed"] -= 1
+            counts["succeeded"] += 1
+        if _blocked_links(note):
+            blocked[url] = outcome
+        if on_progress:
+            on_progress("crawl", len(urls), len(urls))
+
+    if lost:
+        print(f"Trying {len(lost)} site(s) that lost the connection again...")
+        try:
+            await _run_browser(lost, _crawl_one, handle_again, min(concurrency, CRAWL_RECONNECT_CONCURRENCY))
+        except Exception as exc:  # as below: the first pass stands
+            print(f"Retry pass failed ({exc}); continuing.")
+            logger.exception("Retry pass failed")
 
     cleared = 0
 
