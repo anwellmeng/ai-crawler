@@ -10,9 +10,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | merged (#21) |
 | Cloud pilot with made-up sites | passed 24 December 2026 (results below) |
 | Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
-| 0.3 Unrecognised bot walls, failures under load | this PR |
-| 1.1 Schema, migrations, row security | next |
-| 1 Identity and storage · 2 Working slice · 3 Awards · 4 Results and protection · 5 Pilot and cutover | not started |
+| 0.3 Unrecognised bot walls, failures under load | merged (#23) |
+| 1.1 Schema, migrations, row security | this PR |
+| 1.2 Sign-in and keys · 1.3 Workspace and parity | after 1.1 |
+| 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
 
@@ -38,6 +39,24 @@ browser ──> web service ──> Postgres, private storage
 - Two searches of one person claim sites by (owner, `page_key`), so a shared site is charged once. Nothing is shared or revealed between people.
 - A question during discovery ends the job. The answer starts a new one that replays the saved pages and answers.
 - A paid call is noted before it is sent. If the job dies in between, the site is shown as possibly charged and is only retried when its owner agrees.
+
+## Storage
+
+Postgres, schema `app` (`web/migrations/0001_people_and_private.sql`). Privacy is enforced by the database, in three layers:
+
+1. **Row security.** Every table shows a person only the rows whose `owner_id` is theirs; with nobody set, nothing. It is forced, so it holds for the tables' owner too. Only `users` isn't forced, because sign-in has to find a person first.
+2. **Foreign keys that carry the owner**, so a row can't point at another person's row, nor a run at the result of another site.
+3. **A limited role**, `crawler_app`: it can't change people, tables or stored results. The web service logs in as a member of it, never as the owner.
+
+`web/store.py` is the only way in: `Store(url).as_user(user_id)` is one connection and one transaction as that person. `web/migrate.py` applies the numbered files once each, under a lock, and refuses a changed file or a database newer than the code. Never edit an applied file; add the next one. A new table without protection fails `test_every_table_is_protected`.
+
+Ids are counted across people, so never show a raw one. Awards, blocks, jobs and exports get their tables with their stages.
+
+```bash
+MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's connection, never given to the app
+# once per database, for the service's own login:
+#   CREATE ROLE <login> LOGIN PASSWORD '<generated>' IN ROLE crawler_app;
+```
 
 ## Isolation
 
@@ -138,4 +157,4 @@ Both are dealt with in 0.3. `check_page()` knows the three walls, for the CLI an
 | 1, 20 | 10 | 8 to 20 | 75 to 122 | 2.7 to 2.9 GB |
 | 1, 20 | 4 | 0 | 99 | 1.4 GB |
 
-Moving the proxy to its own thread or process shortened its waits and saved no site, so it stayed where it is. The exact Cloud Run errors were not reproduced locally; that 4 at a time cures them there is likely, not shown.
+Moving the proxy to its own thread or process shortened its waits and saved no site, so it stayed where it is. The exact Cloud Run errors were not reproduced locally, but a second visit to the same 100 sites from Cloud Run with these changes had none of them: about 80 read in one go, about 9 refused, 361 seconds (the refused ones are retried slowly, one at a time), 1.8 GB. The slower second try got past none of the walls that had refused Google before.

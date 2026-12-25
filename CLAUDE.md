@@ -107,7 +107,9 @@ Schema v3 (`user_version = 3`) only adds tables, so it makes no backup: `run_exc
 
 **`browser.py`** — every crawler browser is opened through `open_crawler(AsyncWebCrawler, config)`, and `RequestsFetcher` calls `configure_session`. Both change nothing unless `isolate(proxy)` was called, which only the hosted worker does: then page traffic goes through `web/netguard.py` and Chromium keeps its sandbox. No flag or environment variable controls it, on purpose. `tests/container/check_isolation.py` runs inside the crawl image, not under pytest (see `docs/WEB.md`).
 
-**Hosted pilot** — `web/worker.py` (the crawl job: claims an attempt's sites, runs `crawl()` on a scratch database, reports each site; no keys, no database access) and `web/pilot.py` (the throwaway web service it reports to; FastAPI and Postgres, `web` extra; must not import the crawler). The contract between them, and `deploy/`, are in `docs/WEB.md`. `tests/unit/test_web_pilot.py` skips its Postgres tests without `TEST_DATABASE_URL`.
+**Hosted pilot** — `web/worker.py` (the crawl job: claims an attempt's sites, runs `crawl()` on a scratch database, reports each site; no keys, no database access) and `web/pilot.py` (the throwaway web service it reports to; FastAPI and Postgres, `web` extra; must not import the crawler). The contract between them, and `deploy/`, are in `docs/WEB.md`. `test_web_pilot.py` and `test_web_store.py` skip their Postgres tests without `TEST_DATABASE_URL`.
+
+**Hosted storage** — `web/store.py` (`Store.as_user(user_id)`: the only way into Postgres, one transaction as that person), `web/migrate.py` and `web/migrations/NNNN_*.sql`. Row security, owner-carrying foreign keys and the role `crawler_app` keep people apart; see "Storage" in `docs/WEB.md`. Never edit an applied migration. The CLI and desktop use SQLite (`db.py`) only.
 
 **`utils.py`** — `is_blocked_url(url, domains=BLOCKED_DOMAINS)`: true if the host (minus `www.`) is in or under an entry. `clean_url`, `page_key` and `site` are the only URL normalization; `site`/`page_key` raise `ValueError` on malformed URLs.
 
