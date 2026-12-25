@@ -9,7 +9,7 @@ what it was working on, and the next one is given what isn't final yet.
 
     COORDINATOR_URL=... ATTEMPT_ID=... ATTEMPT_TOKEN=... python3 -m author_crawler.web.worker
 
-The logs name no visited site. Exit code: 0 done, stopped or out of time,
+The logs name no visited site (see _private_output). Exit code: 0 done, stopped or out of time,
 1 failed, 2 not configured, 3 superseded (another job has the attempt now).
 """
 
@@ -25,6 +25,7 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 import httpx
@@ -32,7 +33,9 @@ import httpx
 from .. import browser, db
 from .netguard import NetGuard
 
-logger = logging.getLogger(__name__)
+# Named outright: run with -m, __name__ is "__main__", and only this logger's text is shown.
+LOGGER = "author_crawler.web.worker"
+logger = logging.getLogger(LOGGER)
 
 RETRY_FOR = 60.0       # seconds a call is retried before giving up
 BATCH_SITES = 10
@@ -41,7 +44,10 @@ SHUTDOWN = 7.5         # seconds to report in after a stop; Cloud Run kills at 1
 FINISH_RESERVE = 2.0   # of those, kept for the finish call
 CRAWL_CANCEL = 3.0     # of those, the most the browser gets to close
 _QUIET = ("author_crawler.crawl", "author_crawler.web.netguard")
-_PEAK_MEMORY = Path("/sys/fs/cgroup/memory.peak")
+_PEAK_FILES = (("cgroup v2", Path("/sys/fs/cgroup/memory.peak")),
+               ("cgroup v1", Path("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")))
+_PROC = Path("/proc")
+_out = None  # where the JSON lines go once main() has taken stdout away; None: sys.stdout
 
 
 class Superseded(Exception):
@@ -114,11 +120,36 @@ def _clean(text: str | None) -> str | None:
     return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
 
 
-def _peak_memory_mb() -> int | None:
-    try:
-        return int(_PEAK_MEMORY.read_text()) // (1024 * 1024)
-    except (OSError, ValueError):
-        return None
+def _rss_bytes() -> int:
+    """The resident memory of every process in the container, now. Shared pages are
+    counted once per process, so this overstates."""
+    pages = 0
+    for entry in _PROC.glob("[0-9]*/statm"):
+        try:
+            pages += int(entry.read_text().split()[1])
+        except (OSError, ValueError, IndexError):  # the process has just gone
+            pass
+    return pages * os.sysconf("SC_PAGE_SIZE")
+
+
+class _PeakMemory:
+    """The kernel's high-water mark where there is one. Cloud Run has neither file,
+    so there it is the largest of the samples taken."""
+
+    def __init__(self) -> None:
+        self.sampled = 0
+
+    def read(self) -> tuple[int | None, str | None]:
+        """(MB, where it came from)."""
+        for source, path in _PEAK_FILES:
+            try:
+                return int(path.read_text()) // (1024 * 1024), source
+            except (OSError, ValueError):
+                pass
+        self.sampled = max(self.sampled, _rss_bytes())
+        if not self.sampled:
+            return None, None
+        return self.sampled // (1024 * 1024), "process rss"
 
 
 class _Job:
@@ -136,15 +167,17 @@ class _Job:
         self.final: set[str] = set()      # urls sent as final; nothing changes them
         self.wake = asyncio.Event()
         self.closing = False
+        self.memory = _PeakMemory()
 
     def over_budget(self) -> bool:
         limit = self.claim.get("max_bytes")
         return limit is not None and self.guard.bytes_moved >= limit
 
     def stats(self) -> dict:
+        peak, source = self.memory.read()
         return {"seconds": round(asyncio.get_running_loop().time() - self.started, 1),
                 "sites_sent": len(self.sent), "bytes": self.guard.bytes_moved,
-                "refused": dict(self.guard.refused), "peak_memory_mb": _peak_memory_mb()}
+                "refused": dict(self.guard.refused), "peak_memory_mb": peak, "peak_memory_source": source}
 
     # ── Results ───────────────────────────────────────────────────────────────
 
@@ -226,6 +259,7 @@ class _Job:
 
         def progress(stage: str, done: int, total: int) -> None:
             self.wake.set()
+            self.memory.read()  # a short job may end before its first heartbeat
             if self.over_budget():
                 self.stop("failed")
 
@@ -360,7 +394,63 @@ def _scratch_db(urls: list[str]):
 
 
 def _say(**line) -> None:
-    print(json.dumps(line), flush=True)
+    print(json.dumps(line), file=_out, flush=True)
+
+
+# ── What the process may write ────────────────────────────────────────────────
+# Cloud Run keeps everything written to stdout and stderr, and the libraries put
+# addresses in their messages (asyncio reports Playwright's `navigating to "..."`
+# when a cancelled task is collected, which can be after run() has returned). So
+# main() closes it for the life of the process; run() alone changes nothing.
+
+def _withhold_details() -> None:
+    """Every log record but our own becomes its exception's type and nothing more.
+    Done where records are made, so it holds for handlers a library adds too."""
+    make = logging.getLogRecordFactory()
+
+    def record(*args, **kwargs) -> logging.LogRecord:
+        made = make(*args, **kwargs)
+        if made.name != LOGGER:
+            kind = made.exc_info[0] if made.exc_info else None
+            made.msg = f"{kind.__name__ if kind else 'message'} (details withheld)"
+            made.args = None
+        made.exc_info = made.exc_text = made.stack_info = None
+        return made
+
+    logging.setLogRecordFactory(record)
+
+
+def _report_crash(kind) -> None:
+    logging.getLogger("python").error("uncaught", exc_info=(kind, None, None))
+
+
+def _loop_error(loop: asyncio.AbstractEventLoop, context: dict) -> None:
+    error = context.get("exception")
+    logging.getLogger("asyncio").error("event loop error",
+                                       exc_info=(type(error), None, None) if error else None)
+
+
+def _private_output() -> None:
+    """Keep private copies of stdout and stderr for the JSON lines and the scrubbed
+    log, and give everything else (print, a library's own traceback, the browser's
+    driver) nowhere to write."""
+    global _out
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _out = os.fdopen(os.dup(1), "w", encoding="utf-8")
+    log = os.fdopen(os.dup(2), "w", encoding="utf-8")
+    nowhere = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(nowhere, 1)
+    os.dup2(nowhere, 2)
+    os.close(nowhere)
+
+    _withhold_details()
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s",
+                        stream=log, force=True)
+    logging.captureWarnings(True)
+    sys.excepthook = lambda kind, value, traceback: _report_crash(kind)
+    sys.unraisablehook = lambda unraisable: _report_crash(unraisable.exc_type)
+    threading.excepthook = lambda failed: _report_crash(failed.exc_type)
 
 
 async def run(coordinator: Coordinator, *, resolve=None, connect=None,
@@ -438,8 +528,11 @@ def main() -> int:
     if missing:
         print(f"Error: {', '.join(missing)} must be set.", file=sys.stderr)
         return 2
+    _private_output()
 
     async def go() -> int:
+        # It stays on the loop, so it also covers what asyncio.run() closes.
+        asyncio.get_running_loop().set_exception_handler(_loop_error)
         coordinator = Coordinator(*values)
         try:
             return await run(coordinator)

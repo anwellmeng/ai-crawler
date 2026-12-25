@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one pilot crawl attempt and watch it (docs/WEB.md). Standard library only.
+"""Run one pilot crawl attempt and watch it (docs/WEB.md). Standard library, and certifi if installed.
 
     export PILOT_ADMIN_TOKEN=...                       # the only place it is read from
     python3 deploy/pilot_run.py --service URL --urls FILE     # one URL a line
@@ -20,6 +20,7 @@ import json
 import os
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -35,9 +36,22 @@ NEVER_CLAIMED = 600.0   # seconds to wait for a job to take the attempt
 SILENT = 120.0          # a job heartbeats every 20 s; this long means it is gone
 
 
+def ssl_context() -> ssl.SSLContext | None:
+    """certifi's list of authorities, for a Python that came without one (python.org's
+    on a Mac). None means the default. Certificates are checked either way."""
+    if os.environ.get("SSL_CERT_FILE"):
+        return None  # the default context reads it
+    try:
+        import certifi
+    except ImportError:
+        return None
+    return ssl.create_default_context(cafile=certifi.where())
+
+
 class Service:
     def __init__(self, url: str, token: str) -> None:
         self.url, self._token = url.rstrip("/"), token
+        self._context = ssl_context()
 
     def call(self, method: str, path: str, body: dict | None = None) -> dict:
         request = urllib.request.Request(
@@ -45,7 +59,7 @@ class Service:
             headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json",
                      "User-Agent": "pilot-run"})
         try:
-            with urllib.request.urlopen(request, timeout=60) as reply:
+            with urllib.request.urlopen(request, timeout=60, context=self._context) as reply:
                 return json.load(reply)
         except urllib.error.HTTPError as exc:
             sys.exit(f"Error: {method} {path}: HTTP {exc.code} {exc.read().decode(errors='replace')[:300]}")

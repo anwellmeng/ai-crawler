@@ -40,3 +40,5 @@ data/pipeline.db-wal
 
 # The pilot's cloud project (deploy/pilot.sh)
 deploy/pilot.env
+.neon
+node_modules/

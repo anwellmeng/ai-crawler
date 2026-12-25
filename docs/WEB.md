@@ -7,8 +7,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | Stage | State |
 |---|---|
 | 0.1 Isolation: filtering proxy, sandboxed browser, crawl image | merged (#20) |
-| 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | this PR |
-| Cloud pilot (needs the owner's go-ahead), then a stop and a report | next |
+| 0.2 Minimal crawl job, checkpoint and recovery, pilot scripts | merged (#21) |
+| Cloud pilot with made-up sites | passed 24 December 2026 (results below) |
+| Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
+| 0.3 Unrecognised bot walls, failures under load | next |
 | 1 Identity and storage · 2 Working slice · 3 Awards · 4 Results and protection · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -20,6 +22,7 @@ Each of these needs its own go-ahead from the owner: creating cloud resources, c
 - **Budget:** designed for $10 a month, with alerts. Alerts don't stop spending, so jobs have hard limits.
 - **Clean start:** no old runs, contacts, exports or do-not-email entries are imported, so the web app can't warn about earlier outreach.
 - **Keys:** each person's own Claude key, in Secret Manager.
+- **Sites that refuse Google's servers** (24 December 2026): the web app lists them, and when its user chooses, the desktop app on a Mac visits only those and sends the results back. Nobody needs a Mac for the rest. No residential proxies and no disguise: a site that says no is left alone from there.
 
 ## Design
 
@@ -52,7 +55,7 @@ docker run --rm --security-opt seccomp=deploy/seccomp-chromium.json \
   -v "$PWD/tests/container:/checks:ro" author-crawler-crawl:dev python3 /checks/check_isolation.py
 ```
 
-Docker's default seccomp profile blocks the user namespaces the sandbox needs; `deploy/seccomp-chromium.json` is Playwright's published profile, for local use. Whether Cloud Run allows them is the first thing the pilot tests. If it doesn't, the work stops there: production never runs without the sandbox.
+Docker's default seccomp profile blocks the user namespaces the sandbox needs; `deploy/seccomp-chromium.json` is Playwright's published profile, for local use. Cloud Run's jobs allow them as they are (tested in the pilot). Production never runs without the sandbox.
 
 ## The crawl job
 
@@ -65,7 +68,7 @@ Docker's default seccomp profile blocks the user namespaces the sandbox needs; `
 | `heartbeat` | Progress numbers. This reply and that of `sites` can say `stop`. |
 | `finish` | `done`, `stopped`, `out_of_time` or `failed`. All but `done` can be claimed again, which is how a job resumes. |
 
-A stop (from the reply, or SIGTERM) sends what is finished within 8 seconds; Cloud Run allows 10. Logs carry counts, never site names. The data limit (`max_bytes`) ends the job as failed, and sites that failed because of it are tried again on resume.
+A stop (from the reply, or SIGTERM) sends what is finished within 8 seconds; Cloud Run allows 10. Logs carry counts, never site names: `main()` lets only the job's own JSON lines and scrubbed records out, because libraries put addresses in their error messages. The data limit (`max_bytes`) ends the job as failed, and sites that failed because of it are tried again on resume.
 
 `web/pilot.py` is the web service for the pilot only: attempts and sites in Postgres, an admin token instead of sign-in, and made-up author sites under `/fake/`. Stages 1 and 2 replace its storage and sign-in and keep the `/internal` contract.
 
@@ -73,7 +76,7 @@ To settle in Stage 2: the attempt token is readable in the job's settings by peo
 
 ```bash
 # Tests that need Postgres are skipped without TEST_DATABASE_URL
-docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
+docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:18
 pip install -e ".[dev,web]"
 TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests -q -rs
 ```
@@ -94,8 +97,33 @@ python3 deploy/pilot_run.py compare ID_A ID_B          # blocked and failed, sid
 deploy/pilot.sh teardown    # removes everything above
 ```
 
-## Pilot: what to measure on Cloud Run
+## Pilot results
 
-1. The isolation check above, two jobs at once: sandbox, metadata address, memory, time, cold start. Locally, 27 made-up sites took 12 seconds and 380 MB at 5 at a time.
-2. A full quiet period after a job: no instances, and the database asleep.
-3. With separate approval: about 100 live author sites from the Mac and from Cloud Run, without Claude, to compare how many are blocked. More than 5 percentage points worse goes back to the owner.
+Cloud Run in us-central1, Neon Free in Ohio, made-up sites served by the pilot's own web service, 24 December 2026.
+
+| Question | Result |
+|---|---|
+| Does Chromium's sandbox work? | Yes: non-root, two jobs at once, every isolation check true. |
+| Is the metadata address out of a page's reach? | Yes. The container itself can reach it, the hostile page can't. |
+| Two crawls at once, 60 sites each, 10 at a time | Both complete (58 crawled, 2 missing on purpose). 42 seconds of work for the undisturbed one. |
+| A cancelled job | 29 of 60 were final; the next job claimed the other 31. 60 reports for 60 sites. |
+| Start-up | About 20 to 50 seconds from the request until the job claims its sites. |
+| Idle | No billed time after the jobs ended. Neon suspended itself 5 minutes after its last use. The web service kept two unbilled idle instances for a while. |
+| Image storage | About 0.7 GB for the crawl image; versions share most of it. |
+
+Found and fixed: a cancelled job's log named the page it was loading.
+
+## Live comparison
+
+100 random author sites from collected award lists, visited at the same moment from the owner's Mac (home connection, local container) and from Cloud Run, without Claude. The page text was deleted afterwards.
+
+| | Mac | Cloud Run |
+|---|---|---|
+| Read properly | 89 | about 78 (after a slower retry of the failures) |
+| Refused: a bot wall, or no connection at all | 0 | about 11 |
+| Dead or broken on both sides | 11 | 11 |
+
+That is over the 5-point line, hence the decision above. It is one sample, so the true gap may be 6 to 19 points, and the two sides also differ in processor type.
+
+- **Walls that `check_page()` doesn't know** ("Performing security verification", "Checking the site connection security", "your request is being verified") were stored as the author's page. The `blocked` count alone said 2, not 11.
+- **Failures under load:** at 10 sites at a time, about 10 sites failed on Cloud Run (mostly `ERR_SOCKET_NOT_CONNECTED`) and loaded at 3 at a time. 153 seconds and 2.0 GB there, against 64 seconds on the Mac.
