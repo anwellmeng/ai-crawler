@@ -1,13 +1,15 @@
 """The hosted app's only way into the database: as one person, in one transaction.
 
 Row security (web/migrations) shows that person their own rows and nothing else.
-`as_user` is the one place a connection is made, so no query can run without it.
+`_as_app` is the one place a connection is used, so no query runs outside the web
+side's role. The other methods are for what happens before anyone is known.
 """
 
 from __future__ import annotations
 
 import time
 from contextlib import contextmanager
+from datetime import timedelta
 from typing import Iterator
 from uuid import UUID
 
@@ -37,18 +39,40 @@ class Store:
         raise psycopg.OperationalError("could not connect to the database") from None
 
     @contextmanager
-    def as_user(self, user_id: UUID) -> Iterator[psycopg.Connection]:
-        """A connection that sees and changes only this person's rows. Committed at
-        the end of the block, rolled back if it raises; commit() inside it is refused."""
-        if not isinstance(user_id, UUID):
-            raise TypeError("user_id must be a UUID")
+    def _as_app(self, user_id: UUID | None) -> Iterator[psycopg.Connection]:
         conn = self._connect()
         try:
             with conn.transaction():
                 # Both last until the transaction ends, so nothing carries over in a pool.
-                conn.execute("SELECT set_config('app.user_id', %s, true)", (str(user_id),))
+                if user_id is not None:
+                    conn.execute("SELECT set_config('app.user_id', %s, true)", (str(user_id),))
                 # Even an owner's login is held to the policies. If this fails, so does the call.
                 conn.execute("SET LOCAL ROLE crawler_app")
                 yield conn
         finally:
             conn.close()
+
+    @contextmanager
+    def as_user(self, user_id: UUID) -> Iterator[psycopg.Connection]:
+        """A connection that sees and changes only this person's rows. Committed at
+        the end of the block, rolled back if it raises; commit() inside it is refused."""
+        if not isinstance(user_id, UUID):
+            raise TypeError("user_id must be a UUID")
+        with self._as_app(user_id) as conn:
+            yield conn
+
+    def sign_in(self, sub: str, email: str, name: str, token_hash: str,
+                lifetime: timedelta) -> UUID | None:
+        """A new session for an approved account, and whose; None for anyone else."""
+        with self._as_app(None) as conn:
+            return conn.execute("SELECT app.sign_in(%s, %s, %s, %s, %s) AS id",
+                                (sub, email, name, token_hash, lifetime)).fetchone()["id"]
+
+    def session_user(self, token_hash: str) -> dict | None:
+        """id, email, name and key_slot of the session's person, or None."""
+        with self._as_app(None) as conn:
+            return conn.execute("SELECT * FROM app.session_user(%s)", (token_hash,)).fetchone()
+
+    def end_session(self, token_hash: str) -> None:
+        with self._as_app(None) as conn:
+            conn.execute("SELECT app.end_session(%s)", (token_hash,))

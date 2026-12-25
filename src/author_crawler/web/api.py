@@ -1,0 +1,319 @@
+"""The web service: sign-in, settings, each person's Claude key, and the page.
+
+Every /api route needs a session, and reaches the database as that person only
+(store.as_user). Logs say why a sign-in was refused, never who tried, and nothing
+a person typed is echoed back or logged.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import logging
+import zoneinfo
+from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
+
+import psycopg
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StrictInt
+
+from . import auth
+from .keys import SecretManagerError
+from .keys import check_key as ask_anthropic
+
+logger = logging.getLogger(__name__)
+
+STATIC = Path(__file__).resolve().parent / "static"
+MAX_BODY = 64 * 1024
+SESSION_COOKIE = "__Host-session"
+SIGNIN_COOKIE = "__Host-signin"
+SESSION_LIFETIME = timedelta(days=14)
+_COOKIE = {"secure": True, "httponly": True, "samesite": "lax", "path": "/"}
+_HEADERS = {
+    "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                               "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+    "strict-transport-security": "max-age=31536000; includeSubDomains",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "permissions-policy": "camera=(), geolocation=(), microphone=(), payment=(), usb=()",
+}
+_FIELDS = {"key", "reuse_days", "time_zone"}
+
+
+class Settings(BaseModel):
+    reuse_days: StrictInt
+    time_zone: str
+
+
+class NewKey(BaseModel):
+    key: str
+
+
+class _Guard:
+    """Around every request, before a route sees it: the headers on every reply, a
+    small body limit, and no change to anything unless our own page asked."""
+
+    def __init__(self, app, origin: str) -> None:
+        self.app, self.origin = app, origin
+
+    def _forged(self, method: str, headers: dict) -> bool:
+        if method in ("GET", "HEAD"):
+            return False
+        if headers.get(b"x-requested-with") != b"author-crawler":
+            return True  # another site can't add a header without being let in
+        origin = headers.get(b"origin")
+        if origin is not None:
+            return origin.decode("latin-1") != self.origin
+        return headers.get(b"sec-fetch-site", b"same-origin") != b"same-origin"
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = False
+        static = scope["path"].startswith("/static/")
+
+        async def add_headers(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                extra = dict(_HEADERS, **({} if static else {"cache-control": "no-store"}))
+                kept = [(k, v) for k, v in message.get("headers", []) if k.decode("latin-1") not in extra]
+                message = {**message, "headers": kept + [(k.encode(), v.encode()) for k, v in extra.items()]}
+            await send(message)
+
+        async def refuse(status: int, detail: str):
+            await JSONResponse({"detail": detail}, status)(scope, receive, add_headers)
+
+        headers = dict(scope["headers"])
+        if self._forged(scope["method"], headers):
+            return await refuse(403, "request not allowed")
+        length = headers.get(b"content-length", b"")
+        if length.isdigit() and int(length) > MAX_BODY:
+            return await refuse(413, "body too large")
+        body = b""
+        while True:  # counted as it arrives: the length header may be missing or wrong
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            body += message.get("body", b"")
+            if len(body) > MAX_BODY:
+                return await refuse(413, "body too large")
+            if not message.get("more_body"):
+                break
+        replay = [{"type": "http.request", "body": body, "more_body": False}]
+
+        async def again():
+            return replay.pop() if replay else await receive()
+
+        try:
+            await self.app(scope, again, add_headers)
+        except Exception as exc:  # no traceback: it can hold what a person sent
+            logger.error("request failed: %s", type(exc).__name__)
+            if not started:
+                await refuse(500, "something went wrong")
+
+
+def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
+               check_key=ask_anthropic) -> FastAPI:
+    """store: web.store.Store. google: auth.Google. keys: keys.SecretManager."""
+    if len(cookie_secret or "") < 32:
+        raise ValueError("the cookie secret must be at least 32 characters")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(_Guard, origin=base_url.rstrip("/"))
+
+    @app.exception_handler(RequestValidationError)
+    def invalid(request: Request, exc: RequestValidationError):
+        # FastAPI's own reply repeats what was sent, which may be a key.
+        fields = sorted({part for error in exc.errors() for part in error["loc"] if part in _FIELDS})
+        return JSONResponse({"detail": "invalid input", "fields": fields}, 422)
+
+    @app.exception_handler(psycopg.OperationalError)
+    def unavailable(request: Request, exc: psycopg.OperationalError):
+        logger.error("database unavailable")
+        return JSONResponse({"detail": "the database is unavailable; try again"}, 503)
+
+    # ── Signing in ────────────────────────────────────────────────────────────
+
+    def session_hash(request: Request) -> str | None:
+        """What the database knows the browser's session by; None, without asking
+        it, unless we signed the cookie."""
+        token = auth.read_session(cookie_secret, request.cookies.get(SESSION_COOKIE, ""))
+        return auth.token_hash(token) if token else None
+
+    @app.get("/auth/start")
+    def start():
+        cookie, state, nonce, challenge = auth.new_signin(cookie_secret)
+        reply = RedirectResponse(google.authorize_url(state, nonce, challenge), 303)
+        reply.set_cookie(SIGNIN_COOKIE, cookie, max_age=auth.SIGNIN_SECONDS, **_COOKIE)
+        return reply
+
+    async def sign_in(request: Request) -> str:
+        """A new session's token, or SignInRefused."""
+        signin = auth.read_signin(cookie_secret, request.cookies.get(SIGNIN_COOKIE, ""))
+        if signin is None:
+            raise auth.SignInRefused("no sign-in cookie, or an old or altered one")
+        state = request.query_params.get("state", "")
+        if not hmac.compare_digest(state.encode(), signin["state"].encode()):
+            raise auth.SignInRefused("wrong state")
+        code = request.query_params.get("code")
+        if not code:
+            raise auth.SignInRefused("Google sent no code")
+        who = await google.exchange(code, signin["verifier"], signin["nonce"])
+        token = auth.new_token()
+        if await asyncio.to_thread(store.sign_in, who.sub, who.email, who.name,
+                                   auth.token_hash(token), SESSION_LIFETIME) is None:
+            raise auth.SignInRefused("not an approved account")
+        old = session_hash(request)
+        if old:  # replaced in this browser, so nobody should hold it any more
+            try:
+                await asyncio.to_thread(store.end_session, old)
+            except psycopg.Error as exc:  # the new session stands
+                logger.error("old session not ended: %s", type(exc).__name__)
+        return token
+
+    @app.get("/auth/callback")
+    async def callback(request: Request):
+        token = None
+        try:
+            token = await sign_in(request)
+        except auth.SignInRefused as exc:
+            logger.warning("sign-in refused: %s", exc)
+        except Exception as exc:
+            logger.error("sign-in failed: %s", type(exc).__name__)
+        reply = RedirectResponse("/" if token else "/?signin=refused", 303)
+        reply.delete_cookie(SIGNIN_COOKIE, **_COOKIE)
+        if token:
+            reply.set_cookie(SESSION_COOKIE, auth.session_cookie(cookie_secret, token), max_age=int(SESSION_LIFETIME.total_seconds()), **_COOKIE)
+        return reply
+
+    @app.post("/auth/logout")
+    def logout(request: Request):
+        hashed = session_hash(request)
+        if hashed:
+            store.end_session(hashed)
+        reply = Response(status_code=204)
+        reply.delete_cookie(SESSION_COOKIE, **_COOKIE)
+        return reply
+
+    # ── The signed-in person ──────────────────────────────────────────────────
+
+    def person(request: Request) -> dict:
+        hashed = session_hash(request)
+        found = store.session_user(hashed) if hashed else None
+        if found is None:
+            raise HTTPException(401, "not signed in")
+        return found
+
+    @app.get("/api/me")
+    def me(who: dict = Depends(person)):
+        return {"name": who["name"], "email": who["email"]}
+
+    @app.get("/api/settings")
+    def settings(who: dict = Depends(person)):
+        with store.as_user(who["id"]) as conn:
+            row = conn.execute("SELECT reuse_days, time_zone FROM app.user_settings").fetchone()
+        return row or {"reuse_days": 180, "time_zone": "UTC"}
+
+    @app.put("/api/settings")
+    def save_settings(body: Settings, who: dict = Depends(person)):
+        if not 1 <= body.reuse_days <= 3650:
+            raise HTTPException(422, "reuse days must be from 1 to 3650")
+        if body.time_zone not in zoneinfo.available_timezones():
+            raise HTTPException(422, "unknown time zone")
+        with store.as_user(who["id"]) as conn:
+            conn.execute("INSERT INTO app.user_settings (owner_id, reuse_days, time_zone) VALUES (%s, %s, %s) "
+                         "ON CONFLICT (owner_id) DO UPDATE SET reuse_days = excluded.reuse_days, "
+                         "time_zone = excluded.time_zone", (who["id"], body.reuse_days, body.time_zone))
+        return {"reuse_days": body.reuse_days, "time_zone": body.time_zone}
+
+    # ── Their Claude key ──────────────────────────────────────────────────────
+
+    def key_status(user_id) -> dict:
+        with store.as_user(user_id) as conn:
+            row = conn.execute("SELECT version, state, set_at FROM app.key_refs").fetchone()
+        return {"configured": row is not None, "state": row["state"] if row else None,
+                "set_at": row["set_at"].isoformat() if row else None}
+
+    @contextmanager
+    def one_key_change(user_id):
+        """Two changes to one person's key take turns, on every instance: else one
+        could destroy the version the other has just saved."""
+        with store.as_user(user_id) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"key:{user_id}",))
+            yield
+
+    def replace_key(who: dict, key: str) -> None:
+        user_id, slot = who["id"], who["key_slot"]
+        with one_key_change(user_id):
+            with store.as_user(user_id) as conn:
+                row = conn.execute("SELECT version FROM app.key_refs").fetchone()
+            version = keys.add(slot, key)
+            try:
+                with store.as_user(user_id) as conn:
+                    conn.execute("INSERT INTO app.key_refs (owner_id, version) VALUES (%s, %s) "
+                                 "ON CONFLICT (owner_id) DO UPDATE SET version = excluded.version, "
+                                 "state = 'active', set_at = now()", (user_id, version))
+            except Exception:
+                keys.destroy_all(slot, keep=row["version"] if row else None)
+                raise
+            try:
+                keys.destroy_all(slot, keep=version)
+            except SecretManagerError as exc:  # the new key is saved; the next change tries again
+                logger.error("old key versions not destroyed: %s", exc)
+
+    def remove_key_of(who: dict) -> None:
+        with one_key_change(who["id"]):
+            if who["key_slot"]:
+                keys.destroy_all(who["key_slot"])  # first: if it fails, the status still says it is there
+            with store.as_user(who["id"]) as conn:
+                conn.execute("DELETE FROM app.key_refs")
+
+    @app.get("/api/key")
+    def get_key(who: dict = Depends(person)):
+        return key_status(who["id"])
+
+    @app.put("/api/key")
+    async def put_key(body: NewKey, who: dict = Depends(person)):
+        key = body.key.strip()
+        if not (key.startswith("sk-ant-") and 20 <= len(key) <= 300 and all("!" <= c <= "~" for c in key)):
+            raise HTTPException(422, "that doesn't look like a Claude key")
+        if not who["key_slot"]:
+            raise HTTPException(409, "no place for a key is set up for you")
+        verdict = await check_key(key)
+        if verdict == "rejected":
+            raise HTTPException(422, "Anthropic refused this key")
+        if verdict != "ok":
+            raise HTTPException(503, "Anthropic couldn't be asked about the key; nothing was stored")
+        try:
+            await asyncio.to_thread(replace_key, who, key)
+        except SecretManagerError as exc:
+            logger.error("key not stored: %s", exc)
+            raise HTTPException(503, "the key couldn't be stored; try again") from None
+        return await asyncio.to_thread(key_status, who["id"])
+
+    @app.delete("/api/key")
+    def delete_key(who: dict = Depends(person)):
+        try:
+            remove_key_of(who)
+        except SecretManagerError as exc:
+            logger.error("key not removed: %s", exc)
+            raise HTTPException(503, "the key couldn't be removed; try again") from None
+        return key_status(who["id"])
+
+    # ── The page ──────────────────────────────────────────────────────────────
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}  # no database: a health check must not wake it
+
+    @app.get("/")
+    def page():
+        return FileResponse(STATIC / "page.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC), name="static")
+    return app

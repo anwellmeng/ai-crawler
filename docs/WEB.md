@@ -11,8 +11,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | Cloud pilot with made-up sites | passed 24 December 2026 (results below) |
 | Live comparison of 100 author sites | done 24 December 2026: Google's addresses are refused more often (below) |
 | 0.3 Unrecognised bot walls, failures under load | merged (#23) |
-| 1.1 Schema, migrations, row security | this PR |
-| 1.2 Sign-in and keys · 1.3 Workspace and parity | after 1.1 |
+| 1.1 Schema, migrations, row security | merged (#24) |
+| 1.2 Sign-in and keys | this PR |
+| 1.3 Workspace and parity | next |
 | 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -56,6 +57,25 @@ Ids are counted across people, so never show a raw one. Awards, blocks, jobs and
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's connection, never given to the app
 # once per database, for the service's own login:
 #   CREATE ROLE <login> LOGIN PASSWORD '<generated>' IN ROLE crawler_app;
+```
+
+## Sign-in and keys
+
+`web/main.py` is the service; `web/api.py` its routes; `web/static/` a plain page until React arrives.
+
+- **Who:** at most three active people, enforced by a trigger. They are managed with `web/people.py` and the owner's connection; the service can't change the list. The first Google account to sign in with an approved address keeps it.
+- **Google:** authorization code flow with PKCE, state and nonce. The address must be verified and one Google speaks for (Gmail, or the account's own Workspace domain).
+- **Sessions:** a random token in a signed `__Host-` cookie; the database has only its hash. 14 days, or 7 unused. Deactivating someone ends theirs at once. A made-up cookie is refused without waking the database.
+- **Changes** need our own header and origin. A strict content policy is on every reply, and no reply or log repeats what was sent.
+- **Claude keys:** one Secret Manager secret per person (`claude-key-1..3`). The service's account may add and destroy versions, not read them, and there is no code to read one. A new key is checked with Anthropic's free model list before it is stored. Someone who takes over a slot starts without a key.
+
+To set up, once (the owner's connection is never given to the service):
+
+```bash
+MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate
+MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.people add      # asks for the address and the name
+# then the service's login (see Storage), BASE_URL and GOOGLE_CLIENT_ID in deploy/pilot.env,
+# deploy/pilot.sh setup, build, deploy
 ```
 
 ## Isolation

@@ -91,6 +91,16 @@ class TestPrivacy(Base):
                 "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE n.nspname = 'app' AND c.relkind IN ('r', 'p') ORDER BY 1")]
 
+    def readable(self):
+        """All but sessions, which the app reaches only through functions."""
+        return [t for t in self.tables() if t != "sessions"]
+
+    def test_the_app_cannot_read_sessions(self):
+        for sql in ("SELECT * FROM app.sessions", "DELETE FROM app.sessions",
+                    "INSERT INTO app.sessions (token_hash, owner_id, expires_at) SELECT 'x', app.current_user_id(), now()"):
+            with self.subTest(sql), self.assertRaises(DENIED), self.store.as_user(self.a) as conn:
+                conn.execute(sql)
+
     def test_the_same_site_can_belong_to_both(self):
         for user in (self.a, self.b):
             with self.store.as_user(user) as conn:
@@ -105,8 +115,8 @@ class TestPrivacy(Base):
                     enabled, forced = conn.execute(
                         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (f"app.{table}",)).fetchone()
                     self.assertTrue(enabled)
-                    # Forced: also for the tables' owner. Not for users, whom sign-in must find before anyone is signed in.
-                    self.assertEqual(forced, table != "users")
+                    # Forced: also for the tables' owner. Not where sign-in must look before anyone is signed in.
+                    self.assertEqual(forced, table not in ("users", "sessions"))
                     policies = conn.execute("SELECT qual, with_check FROM pg_policies WHERE schemaname = 'app' AND tablename = %s", (table,)).fetchall()
                     self.assertTrue(policies)
                     for qual, check in policies:
@@ -114,7 +124,7 @@ class TestPrivacy(Base):
 
     def test_nobody_sees_anothers_rows_in_any_table(self):
         with self.store.as_user(self.b) as conn:
-            for table in self.tables():
+            for table in self.readable():
                 column = "id" if table == "users" else "owner_id"
                 with self.subTest(table):
                     self.assertEqual(conn.execute(f"SELECT count(*) AS n FROM app.{table} WHERE {column} <> %s", (self.b,)).fetchone()["n"], 0)
@@ -155,7 +165,7 @@ class TestPrivacy(Base):
     def test_no_user_no_rows(self):
         with self.owner() as conn, conn.transaction():
             conn.execute("SET LOCAL ROLE crawler_app")
-            for table in self.tables():
+            for table in self.readable():
                 with self.subTest(table):
                     self.assertEqual(conn.execute(f"SELECT count(*) FROM app.{table}").fetchone()[0], 0)
 

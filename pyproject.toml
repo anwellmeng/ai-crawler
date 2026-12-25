@@ -25,11 +25,12 @@ dependencies = [
 dev = ["pytest==9.0.3"]
 app = ["pywebview==6.2.1", "keyring==25.7.0"]
 build = ["pyinstaller==6.22.3"]
-# The hosted pilot's web service (deploy/web.Dockerfile installs only these).
-web = ["fastapi==0.168.4", "uvicorn==0.58.0", "psycopg[binary]==3.3.11"]
+# The hosted web service (deploy/web.Dockerfile installs only these).
+web = ["fastapi==0.168.4", "uvicorn==0.58.0", "psycopg[binary]==3.3.11",
+       "httpx==0.29.0", "google-auth[requests]==2.63.7"]
 
 [tool.setuptools.package-data]
-author_crawler = ["ui/*", "web/migrations/*.sql"]
+author_crawler = ["ui/*", "web/migrations/*.sql", "web/static/*"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

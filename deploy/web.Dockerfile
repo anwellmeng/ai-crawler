@@ -1,6 +1,6 @@
-# The pilot's web service (src/author_crawler/web/pilot.py): no browser and none of
-# the crawler's dependencies, only the "web" extra, so it starts quickly and has
-# little in it.
+# The web service (src/author_crawler/web/main.py): no browser and none of the
+# crawler's dependencies, only the "web" extra, so it starts quickly and has
+# little in it. src/ carries the page (web/static) and the migrations.
 FROM python:3.13-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
@@ -19,4 +19,5 @@ COPY src /app/src
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin web
 USER 10001
 
-CMD ["sh", "-c", "exec uvicorn --factory author_crawler.web.pilot:from_env --host 0.0.0.0 --port ${PORT:-8080}"]
+# No access log (the sign-in's address carries Google's code), and no trust in forwarded headers.
+CMD ["sh", "-c", "exec uvicorn --factory author_crawler.web.main:from_env --host 0.0.0.0 --port ${PORT:-8080} --no-proxy-headers --no-access-log"]
