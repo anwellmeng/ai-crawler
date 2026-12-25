@@ -5,6 +5,8 @@
 #   PROJECT=... [REGION=us-central1] deploy/pilot.sh [--dry-run] setup|build|deploy|check|teardown
 #
 # PROJECT and REGION come from the environment, else from deploy/pilot.env (untracked).
+# deploy also needs GOOGLE_CLIENT_ID (the sign-in's OAuth client) and BASE_URL
+# (the service's own https address, known after the first deploy) from there.
 # Images are tagged with the git commit ("-dirty" with uncommitted changes), and
 # deploy uses that tag; IMAGE_TAG=... picks another, e.g. to roll back.
 # Creating cloud resources costs money and needs the owner's go-ahead.
@@ -14,12 +16,16 @@ cd "$(dirname "$0")/.."
 
 env_project="${PROJECT:-}"
 env_region="${REGION:-}"
+env_client="${GOOGLE_CLIENT_ID:-}"
+env_base="${BASE_URL:-}"
 if [ -f deploy/pilot.env ]; then
   # shellcheck disable=SC1091
   . deploy/pilot.env
 fi
 PROJECT="${env_project:-${PROJECT:-}}"
 REGION="${env_region:-${REGION:-us-central1}}"
+GOOGLE_CLIENT_ID="${env_client:-${GOOGLE_CLIENT_ID:-}}"
+BASE_URL="${env_base:-${BASE_URL:-}}"
 
 DRY_RUN=0
 COMMAND=""
@@ -47,6 +53,11 @@ WEB_ACCOUNT=pilot-web
 CRAWL_ACCOUNT=pilot-crawl   # deliberately has no roles: it runs pages written by strangers
 DB_SECRET=pilot-database-url
 ADMIN_SECRET=pilot-admin-token
+WEB_DB_SECRET=web-database-url          # the app's own login, a member of crawler_app
+CLIENT_SECRET=web-oauth-client-secret
+COOKIE_SECRET=web-cookie-secret
+CONFIG_SECRETS=("$DB_SECRET" "$ADMIN_SECRET" "$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
+KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web service fills them
 WEB_EMAIL="$WEB_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 CRAWL_EMAIL="$CRAWL_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 REGISTRY="$REGION-docker.pkg.dev"
@@ -79,6 +90,12 @@ exists() {
   [ "$DRY_RUN" -eq 0 ] && "$@" >/dev/null 2>&1
 }
 
+# Let the web service's account do one thing with one secret.
+grant() {
+  run gcloud secrets add-iam-policy-binding "$1" --project="$PROJECT" \
+    --member="serviceAccount:$WEB_EMAIL" --role="$2"
+}
+
 create_secret() {
   local name="$1" prompt="$2" value=""
   if exists gcloud secrets describe "$name" --project="$PROJECT"; then
@@ -101,8 +118,32 @@ create_secret() {
         --replication-policy=automatic --data-file=-
     fi
   fi
-  run gcloud secrets add-iam-policy-binding "$name" --project="$PROJECT" \
-    --member="serviceAccount:$WEB_EMAIL" --role=roles/secretmanager.secretAccessor
+  grant "$name" roles/secretmanager.secretAccessor
+}
+
+# Signs the sign-in cookie. Made here and piped straight in: nobody ever sees it.
+create_cookie_secret() {
+  if exists gcloud secrets describe "$COOKIE_SECRET" --project="$PROJECT"; then
+    echo "Secret $COOKIE_SECRET exists; left as it is."
+  else
+    echo "+ (48 random bytes from python3) | gcloud secrets create $COOKIE_SECRET --project=$PROJECT --replication-policy=automatic --data-file=-"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(48))' |
+        gcloud secrets create "$COOKIE_SECRET" --project="$PROJECT" \
+          --replication-policy=automatic --data-file=-
+    fi
+  fi
+  grant "$COOKIE_SECRET" roles/secretmanager.secretAccessor
+}
+
+# A person's Claude key: empty until they save one. The web service may add and
+# destroy versions, and neither role can read what is in one.
+create_key_secret() {
+  if ! exists gcloud secrets describe "$1" --project="$PROJECT"; then
+    run gcloud secrets create "$1" --project="$PROJECT" --replication-policy=automatic
+  fi
+  grant "$1" roles/secretmanager.secretVersionAdder
+  grant "$1" roles/secretmanager.secretVersionManager
 }
 
 setup() {
@@ -137,6 +178,13 @@ JSON
 
   create_secret "$DB_SECRET" "Database URL (postgresql://...)"
   create_secret "$ADMIN_SECRET" "Admin token (32+ characters)"
+  create_secret "$WEB_DB_SECRET" "Database URL of the app's login (postgresql://...)"
+  create_secret "$CLIENT_SECRET" "Google OAuth client secret"
+  create_cookie_secret
+  local name
+  for name in "${KEY_SECRETS[@]}"; do
+    create_key_secret "$name"
+  done
 }
 
 build() {
@@ -148,13 +196,18 @@ build() {
 }
 
 deploy() {
-  # Open to the internet on purpose: the service checks its own tokens, and the
-  # job has no Google identity worth anything to present.
+  if [ "$DRY_RUN" -eq 0 ] && { [ -z "$GOOGLE_CLIENT_ID" ] || [ -z "$BASE_URL" ]; }; then
+    echo "Set GOOGLE_CLIENT_ID and BASE_URL (deploy/pilot.env)." >&2
+    exit 2
+  fi
+  # Open to the internet on purpose: the service does its own sign-in, checks its
+  # own tokens, and the job has no Google identity worth anything to present.
   # A request body of up to 32 MB is held in memory, so few requests at once.
   run gcloud run deploy "$SERVICE" --project="$PROJECT" --region="$REGION" \
     --image="$IMAGES/web:$IMAGE_TAG" --service-account="$WEB_EMAIL" --allow-unauthenticated \
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
-    "--set-secrets=DATABASE_URL=$DB_SECRET:latest,PILOT_ADMIN_TOKEN=$ADMIN_SECRET:latest"
+    "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT" \
+    "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,PILOT_DATABASE_URL=$DB_SECRET:latest,PILOT_ADMIN_TOKEN=$ADMIN_SECRET:latest"
 
   # Jobs always run in the second generation environment. COORDINATOR_URL and the
   # attempt are given per execution (deploy/pilot_run.py).
@@ -194,7 +247,8 @@ remove() {
 
 teardown() {
   echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CRAWL_JOB and $CHECK_JOB,"
-  echo "the secrets $DB_SECRET and $ADMIN_SECRET, the service accounts $WEB_ACCOUNT and $CRAWL_ACCOUNT,"
+  echo "the secrets ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
+  echo "the service accounts $WEB_ACCOUNT and $CRAWL_ACCOUNT,"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
   if [ "$DRY_RUN" -eq 0 ]; then
     local answer=""
@@ -213,7 +267,7 @@ teardown() {
       gcloud run jobs delete "$job" "${where[@]}" --quiet
   done
   local secret
-  for secret in "$DB_SECRET" "$ADMIN_SECRET"; do
+  for secret in "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
     remove gcloud secrets describe "$secret" --project="$PROJECT" -- \
       gcloud secrets delete "$secret" --project="$PROJECT" --quiet
   done

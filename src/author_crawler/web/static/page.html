@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Author Crawler</title>
+  <link rel="stylesheet" href="/static/page.css">
+</head>
+<body>
+<main>
+  <h1>Author Crawler</h1>
+  <p id="message" role="status" aria-live="polite"></p>
+
+  <section id="signed-out" hidden>
+    <p><a class="button" href="/auth/start">Sign in with Google</a></p>
+  </section>
+
+  <section id="signed-in" hidden>
+    <p>Signed in as <strong id="name"></strong> <button type="button" id="sign-out">Sign out</button></p>
+
+    <h2>Claude key</h2>
+    <p id="key-status"></p>
+    <form id="key-form" method="post">
+      <label for="key">Claude API key (starts with sk-ant-)</label>
+      <!-- No name: a submit without the script would send nothing. -->
+      <input id="key" type="password" autocomplete="off" spellcheck="false" required>
+      <button type="submit">Save key</button>
+      <button type="button" id="remove-key">Remove key</button>
+    </form>
+    <p class="hint">Your key is stored in Google Secret Manager. It can't be shown again.</p>
+
+    <h2>Settings</h2>
+    <form id="settings-form" method="post">
+      <label for="reuse-days">Reuse a result for this many days (1 to 3650)</label>
+      <input id="reuse-days" type="number" min="1" max="3650" step="1" required>
+      <label for="time-zone">Time zone (for example Europe/London)</label>
+      <input id="time-zone" type="text" autocomplete="off" required>
+      <button type="submit">Save settings</button>
+    </form>
+  </section>
+</main>
+<script src="/static/page.js"></script>
+</body>
+</html>
