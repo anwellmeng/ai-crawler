@@ -1,6 +1,6 @@
 """The pilot's coordinator, against a real Postgres. Skipped without one:
 
-    docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
+    docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:18
     TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests/unit/test_web_pilot.py
 """
 

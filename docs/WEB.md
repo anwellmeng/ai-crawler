@@ -73,7 +73,7 @@ To settle in Stage 2: the attempt token is readable in the job's settings by peo
 
 ```bash
 # Tests that need Postgres are skipped without TEST_DATABASE_URL
-docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
+docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:18
 pip install -e ".[dev,web]"
 TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests -q -rs
 ```

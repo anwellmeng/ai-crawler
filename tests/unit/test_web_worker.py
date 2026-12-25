@@ -1,7 +1,10 @@
 """The hosted crawl job: what it sends, how it stops, and that a second attempt only does what is left."""
 
 import asyncio
+import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -200,3 +203,43 @@ class TestMain(unittest.TestCase):
             self.assertNotIn("ATTEMPT_TOKEN", os.environ)
         self.assertEqual(code, 2)
         self.assertNotIn("s3cret-token", out.getvalue())
+
+    def test_a_hosted_job_never_writes_a_site_address(self):
+        """What Cloud Run showed: a cancelled page's address, in asyncio's own error message."""
+        script = '''
+import asyncio, gc, logging, os, sys, warnings
+from author_crawler.web import worker
+URL = "https://visited.example/contact"
+
+async def run(coordinator):
+    failed = asyncio.get_running_loop().create_future()
+    failed.set_exception(RuntimeError(f'navigating to "{URL}"'))
+    del failed
+    gc.collect()
+    logging.getLogger("crawl4ai").error("could not read %s", URL)
+    warnings.warn(URL)
+    print(URL)
+    os.write(2, URL.encode())
+    worker.logger.warning("our own line")
+    worker._say(event="end", outcome="stopped")
+    keep.append(asyncio.ensure_future(late()))
+    return 0
+
+async def late():
+    try:
+        await asyncio.sleep(60)
+    finally:
+        raise RuntimeError(URL)
+
+keep = []
+worker.run = run
+worker.main()
+raise RuntimeError(URL)
+'''
+        env = dict(os.environ, PYTHONPATH="src", COORDINATOR_URL="http://127.0.0.1:9", ATTEMPT_ID="x", ATTEMPT_TOKEN="t")
+        done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotIn("visited.example", done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout), {"event": "end", "outcome": "stopped"})
+        self.assertIn("our own line", done.stderr)
+        self.assertIn("RuntimeError", done.stderr)      # that something failed is still reported
+        self.assertNotEqual(done.returncode, 0)
