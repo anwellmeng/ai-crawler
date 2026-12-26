@@ -1,80 +1,74 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useState } from 'react';
 import { api, type Results as ResultsData, type Run, type Website } from '../api';
-import { useJobs, useLoad, useRestoreScroll, useSession, type ResultsMemory } from '../context';
+import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
+import {
+  actSlot, addressKey, back, jump, newResultsMemory, selectedWords, syncTicks, whyNone, type ResultsMemory,
+} from '../results';
 import { go } from '../router';
-import { Heading, Problem, Tag } from '../ui';
-import { ADDRESS_WORDS, day, ended, number, plural, runName, statusWords, TYPE_WORDS } from '../words';
+import { Heading, Problem } from '../ui';
+import { day, ended, number, plural, runName } from '../words';
+import { Mailing } from './Mailing';
+import { PassAsk, Refused, type Asked } from './ResultsAsk';
+import { Websites } from './Websites';
 
-export const PAGE_SIZE = 200;
-const TONE: Record<string, '' | 'good' | 'caution' | 'bad'> = { ok: 'good', 'check by hand': 'caution', 'do not email': 'bad' };
-const SORTS: Record<string, string> = {
-  list: 'Order of your list', url: 'Website, A to Z', status: 'Status', checked: 'Checked, oldest first',
-};
+const rowOf = (key: string) =>
+  [...document.querySelectorAll<HTMLElement>('main [data-key]')].find((row) => row.dataset.key === key);
 
-const haystack = (site: Website) => [
-  site.url, site.note, ...site.addresses.map((a) => a.address), ...site.contact_links,
-  ...site.sources.flatMap((s) => [s.source_url, s.source_award]),
-].join('\n').toLowerCase();
-
-function SiteRow({ site, memory }: { site: Website; memory: ResultsMemory }) {
-  const [open, setOpen] = useState(memory.open.has(site.url));
-  return (
-    <li className="site">
-      <div className="site-head">
-        <h2>{site.url}</h2>
-        <Tag kind={TONE[site.status]}>{statusWords(site.status)}</Tag>
-        <small>{site.checked_on === 'age unknown' ? 'Checked: date unknown' : site.checked_on ? `Checked ${day(`${site.checked_on}T12:00:00`)}` : 'Not checked yet'}</small>
-      </div>
-      {site.addresses.length > 0 && (
-        <ul className="addresses">
-          {site.addresses.map((a, i) => (
-            <li key={i}>
-              <b>{a.address}</b>
-              <Tag kind={a.state === 'eligible' ? 'good' : a.state === 'unverified' ? 'caution' : 'bad'}>{ADDRESS_WORDS[a.state] ?? a.state}</Tag>
-              <small>{[TYPE_WORDS[a.type] ?? a.type, a.page && `Found on ${a.page}`].filter(Boolean).join(' · ')}</small>
-            </li>
-          ))}
-        </ul>
-      )}
-      {site.contact_links.length > 0 && <p className="small">Contact pages: {site.contact_links.join(' , ')}</p>}
-      {site.note && <p className="small">Note: {site.note}</p>}
-      {site.sources.some((s) => s.source_url || s.source_award) && (
-        <div className="small">
-          <button type="button" className="link more" aria-expanded={open} aria-label={`Sources of ${site.url}`}
-                  onClick={() => { if (open) memory.open.delete(site.url); else memory.open.add(site.url); setOpen(!open); }}>
-            {open ? 'Hide' : 'Show'} {plural(site.sources.length, 'source')}
-          </button>
-          {open && (
-            <ul>{site.sources.map((s, i) => <li key={i}>{[s.source_award, s.source_url].filter(Boolean).join(' · ')}</li>)}</ul>
-          )}
-        </div>
-      )}
-    </li>
-  );
+/** Scroll, and again once the rows now in sight have their real heights. */
+function settle(scroll: () => void): void {
+  scroll();
+  requestAnimationFrame(() => requestAnimationFrame(scroll));
 }
 
-function Rows({ data, memory }: { data: ResultsData; memory: ResultsMemory }) {
-  const [, redraw] = useState(0);
-  const change = (next: Partial<ResultsMemory>) => { Object.assign(memory, next); redraw((n) => n + 1); };
-  const query = useDeferredValue(memory.query.trim().toLowerCase());
-  const indexed = useMemo(() => data.websites.map((site) => ({ site, text: haystack(site) })), [data]);
-  const statuses = useMemo(() => {
-    const found = new Map<string, number>();
-    for (const site of data.websites) found.set(site.status, (found.get(site.status) ?? 0) + 1);
-    return found;
-  }, [data]);
-  // A status that has gone since the last visit filters nothing out.
-  const status = statuses.has(memory.status) ? memory.status : '';
-  const rows = useMemo(() => {
-    const kept = indexed.filter((r) => (!status || r.site.status === status) && (!query || r.text.includes(query))).map((r) => r.site);
-    const text = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
-    const bare = (url: string) => url.replace(/^https?:\/\/(www\.)?/, '');
-    if (memory.sort === 'url') kept.sort((a, b) => text(bare(a.url), bare(b.url)));
-    if (memory.sort === 'status') kept.sort((a, b) => text(statusWords(a.status), statusWords(b.status)));
-    if (memory.sort === 'checked') kept.sort((a, b) => text(a.checked_on ?? '~', b.checked_on ?? '~'));
-    return kept;
-  }, [indexed, status, query, memory.sort]);
+/** Scroll where a jump or Back asked, once the view is drawn. */
+function arrive(memory: ResultsMemory): void {
+  const then = memory.then;
+  if (!then) return;
+  memory.then = undefined;
+  if ('hit' in then) {
+    const target = document.querySelector<HTMLElement>('main li[data-hit]') ?? document.querySelector<HTMLElement>('main [data-hit]');
+    target?.focus({ preventScroll: true });
+    settle(() => target?.scrollIntoView?.({ block: 'center' }));
+    return;
+  }
+  const row = rowOf(then.from);
+  const { top, scroll } = then;
+  // By the row the jump was made from: rows out of sight only have guessed heights.
+  if (row && top !== null) {
+    settle(() => {
+      row.scrollIntoView?.();
+      window.scrollBy(0, row.getBoundingClientRect().top - top);
+    });
+  } else window.scrollTo(0, scroll);
+  row?.querySelector<HTMLElement>('[data-jump]')?.focus({ preventScroll: true });
+}
+
+function Views({ data, memory, going }: { data: ResultsData; memory: ResultsMemory; going: boolean }) {
+  const session = useSession();
+  const [asked, setAsked] = useState<Asked>();
+  const change = session.changed;
+  const recipients = data.recipients ?? [];
+  const { view } = memory;
+  const retry = going ? 0 : data.actions?.retry ?? 0;
+  const refresh = going ? 0 : data.actions?.refresh ?? 0;
+  const refused = data.websites.filter((site) => site.refused).length;
   const eligible = data.counts.recipients?.eligible;
+  useLayoutEffect(() => arrive(memory));
+
+  const leaving = (key: string) => ({ top: rowOf(key)?.getBoundingClientRect().top ?? null, scroll: window.scrollY, from: key });
+  const emails = (site: Website) => {
+    const keys = recipients.filter((r) => r.sites.includes(site.url)).map((r) => addressKey(r.address));
+    jump(memory, 'mail', keys, keys.length ? '' : whyNone(site), leaving(site.url));
+    change();
+  };
+  const show = (next: 'sites' | 'mail') => { memory.view = next; change(); };
+  const ask = (at: string, action: Asked['action'], urls: string[] | null, opener: HTMLElement) => {
+    setAsked({ at, action, urls, opener });
+  };
+  const asking = (at: string) => asked?.at === at && (
+    <PassAsk key={`${asked.at}:${asked.action}`} run={data.run} memory={memory} asked={asked} close={() => setAsked(undefined)} />
+  );
+  const ticked = selectedWords(recipients, memory.ticks, () => true);
 
   return (
     <>
@@ -83,40 +77,43 @@ function Rows({ data, memory }: { data: ResultsData; memory: ResultsMemory }) {
         {eligible !== undefined && <> · <b>{plural(eligible, 'address', 'addresses')}</b> that can be emailed</>}
         . One website can give several addresses.
       </p>
-      <p className="muted small">Choosing and exporting addresses comes later. For now you can read the results here.</p>
-      <div className="filters">
-        <label>Search
-          <input type="search" value={memory.query} onChange={(e) => change({ query: e.target.value, shown: PAGE_SIZE })} />
-        </label>
-        <label>Status
-          <select aria-label="Status" value={status} onChange={(e) => change({ status: e.target.value, shown: PAGE_SIZE })}>
-            <option value="">All ({number(data.websites.length)})</option>
-            {[...statuses].map(([value, n]) => <option key={value} value={value}>{statusWords(value)} ({number(n)})</option>)}
-          </select>
-        </label>
-        <label>Sort by
-          <select aria-label="Sort by" value={memory.sort} onChange={(e) => change({ sort: e.target.value })}>
-            {Object.entries(SORTS).map(([value, words]) => <option key={value} value={value}>{words}</option>)}
-          </select>
-        </label>
-      </div>
-      <p className="small" role="status">
-        {rows.length === data.websites.length ? '' : `${plural(rows.length, 'website')} of ${number(data.websites.length)} match.`}
-      </p>
-      {rows.length > 0 && (
-        <ul className="box list sites">{rows.slice(0, memory.shown).map((site) => <SiteRow key={site.url} site={site} memory={memory} />)}</ul>
-      )}
-      {!rows.length && data.websites.length > 0 && <p>Nothing matches. Clear the search or choose another status.</p>}
-      {!data.websites.length && <p>This search has no websites.</p>}
-      {rows.length > memory.shown && (
+      {(retry > 0 || refresh > 0) && (
         <div className="row">
-          <button type="button" onClick={() => change({ shown: memory.shown + PAGE_SIZE })}>
-            Show {number(Math.min(PAGE_SIZE, rows.length - memory.shown))} more
-          </button>
-          <span className="small">Showing {number(memory.shown)} of {number(rows.length)}</span>
+          {retry > 0 && <button type="button" onClick={(e) => ask('retry', 'retry', null, e.currentTarget)}>Retry failed ({number(retry)})</button>}
+          {refresh > 0 && <button type="button" onClick={(e) => ask('refresh', 'refresh', null, e.currentTarget)}>Refresh all… ({number(refresh)})</button>}
         </div>
       )}
+      {asking('retry')}
+      {asking('refresh')}
+      {refused > 0 && <Refused run={data.run.id} count={refused} />}
+      <div className="row switch" role="group" aria-label="View">
+        <button type="button" aria-pressed={view === 'sites'} onClick={() => show('sites')}>Websites</button>
+        <button type="button" aria-pressed={view === 'mail'} onClick={() => show('mail')}>Mailing list</button>
+        {memory.back.length > 0 && <button type="button" onClick={() => { back(memory); change(); }}>← Back</button>}
+      </div>
+      {view === 'sites' && (
+        <>
+          <p className="small">{ticked} on the Mailing list. Exporting comes with the next version.</p>
+          <Websites websites={data.websites} memory={memory} change={change} emails={emails} asking={asking}
+                    refresh={refresh > 0 ? (site, opener) => ask(site.url, 'refresh', [site.url], opener) : null} />
+        </>
+      )}
+      {view === 'mail' && (
+        <Mailing run={data.run.id} recipients={recipients} memory={memory} change={change}
+                 website={(r) => { jump(memory, 'sites', r.sites, '', leaving(addressKey(r.address))); change(); }} />
+      )}
     </>
+  );
+}
+
+function Said({ memory }: { memory: ResultsMemory }) {
+  const session = useSession();
+  if (!memory.said) return null;
+  return (
+    <div className={memory.said.bad ? 'toast note bad' : 'toast note'} role={memory.said.bad ? 'alert' : 'status'}>
+      <span>{memory.said.text}</span>
+      <button type="button" onClick={() => { memory.said = undefined; session.changed(); }}>Close</button>
+    </div>
   );
 }
 
@@ -151,18 +148,32 @@ function Rename({ run, done }: { run: Run; done: (next?: Run) => void }) {
 function RunResults({ id, onRenamed }: { id: string; onRenamed: () => void }) {
   const session = useSession();
   const state = useJobs();
+  useMemoryChanges();
   const job = state.jobs.find((j) => j.run_id === id);
-  // Reload when this run's search starts or ends, not at every step of its progress.
-  const loaded = useLoad(`results:${id}`, () => api.results(id), job && !ended(job) ? job.id : '');
-  const [renaming, setRenaming] = useState(false);
-  const [tries, setTries] = useState(0);
   let memory = session.results.get(id);
   if (!memory) {
-    memory = { query: '', status: '', sort: 'list', shown: PAGE_SIZE, open: new Set() };
+    memory = newResultsMemory();
     session.results.set(id, memory);
   }
+  // Reload when this run's search starts or ends, not at every step of its progress,
+  // and after an action on its addresses.
+  const loaded = useLoad(`results:${id}`, () => api.results(id), `${job && !ended(job) ? job.id : ''}|${memory.round}`);
+  const [renaming, setRenaming] = useState(false);
+  const [tries, setTries] = useState(0);
   const data = loaded.data;
+  if (data?.recipients && memory.synced !== data) {
+    syncTicks(memory, data.recipients);
+    memory.synced = data;
+  }
   useRestoreScroll(!!data);
+  const kept = memory;
+  useLayoutEffect(() => {
+    if (!data || kept.keepScroll === undefined || session.starting.has(actSlot(id))) return;
+    window.scrollTo(0, kept.keepScroll);
+    kept.keepScroll = undefined;
+  }, [data, kept, id, session]);
+  // What was said about an action belongs to this visit.
+  useEffect(() => () => { kept.said = undefined; }, [kept]);
 
   const unchecked = data?.unchecked_domains ?? 0;
   const { reload } = loaded;
@@ -206,9 +217,10 @@ function RunResults({ id, onRenamed }: { id: string; onRenamed: () => void }) {
             </div>
           )}
           {unchecked > 0 && <div className="note">Still checking {plural(unchecked, 'mail domain')}…</div>}
-          <Rows data={data} memory={memory} />
+          <Views data={data} memory={memory} going={!!job && !ended(job)} />
         </>
       )}
+      <Said memory={memory} />
     </>
   );
 }

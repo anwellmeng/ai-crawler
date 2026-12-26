@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import re
 import uuid
 import zoneinfo
 from contextlib import contextmanager
@@ -42,6 +43,8 @@ _DISCOVERY_PATH = "/api/discoveries/"  # one discovery: its answers and correcti
 _IMPORT_PATH = "/api/awards/import"    # an award file
 _BLOCKS_IMPORT_PATH = "/api/blocks/import"  # a file of addresses not to email
 _BLOCKS_REMOVE_PATH = "/api/blocks/remove"
+# Acting on a search's results: thousands of addresses or websites at once.
+_CHOICES_PATH = re.compile(r"/api/runs/[^/]+/(exclusions|retry|refresh|pass-preview)")
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
@@ -121,7 +124,8 @@ class _Guard:
             return await refuse(403, "request not allowed")
         elif scope["method"] == "POST" and (scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH))
                                             or scope["path"] in (_IMPORT_PATH, _BLOCKS_IMPORT_PATH,
-                                                                 _BLOCKS_REMOVE_PATH)):
+                                                                 _BLOCKS_REMOVE_PATH)
+                                            or _CHOICES_PATH.fullmatch(scope["path"])):
             try:
                 known = await asyncio.to_thread(self.signed_in, scope)
             except psycopg.Error:
@@ -134,7 +138,7 @@ class _Guard:
                 limit, too_large = upload.MAX_UPLOAD, "That file is larger than 5 MB."
             elif scope["path"] == _BLOCKS_REMOVE_PATH:
                 limit = MAX_REMOVE_BODY
-            elif scope["path"].startswith(_UPLOAD_PATH):
+            elif scope["path"].startswith((_UPLOAD_PATH, "/api/runs/")):
                 limit = MAX_START_BODY
             else:
                 limit = MAX_LABELS_BODY

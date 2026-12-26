@@ -83,6 +83,25 @@ _UNKNOWN = ("FROM app.run_sites rs JOIN app.sites s ON s.owner_id = rs.owner_id 
             "AND (SELECT c.state FROM app.paid_calls c WHERE c.owner_id = s.owner_id AND c.site_id = s.id "
             "     ORDER BY c.id DESC LIMIT 1) = 'unknown'")
 
+def unknown_urls(conn, run_id: UUID) -> set[str]:
+    """The run's sites whose last paid call ended unknown: only "ask again" queues them."""
+    return {r["url"] for r in conn.execute(f"SELECT s.url {_UNKNOWN}", (run_id,))}
+
+
+def queue_pass(conn, run_id: UUID, action: str, urls: list[str] | None, *, save: bool) -> dict:
+    """runstate.prepare for "retry" or "refresh" on the stored run, as a job's own
+    lock must see it. Returns what it queued; save=False only looks."""
+    unknown = unknown_urls(conn, run_id)
+    with Jobs._bound(conn, run_id) as (ws, before):
+        chosen = [u for u in (ws.site_ids if urls is None else urls) if u not in unknown]
+        queued = runstate.prepare(ws.run_id, action, chosen)
+        # A refresh asks again for sites still waiting for one; a retry leaves those as they were.
+        Jobs._put_back(before, set(chosen) if action == "refresh" else set())
+        if save and any(queued.values()):
+            ws.save(conn)
+    return queued
+
+
 _TOO_LONG = "Stopped at the 2-hour limit. Resume to carry on."
 _GAVE_UP = "Stopped after three tries in a row that finished no website. Resume to try again."
 _NO_KEY = "Claude didn't accept a saved key. Save a working key, then resume."
@@ -405,6 +424,23 @@ class Jobs:
         conn.execute("UPDATE app.sites SET crawl_status = 'pending', analyze_status = 'pending', analyze_error = NULL "
                      "WHERE id = ANY(%s)", (again,))
 
+    def retry(self, user_id: UUID, run_id: UUID, urls: list[str] | None, idempotency_key: str) -> dict:
+        """A new job for the sites that failed (all of them, or those in urls)."""
+        return self._pass(user_id, run_id, "retry", urls, idempotency_key)
+
+    def refresh(self, user_id: UUID, run_id: UUID, urls: list[str] | None, idempotency_key: str) -> dict:
+        """A new job that checks the sites again (all of them, or those in urls)."""
+        return self._pass(user_id, run_id, "refresh", urls, idempotency_key)
+
+    def _pass(self, user_id: UUID, run_id: UUID, action: str, urls, idempotency_key: str) -> dict:
+        def before(conn, run_id):
+            from . import reviews  # it imports this module
+            reviews.check_starts(conn)
+            if not any(queue_pass(conn, run_id, action, urls, save=True).values()):
+                raise Conflict(f"There is nothing in this search to {action}.")
+        # The prefix is how check_starts counts these.
+        return self._start(user_id, run_id, f"{action}:{idempotency_key}", resume=False, before=before)
+
     def stop(self, user_id: UUID, job_id: UUID) -> dict:
         """At once, unless a worker is on it: then it is asked, and has its lease to finish."""
         effects = _Effects()
@@ -706,8 +742,9 @@ class Jobs:
             return [r["url"] for r in local.execute(
                 f"SELECT url FROM authors WHERE {condition}{where} ORDER BY rowid", (*params, *scoped))]
 
+    @staticmethod
     @contextmanager
-    def _bound(self, conn, run_id: UUID) -> Iterator[tuple[Workspace, dict[str, str]]]:
+    def _bound(conn, run_id: UUID) -> Iterator[tuple[Workspace, dict[str, str]]]:
         """The run, without page text, with what other jobs finished adopted
         (bind_results). Yields the workspace and {url: crawl_status} to put back
         on sites this job turns out not to hold.

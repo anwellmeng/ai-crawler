@@ -9,7 +9,7 @@ This repo is public: no secrets, project ids, service addresses or personal deta
 1. Check that **PR #35 (Web 4.0)** is merged: `git fetch && git log origin/main -3`. This file came with it, so if you read it on `main`, it is.
 2. Read `CLAUDE.md` (all "Hosted" paragraphs) and `docs/WEB.md`. They describe how everything works today.
 3. Set up (below), run the whole test suite once and compare with the counts below.
-4. PR 4.1 is merged. Do **PR 4.2**, then 4.3, one at a time, each from a new branch off an up-to-date `main` (or the branch name the cloud session is told to use). Write each one's contract first, like part B, from part C.
+4. PRs 4.1 and 4.2 are merged. Do **PR 4.3**, each from a new branch off an up-to-date `main` (or the branch name the cloud session is told to use). Write each one's contract first, like part B, from part C.
 
 ## Where things stand
 
@@ -17,7 +17,8 @@ This repo is public: no secrets, project ids, service addresses or personal deta
 - The Stage 4 plan is approved (part A). Approval covers building 4.0 to 4.3, no more.
 - 4.0 is done: `web/pilot.py` and the old container contract are gone, `web/madeup.py` serves the made-up sites only where `FAKE_AUTHORS_URL` is set, `worker.JobCoordinator` is now `worker.Coordinator`.
 - 4.1 is done: the shared do-not-email list (`web/blocks.py`, migration 0009, Settings section), applied to results and the websites file. Not live: the first live step (4.0 and 4.1 together: rehearse 0009 on a Neon copy, apply it, build, deploy) needs a session on the owner's Mac.
-- 4.2: nothing is written yet; design in part C.
+- 4.2 is done: Websites and Mailing list views, ticks, exclusions, blocking from Results, retry and refresh with their cost, the refused websites' file ("Results" in `docs/WEB.md`). It needs no migration and must not go live without 4.3.
+- 4.3: nothing is written yet; design in part C. 4.2 left these to it: `previously_exported` is always `null` in results, the export area says "Exporting comes with the next version.", and an excluded address can be ticked again on the page (as on the desktop, where `eligibility.chosen` takes any eligible recipient the selection names).
 - No real contacts are in the web app, and none may go in before 4.3 is live and the owner says so.
 
 ## What a cloud session can and can't do
@@ -43,7 +44,7 @@ export TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres
 - **Without `TEST_DATABASE_URL` the most important tests are skipped, not failed.** Always read the "skipped" count.
 - `tests/ui` and `tests/web` skip a browser that doesn't open. If downloads are blocked, say which browsers weren't tested. Firefox didn't open on the Mac's macOS with 1.55; on Linux it should.
 
-**Counts after 4.1:** 1,445 unit and integration (1,170 without Postgres, 275 with it), 76 desktop UI, 78 page tests (`npm test`), 41 browser tests in Chromium. WebKit and Firefox (14 each) were not run for 4.1: a cloud session can't download Playwright's browsers, so `tests/web` falls back to the Chromium in `/opt/pw-browsers` and skips the other two. Run them on the Mac.
+**Counts after 4.2:** 1,464 unit and integration (1,172 without Postgres, 292 with it), 76 desktop UI, 95 page tests (`npm test`), 44 browser tests in Chromium. WebKit and Firefox (16 each) were not run for 4.1 or 4.2: a cloud session can't download Playwright's browsers, so `tests/web` falls back to the Chromium in `/opt/pw-browsers` and skips the other two. Run them on the Mac.
 
 Suites, each under 2 minutes on the Mac, and at most two that use the database at once:
 ```bash
@@ -51,9 +52,9 @@ env -u TEST_DATABASE_URL python3 -m pytest tests/unit tests/integration -q --ign
 python3 -m pytest tests/unit/test_web_madeup.py tests/unit/test_web_worker.py tests/unit/test_web_workspace.py tests/unit/test_web_jobs.py -q
 python3 -m pytest tests/unit/test_web_shelf.py tests/unit/test_web_collect.py tests/unit/test_web_store.py -q
 python3 -m pytest tests/unit/test_web_adding.py tests/unit/test_web_screens.py tests/unit/test_web_api.py tests/unit/test_web_work.py -q
-python3 -m pytest tests/unit/test_web_blocks.py -q
+python3 -m pytest tests/unit/test_web_blocks.py tests/unit/test_web_results.py tests/unit/test_web_notes.py -q
 env -u TEST_DATABASE_URL python3 -m pytest tests/ui -q
-python3 -m pytest tests/web/test_page.py -q          # and test_awards_page, test_adding_page, test_sharing_page
+python3 -m pytest tests/web/test_page.py -q          # and test_awards_page, test_adding_page, test_sharing_page, test_blocks_page, test_results_page
 ```
 
 ---

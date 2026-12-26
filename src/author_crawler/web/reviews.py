@@ -146,14 +146,21 @@ def websites_csv(store, user_id: UUID, review_id: UUID) -> tuple[str, str]:
     with store.as_user(user_id) as conn:
         plan = _load(_waiting(conn, review_id)["plan"])
         listed = blocks.entries(conn)
-    stem = Path(plan.file_name).stem if Path(plan.file_name).suffix.lower() in (".csv", ".xlsx", ".xlsm") \
-        else plan.file_name
-    stem = re.sub(r"[^A-Za-z0-9 ._()+,-]+", "-", stem)[:80].strip(" .-") or "list"
+    return f"websites-{file_stem(plan.file_name)}.csv", ingest_csv(plan, listed)
+
+
+def file_stem(name: str) -> str:
+    """A list's or search's name, fit to be part of a file name."""
+    stem = Path(name).stem if Path(name).suffix.lower() in (".csv", ".xlsx", ".xlsm") else name
+    return re.sub(r"[^A-Za-z0-9 ._()+,-]+", "-", stem)[:80].strip(" .-") or "list"
+
+
+def ingest_csv(plan: ListPlan, listed: frozenset[str]) -> str:
     text = io.StringIO()
     writer = csv.writer(text)
     writer.writerow(WEBSITE_URL_HEADER)
     writer.writerows(website_url_rows(plan, listed))
-    return f"websites-{stem}.csv", text.getvalue()
+    return text.getvalue()
 
 
 def listing(store, user_id: UUID) -> list[dict]:
@@ -184,6 +191,18 @@ def delete(store, user_id: UUID, review_id: UUID) -> None:
             raise NotFound("no such review")
 
 
+def check_starts(conn) -> None:
+    """Searches started, and retries and refreshes, count against the same limits."""
+    recent = conn.execute(
+        "SELECT count(*) FILTER (WHERE at > now() - interval '1 hour') AS hour, count(*) AS day FROM ("
+        "  SELECT started_at AS at FROM app.reviews WHERE started_at > now() - interval '1 day' "
+        "  UNION ALL SELECT created_at FROM app.jobs WHERE created_at > now() - interval '1 day' "
+        "  AND (starts_with(idempotency_key, 'retry:') OR starts_with(idempotency_key, 'refresh:'))) t").fetchone()
+    if recent["hour"] >= STARTS_PER_HOUR or recent["day"] >= STARTS_PER_DAY:
+        raise Conflict(f"You have started many searches. At most {STARTS_PER_HOUR} an hour and "
+                       f"{STARTS_PER_DAY} a day: try again later.")
+
+
 def _make_run(conn, review_id: UUID, seen: str, refresh, ask_again: bool | None) -> UUID:
     """The review's run, made now if it has none. In one locked transaction."""
     row = conn.execute("SELECT * FROM app.reviews WHERE id = %s FOR UPDATE", (review_id,)).fetchone()
@@ -203,12 +222,7 @@ def _make_run(conn, review_id: UUID, seen: str, refresh, ask_again: bool | None)
         raise Conflict("Save your Claude key first.")
     if saved["state"] != "active":
         raise Conflict("Anthropic refused your saved Claude key. Save a working one first.")
-    recent = conn.execute(
-        "SELECT count(*) FILTER (WHERE started_at > now() - interval '1 hour') AS hour, count(*) AS day "
-        "FROM app.reviews WHERE started_at > now() - interval '1 day'").fetchone()
-    if recent["hour"] >= STARTS_PER_HOUR or recent["day"] >= STARTS_PER_DAY:
-        raise Conflict(f"You have started many searches. At most {STARTS_PER_HOUR} an hour and "
-                       f"{STARTS_PER_DAY} a day: try again later.")
+    check_starts(conn)
     if refresh == "all":
         again = [s.url for s in review.outdated()]
     else:

@@ -48,7 +48,7 @@ class TestBlocks(BlocksPage):
 
         ann.goto(f"{self.address}/#/results/{run}")
         main = ann.locator("main")
-        expect(main.get_by_text("On the do-not-email list")).to_be_visible()
+        expect(main.get_by_text("On the do-not-email list", exact=True)).to_be_visible()
         expect(main.get_by_text("me@b.example")).to_be_visible()
 
         theirs.get_by_label("me@a.example", exact=False).check()
@@ -57,7 +57,7 @@ class TestBlocks(BlocksPage):
         expect(theirs.get_by_text("Removed 1.")).to_be_visible()
         ann.reload()
         expect(ann.locator("main").get_by_text("me@a.example")).to_be_visible()
-        expect(ann.locator("main").get_by_text("On the do-not-email list")).to_have_count(0)
+        expect(ann.locator("main").get_by_text("On the do-not-email list", exact=True)).to_have_count(0)
         self.assertEqual(self.trouble, [])
 
     def test_a_file_and_leaving_settings(self):

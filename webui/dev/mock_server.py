@@ -252,8 +252,15 @@ def website(i: int) -> dict:
         addresses = [{"address": f"maybe{i}@nowhere.example.net", "type": "check", "state": "unverified", "page": None}]
     elif status == "do not email":
         addresses = [{"address": f"stop{i}@author-{i:05d}.example.com", "type": "author", "state": "listed", "page": url}]
+    if status == "ok" and i % 27 == 0:
+        addresses.append({"address": f"author{i}@freemail.example", "type": "author", "state": "eligible", "page": url + "/about"})
+    refused = i % 17 == 3
+    failed = i % 11 == 4
     return {
-        "url": url, "status": status, "note": "A contact page could not be read." if status == "check by hand" else "",
+        "refused": refused, "retryable": refused or failed, "refreshing": i == 6,
+        "refresh_error": "2026-12-20: the homepage did not load" if i == 12 else None,
+        "url": url, "status": status,
+        "note": f"{url} refused our server." if refused else "A contact page could not be read." if status == "check by hand" else "",
         "checked_on": "age unknown" if i % 13 == 5 else f"2026-12-{1 + i % 25:02d}", "addresses": addresses,
         "contact_links": [url + "/contact"] if status == "form only" else [],
         "sources": [{"source_url": f"https://awards.example.org/winners/{i}", "source_award": "awards.example.org"}],
@@ -261,6 +268,7 @@ def website(i: int) -> dict:
 
 
 HOSTILE_SITE = {
+    "refused": True, "retryable": True, "refreshing": False, "refresh_error": HOSTILE,
     "url": f"https://{LONG}/{HOSTILE}", "status": HOSTILE, "note": f"{HOSTILE} <script>alert(2)</script>", "checked_on": "2026-12-25",
     "addresses": [{"address": f"{HOSTILE}@{LONG}", "type": HOSTILE, "state": "eligible", "page": "javascript:alert(3)"}],
     "contact_links": ["javascript:alert(4)", f"https://x.example.com/{HOSTILE}"],
@@ -525,6 +533,8 @@ class State:
         self.removed: list[dict] = []
         self.lose = self.import_stale = False
         self.stale_done: set[str] = set()
+        self.excluded: set[str] = set()
+        self.passes: dict[str, dict] = {}
         self.blocks = made_blocks(name)
         self.block_history = [{"change": "added", "entries": [b["entry"] for b in self.blocks], **by("Ann")}] if self.blocks else []
         by_name = {a["id"]: a for a in self.awards}
@@ -642,6 +652,30 @@ class State:
         else:
             self.blocks = [b for b in self.blocks if b["entry"] not in entries]
         self.block_history.insert(0, {"change": change, "entries": entries, **by(None, True)})
+
+    def sites(self) -> list[dict]:
+        sites = [HOSTILE_SITE] if self.name == "hostile" else []
+        return sites + [website(i) for i in range(self.websites)]
+
+    def recipients(self, sites: list[dict]) -> list[dict]:
+        entries = {b["entry"] for b in self.blocks}
+        found: dict[str, dict] = {}
+        for site in sites:
+            for a in site["addresses"]:
+                address = a["address"]
+                if a["state"] != "eligible" or is_covered(address, entries) or address in entries:
+                    continue
+                kept = found.setdefault(address, {
+                    "address": address, "type": "rep" if a["type"] == "rep" else "author",
+                    "publisher_possible": a["type"] == "rep", "sites": [], "excluded": address.lower() in self.excluded,
+                    "selected_by_default": address.lower() not in self.excluded,
+                    "free_mail": address.endswith("@freemail.example"), "previously_exported": None})
+                kept["sites"].append(site["url"])
+        return list(found.values())
+
+    def queued(self, action: str, urls: list[str] | None) -> list[dict]:
+        return [w for w in self.sites() if (urls is None or w["url"] in urls)
+                and (w["retryable"] if action == "retry" else w["checked_on"] and not w["refreshing"])]
 
     def all_jobs(self) -> list[dict]:
         found = [self.collections[j["id"]].job() if j["id"] in self.collections else j for j in self.jobs]
@@ -946,10 +980,48 @@ class Handler(BaseHTTPRequestHandler):
                     return self.refuse(404, "not found")
                 if parts[-1] != "results":
                     return self.reply(200, found)
-                sites = [HOSTILE_SITE] if s.name == "hostile" else []
-                sites += [website(i) for i in range(s.websites)]
+                sites = s.sites()
+                recipients = s.recipients(sites)
+                going = found["state"] == "running"
+                actions = {kind: 0 if going else len(s.queued(kind, None)) for kind in ("retry", "refresh")}
                 return self.reply(200, {"run": found, "unchecked_domains": s.unchecked, "websites": sites,
-                                        "counts": {"recipients": {"eligible": sum(a["state"] == "eligible" for w in sites for a in w["addresses"])}}})
+                                        "recipients": recipients, "actions": actions,
+                                        "counts": {"recipients": {"eligible": len(recipients)}}})
+            case "POST", ["runs", rid, "exclusions"]:
+                known = {r["address"].lower() for r in s.recipients(s.sites())}
+                wanted = {a.lower() for a in sent["addresses"]} & known
+                changed = wanted - s.excluded if sent["excluded"] else wanted & s.excluded
+                s.excluded = s.excluded | changed if sent["excluded"] else s.excluded - changed
+                return self.reply(200, {"changed": len(changed)})
+            case "POST", ["runs", rid, "pass-preview"]:
+                n = len(s.queued(sent["action"], sent["urls"]))
+                few = s.name == "nokey"
+                return self.reply(200, {"websites": n, "updated": 0, "estimate": {
+                    "per_site": None if few else 0.008, "low_each": None if few else 0.005, "high_each": None if few else 0.012,
+                    "low": None if few else 0.005 * n, "high": None if few else 0.012 * n}})
+            case "POST", ["runs", rid, "retry" | "refresh"]:
+                key = self.headers.get("Idempotency-Key")
+                if not key:
+                    return self.refuse(422, "an Idempotency-Key header is needed")
+                if key not in s.passes:
+                    if not s.key["configured"]:
+                        return self.refuse(409, "Save your Claude key in Settings first.")
+                    if not s.queued(parts[-1], sent["urls"]):
+                        return self.refuse(409, f"There is nothing in this search to {parts[-1]}.")
+                    found = next(r for r in s.runs if r["id"] == rid)
+                    s.starts += 1
+                    new = job(9, id=f"job-pass-{s.starts}", run_id=rid, starting=True,
+                              created_at="2026-12-25T11:00:00+00:00", file_name=found["file_name"], name=found["name"])
+                    s.jobs = [j for j in s.jobs if j["run_id"] != rid] + [new]
+                    found.update(job=new, state="running", error=None)
+                    s.passes[key] = new
+                return self.reply(201, s.passes[key])
+            case "GET", ["runs", rid, "refused.csv"]:
+                rows = "".join(f"{w['url']},{w['sources'][0]['source_url']},{w['sources'][0]['source_award']}\r\n"
+                               for w in s.sites() if w["refused"])
+                return self.reply(200, f"author_website_url,source_url,source_award\r\n{rows}".encode(),
+                                  "text/csv; charset=utf-8",
+                                  {"Content-Disposition": 'attachment; filename="refused-Last autumn.csv"'})
             case "PATCH", ["runs", rid]:
                 found = next(r for r in s.runs if r["id"] == rid)
                 found["name"] = sent["name"]

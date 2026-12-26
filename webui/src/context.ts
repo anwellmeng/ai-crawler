@@ -8,9 +8,11 @@ import { newBlocksMemory, type BlocksMemory } from './blocks';
 import { JobStore } from './jobs';
 import { newImportMemory, type ImportMemory } from './sharing';
 import type { Choices } from './review';
+import type { ResultsMemory } from './results';
+
+export type { ResultsMemory };
 
 export interface ReviewMemory { review?: Review; choices: Choices; attempted: boolean; key?: string; changed?: string }
-export interface ResultsMemory { query: string; status: string; sort: string; shown: number; open: Set<string> }
 
 export class Session {
   jobs = new JobStore();
