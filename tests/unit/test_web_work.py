@@ -73,7 +73,7 @@ class WorkBase(JobsBase):
                     self.replies.append(message.get("body", b"").decode("utf-8", "replace"))
                 await send(message)
             await self.app(scope, receive, keep)
-        return worker.JobCoordinator(BASE, str(attempt), token, transport=httpx.ASGITransport(app), retry_for=2)
+        return worker.Coordinator(BASE, str(attempt), token, transport=httpx.ASGITransport(app), retry_for=2)
 
     async def container_main(self, kind, attempt, token, **options):
         c = self.coordinator(attempt, token)

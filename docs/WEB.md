@@ -20,8 +20,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.1 Shared award library and collecting, the service's half | merged (#30), live on the test service |
 | 3.2 Award library tab | merged (#31), live on the test service |
 | 3.3 Adding an award | merged (#33), live on the test service |
-| 3.4 Import, share, history, restore, remove | this PR |
-| 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
+| 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
+| 4.0 The first pilot's leftovers removed | this PR |
+| 4.1 Shared do-not-email list · 4.2 Results views, retry, refresh · 4.3 Exports | not started |
+| 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
 
@@ -32,7 +34,7 @@ Each of these needs its own go-ahead from the owner: creating cloud resources, c
 - **Budget:** designed for $10 a month, with alerts. Alerts don't stop spending, so jobs have hard limits.
 - **Clean start:** no old runs, contacts, exports or do-not-email entries are imported, so the web app can't warn about earlier outreach.
 - **Keys:** each person's own Claude key, in Secret Manager.
-- **Sites that refuse Google's servers** (24 December 2026): the web app lists them, and when its user chooses, the desktop app on a Mac visits only those and sends the results back. Nobody needs a Mac for the rest. No residential proxies and no disguise: a site that says no is left alone from there.
+- **Sites that refuse Google's servers** (24 December 2026, simplified on 26 December): Results can show only those and save them as a list, to open by hand or to run in the desktop app. Nothing comes back into the web app. No residential proxies and no disguise: a site that says no is left alone from there.
 
 ## Design
 
@@ -94,7 +96,7 @@ Known: stopping a queued job that can't be prepared gives an error until the job
 
 ## The containers of a job
 
-All calls are `POST /internal/work/{attempt}/…` (`web/internal.py`), with the attempt's token. The token is signed, so a made-up one is refused before its body is read or the database asked. `/internal/attempts/` is the pilot's older contract.
+All calls are `POST /internal/work/{attempt}/…` (`web/internal.py`), with the attempt's token. The token is signed, so a made-up one is refused before its body is read or the database asked.
 
 | Call | Does |
 |---|---|
@@ -237,20 +239,11 @@ Docker's default seccomp profile blocks the user namespaces the sandbox needs; `
 
 ## The crawl job
 
-`web/worker.py` claims an attempt from the web service, runs the existing `crawl()` on a scratch database with only those sites, and sends each site as it finishes. All calls are `POST /internal/attempts/{id}/…` with the attempt's own token:
+`web/worker.py` claims an attempt, runs the existing `crawl()` (or `rescan()`, a collection or a discovery) on a scratch database with only that attempt's sites, and sends each site as it finishes; the calls are in "The containers of a job". Every claim raises the attempt's *generation*, which locks out a worker that was killed or replaced. A blocked site is sent only after the slow second pass has had its try, and one that was still blocked when the job was stopped is left for the next attempt.
 
-| Call | Does |
-|---|---|
-| `claim` | Returns the sites that aren't final yet, and the limits. Every claim raises the attempt's *generation*, which locks out a worker that was killed or replaced (409). |
-| `sites` | Results. `final: false` while the slow second pass may still improve a blocked site. A final site is never overwritten. |
-| `heartbeat` | Progress numbers. This reply and that of `sites` can say `stop`. |
-| `finish` | `done`, `stopped`, `out_of_time` or `failed`. All but `done` can be claimed again, which is how a job resumes. |
+A stop (from a reply, or SIGTERM) sends what is finished within 8 seconds; Cloud Run allows 10. Logs carry counts, never site names: `main()` lets only the job's own JSON lines and scrubbed records out, because libraries put addresses in their error messages. The data limit (`max_bytes`) ends the job as failed, and sites that failed because of it are tried again on resume.
 
-A stop (from the reply, or SIGTERM) sends what is finished within 8 seconds; Cloud Run allows 10. Logs carry counts, never site names: `main()` lets only the job's own JSON lines and scrubbed records out, because libraries put addresses in their error messages. The data limit (`max_bytes`) ends the job as failed, and sites that failed because of it are tried again on resume.
-
-`web/pilot.py` is the web service for the pilot only: attempts and sites in Postgres, an admin token instead of sign-in, and made-up author sites under `/fake/`. Stages 1 and 2 replace its storage and sign-in and keep the `/internal` contract.
-
-To settle in Stage 2: the attempt token is readable in the job's settings by people with access to the Google Cloud project, and by other processes of the same user in the container; the service reads up to 32 MB before it checks the token.
+Known: the attempt's token is readable in the job's settings by people with access to the Google Cloud project, and by other processes of the same user in the container. It is refused once the attempt has ended.
 
 ```bash
 # Tests that need Postgres are skipped without TEST_DATABASE_URL
@@ -261,25 +254,23 @@ pip install -e ".[dev,web]"
 TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests -q -rs
 ```
 
-## Running the pilot
+## Deploying
 
 Costs money and creates cloud resources: only with the owner's go-ahead. `PROJECT` goes in `deploy/pilot.env` (untracked). `--dry-run` prints every command without running it.
 
 ```bash
 deploy/pilot.sh setup       # APIs, image store, accounts (the crawl one has no permissions), secrets, the watchdog's queue
 deploy/pilot.sh build       # amd64 images
-deploy/pilot.sh deploy      # the web service and the two jobs; prints the service's address
+deploy/pilot.sh deploy      # the web service and its jobs; prints the service's address
 deploy/pilot.sh check       # the isolation check, on Cloud Run
-export PILOT_ADMIN_TOKEN=... PILOT_SERVICE_URL=...
-python3 deploy/pilot_run.py --fake 40                  # made-up sites
-python3 deploy/pilot_run.py --urls FILE [--local]      # a list; --local crawls from this computer
-python3 deploy/pilot_run.py compare ID_A ID_B          # blocked and failed, side by side
 deploy/pilot.sh teardown    # removes everything above
 ```
 
+With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it. The names still say "pilot"; the pilot's own service, its admin token and its second database login are gone (26 December 2026).
+
 ## Pilot results
 
-Cloud Run in us-central1, Neon Free in Ohio, made-up sites served by the pilot's own web service, 24 December 2026.
+Cloud Run in us-central1, Neon Free in Ohio, made-up sites, 24 December 2026.
 
 | Question | Result |
 |---|---|

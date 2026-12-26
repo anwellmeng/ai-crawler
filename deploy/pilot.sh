@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The cloud pilot (docs/WEB.md): creates, deploys, checks and removes its resources.
+# The hosted app on Google Cloud (docs/WEB.md): creates, deploys, checks and removes
+# its resources. "pilot" in the names is from how it began.
 # Every gcloud and docker command is printed before it runs; --dry-run only prints.
 #
 #   PROJECT=... [REGION=us-central1] deploy/pilot.sh [--dry-run] setup|build|deploy|check|teardown
@@ -54,20 +55,20 @@ fi
 
 REPO=pilot
 SERVICE=pilot-web
-CRAWL_JOB=pilot-crawl
 CHECK_JOB=pilot-check
 WEB_ACCOUNT=pilot-web
 CRAWL_ACCOUNT=pilot-crawl   # deliberately has no roles: it runs pages written by strangers
-DB_SECRET=pilot-database-url
-ADMIN_SECRET=pilot-admin-token
 WEB_DB_SECRET=web-database-url          # the app's own login, a member of crawler_app
 CLIENT_SECRET=web-oauth-client-secret
 COOKIE_SECRET=web-cookie-secret
-CONFIG_SECRETS=("$DB_SECRET" "$ADMIN_SECRET" "$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
+CONFIG_SECRETS=("$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
 KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web service fills them
 APP_CRAWL_JOB=crawl         # the job system's, run by the web service (web/launch.py)
 ANALYZE_JOBS=(analyze-1 analyze-2 analyze-3)   # each with its own account, reading only its own key
 QUEUE=watchdog
+# Left from the first pilot: no longer made, only removed by teardown.
+FIRST_PILOT_JOB=pilot-crawl
+FIRST_PILOT_SECRETS=(pilot-database-url pilot-admin-token)
 WATCHDOG_ACCOUNT=watchdog   # no roles: its identity token is how the service knows the watchdog
 # Running a job with another environment (the attempt and its token) needs
 # run.jobs.runWithOverrides, which plain run.invoker lacks. This is the narrowest
@@ -122,10 +123,6 @@ create_secret() {
       # From a prompt into stdin: never in the command line, the shell history or a file.
       read -rsp "$prompt: " value
       echo
-      if [ "$name" = "$ADMIN_SECRET" ] && [ "${#value}" -lt 32 ]; then
-        echo "The admin token must be at least 32 characters (python3 -c 'import secrets; print(secrets.token_urlsafe(32))')." >&2
-        exit 2
-      fi
       if [ -z "$value" ]; then
         echo "Nothing entered." >&2
         exit 2
@@ -192,8 +189,6 @@ JSON
     fi
   done
 
-  create_secret "$DB_SECRET" "Database URL (postgresql://...)"
-  create_secret "$ADMIN_SECRET" "Admin token (32+ characters)"
   create_secret "$WEB_DB_SECRET" "Database URL of the app's login (postgresql://...)"
   create_secret "$CLIENT_SECRET" "Google OAuth client secret"
   create_cookie_secret
@@ -239,7 +234,7 @@ deploy() {
   fi
   # Open to the internet on purpose: the service does its own sign-in, checks its
   # own tokens, and the job has no Google identity worth anything to present.
-  # A request body of up to 32 MB is held in memory, so few requests at once.
+  # Request bodies are held in memory, up to 12 MB from a job, so few requests at once.
   # The app's jobs first, so the service never names one that isn't there. The
   # attempt and its token are given per execution; COORDINATOR_URL is the service.
   local coordinator="COORDINATOR_URL=${BASE_URL:-https://BASE_URL}" number job
@@ -263,15 +258,9 @@ deploy() {
     --image="$IMAGES/web:$IMAGE_TAG" --service-account="$WEB_EMAIL" --allow-unauthenticated \
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
     "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL${FAKE_AUTHORS_URL:+,FAKE_AUTHORS_URL=$FAKE_AUTHORS_URL}" \
-    "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,PILOT_DATABASE_URL=$DB_SECRET:latest,PILOT_ADMIN_TOKEN=$ADMIN_SECRET:latest"
+    "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest"
 
-  # Jobs always run in the second generation environment. COORDINATOR_URL and the
-  # attempt are given per execution (deploy/pilot_run.py).
-  run gcloud run jobs deploy "$CRAWL_JOB" --project="$PROJECT" --region="$REGION" \
-    --image="$IMAGES/crawl:$IMAGE_TAG" --service-account="$CRAWL_EMAIL" --cpu=2 --memory=4Gi \
-    --max-retries=0 --task-timeout=120m --tasks=1 \
-    --command=python3 "--args=-m,author_crawler.web.worker"
-
+  # Jobs always run in the second generation environment.
   run gcloud run jobs deploy "$CHECK_JOB" --project="$PROJECT" --region="$REGION" \
     --image="$IMAGES/pilot:$IMAGE_TAG" --service-account="$CRAWL_EMAIL" --cpu=2 --memory=4Gi \
     --max-retries=0 --task-timeout=10m --tasks=1 \
@@ -302,9 +291,9 @@ remove() {
 }
 
 teardown() {
-  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CRAWL_JOB, $CHECK_JOB,"
+  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $FIRST_PILOT_JOB, $CHECK_JOB,"
   echo "$APP_CRAWL_JOB and ${ANALYZE_JOBS[*]}, the queue $QUEUE (its name can't be used again for some days),"
-  echo "the secrets ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
+  echo "the secrets ${FIRST_PILOT_SECRETS[*]} ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
   echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT and ${ANALYZE_JOBS[*]},"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
   if [ "$DRY_RUN" -eq 0 ]; then
@@ -319,14 +308,14 @@ teardown() {
   remove gcloud run services describe "$SERVICE" "${where[@]}" -- \
     gcloud run services delete "$SERVICE" "${where[@]}" --quiet
   local job
-  for job in "$CRAWL_JOB" "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
+  for job in "$FIRST_PILOT_JOB" "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
     remove gcloud run jobs describe "$job" "${where[@]}" -- \
       gcloud run jobs delete "$job" "${where[@]}" --quiet
   done
   remove gcloud tasks queues describe "$QUEUE" --project="$PROJECT" --location="$REGION" -- \
     gcloud tasks queues delete "$QUEUE" --project="$PROJECT" --location="$REGION" --quiet
   local secret
-  for secret in "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
+  for secret in "${FIRST_PILOT_SECRETS[@]}" "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
     remove gcloud secrets describe "$secret" --project="$PROJECT" -- \
       gcloud secrets delete "$secret" --project="$PROJECT" --quiet
   done

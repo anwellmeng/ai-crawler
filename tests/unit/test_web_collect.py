@@ -126,7 +126,7 @@ class CollectBase(JobsBase):
         return codes
 
     async def container_main(self, attempt, token, **options):
-        c = worker.JobCoordinator(BASE, str(attempt), token, transport=httpx.ASGITransport(self.app()), retry_for=2)
+        c = worker.Coordinator(BASE, str(attempt), token, transport=httpx.ASGITransport(self.app()), retry_for=2)
         try:
             return await worker.run_job(c, flush_every=0.01, **options)
         finally:

@@ -1,11 +1,8 @@
-"""The hosted crawl job: claim some sites, run the usual crawl(), report back.
-
-Two contracts, one job: the pilot's (/internal/attempts/, `run`) and the job
-system's (/internal/work/, `run_job`, started with the argument "jobs"), which
-does a crawl or a rescan phase, a collect (web/collect_worker.py) or a discover
-(web/discover_worker.py). In the second the sites are named by number,
-only finished results are sent, and a stop asked for by the person ("stopped")
-is told from a container being shut down, after which the job goes on.
+"""The hosted crawl job: claim an attempt of the job system (/internal/work/), do
+it, report back. It does a crawl or a rescan phase, a collect
+(web/collect_worker.py) or a discover (web/discover_worker.py). Sites are named
+by number, only finished results are sent, and a stop asked for by the person
+("stopped") is told from a container being shut down, after which the job goes on.
 
 It opens pages written by strangers, so it holds no database and no keys: all it
 has is a token for this one attempt, and all it can do with it is talk to the
@@ -14,7 +11,7 @@ throwaway SQLite file with only its own sites in it. The coordinator's store is
 the truth: results are sent as they arrive, so a job that is killed loses only
 what it was working on, and the next one is given what isn't final yet.
 
-    COORDINATOR_URL=... ATTEMPT_ID=... ATTEMPT_TOKEN=... python3 -m author_crawler.web.worker [jobs]
+    COORDINATOR_URL=... ATTEMPT_ID=... ATTEMPT_TOKEN=... python3 -m author_crawler.web.worker
 
 The logs name no visited site (see _private_output). Exit code: 0 done, stopped or out of time,
 1 failed, 2 not configured, 3 superseded (another job has the attempt now).
@@ -51,8 +48,8 @@ BATCH_BYTES = 4_000_000
 SHUTDOWN = 7.5         # seconds to report in after a stop; Cloud Run kills at 10
 FINISH_RESERVE = 2.0   # of those, kept for the finish call
 CRAWL_CANCEL = 3.0     # of those, the most the browser gets to close
-FLUSH_EVERY = 10.0     # job system: seconds results gather before they are sent, so saves are few
-JOB_BATCH_BYTES = 8_000_000   # job system: of JSON as sent; the service takes 12 MB
+FLUSH_EVERY = 10.0     # seconds results gather before they are sent, so saves are few
+JOB_BATCH_BYTES = 8_000_000   # of JSON as sent; the service takes 12 MB
 REFUSED = "the report for this website couldn't be accepted"
 _QUIET = ("author_crawler.crawl", "author_crawler.web.netguard",
           "author_crawler.scrapers.engine", "author_crawler.scrapers.fetch", "author_crawler.scrapers.discover")
@@ -75,7 +72,7 @@ class Rejected(CoordinatorError):
 
 
 class Coordinator:
-    routes = "attempts"
+    """The job system's routes (web/internal.py)."""
 
     def __init__(self, base_url: str, attempt_id: str, token: str, *,
                  transport: httpx.AsyncBaseTransport | None = None,
@@ -85,7 +82,7 @@ class Coordinator:
         self._retry_for = retry_for
         # trust_env=False: this is the one thing that must not go through a proxy.
         self._client = httpx.AsyncClient(
-            base_url=f"{base_url.rstrip('/')}/internal/{self.routes}/{attempt_id}",
+            base_url=f"{base_url.rstrip('/')}/internal/work/{attempt_id}",
             headers={"Authorization": f"Bearer {token}"},
             timeout=30.0, trust_env=False, transport=transport)
 
@@ -96,47 +93,6 @@ class Coordinator:
         reply = await self._post("/claim", {})
         self.generation = reply["generation"]
         return reply
-
-    async def sites(self, sites: list[dict]) -> dict:
-        return await self._post("/sites", {"generation": self.generation, "sites": sites})
-
-    async def heartbeat(self, stats: dict) -> dict:
-        return await self._post("/heartbeat", {"generation": self.generation, "stats": stats})
-
-    async def finish(self, outcome: str, error: str | None, stats: dict) -> dict:
-        return await self._post("/finish", {"generation": self.generation, "outcome": outcome,
-                                            "error": error, "stats": stats})
-
-    async def _post(self, path: str, body: dict) -> dict:
-        loop = asyncio.get_running_loop()
-        give_up = loop.time() + self._retry_for
-        wait = 1.0
-        while True:
-            try:
-                response = await self._client.post(path, json=body)
-            except httpx.TransportError as exc:
-                problem = type(exc).__name__
-            else:
-                status = response.status_code
-                if status in (401, 409):
-                    raise Superseded(f"HTTP {status}")
-                if status < 300:
-                    return response.json()
-                problem = f"HTTP {status}"
-                if status in (413, 422):
-                    raise Rejected(f"{path}: {problem}")
-                if status != 429 and status < 500:
-                    raise CoordinatorError(f"{path}: {problem}")
-            if loop.time() + wait > give_up:
-                raise CoordinatorError(f"{path}: {problem}")
-            await asyncio.sleep(wait)
-            wait = min(wait * 2, 16.0)
-
-
-class JobCoordinator(Coordinator):
-    """The job system's routes (web/internal.py)."""
-
-    routes = "work"
 
     async def pages(self, after: int) -> dict:
         return await self._post("/sites", {"generation": self.generation, "after": after})
@@ -185,6 +141,31 @@ class JobCoordinator(Coordinator):
 
     async def finish(self, outcome: str, error: str | None) -> dict:
         return await self._post("/finish", {"generation": self.generation, "outcome": outcome, "error": error})
+
+    async def _post(self, path: str, body: dict) -> dict:
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + self._retry_for
+        wait = 1.0
+        while True:
+            try:
+                response = await self._client.post(path, json=body)
+            except httpx.TransportError as exc:
+                problem = type(exc).__name__
+            else:
+                status = response.status_code
+                if status in (401, 409):
+                    raise Superseded(f"HTTP {status}")
+                if status < 300:
+                    return response.json()
+                problem = f"HTTP {status}"
+                if status in (413, 422):
+                    raise Rejected(f"{path}: {problem}")
+                if status != 429 and status < 500:
+                    raise CoordinatorError(f"{path}: {problem}")
+            if loop.time() + wait > give_up:
+                raise CoordinatorError(f"{path}: {problem}")
+            await asyncio.sleep(wait)
+            wait = min(wait * 2, 16.0)
 
 
 def by_size(entries, item_of, count: int):
@@ -256,7 +237,9 @@ class _PeakMemory:
 
 
 class _Job:
-    """One claimed attempt: the crawl, the reporting beside it and the ways to stop."""
+    """One claimed attempt: the work, the reporting beside it and the ways to stop.
+    A subclass says what to report, with beat(), report(), flush() and, unless it
+    crawls, stage()."""
 
     def __init__(self, coordinator: Coordinator, claim: dict, guard: NetGuard,
                  heartbeat_every: float, stop: "_Stop") -> None:
@@ -313,35 +296,6 @@ class _Job:
                 yield url, what, {"url": url, "status": status, "markdown": markdown,
                                   "error": _clean(error), "final": final}
 
-    async def flush(self, crawl_done: bool = False) -> None:
-        batch, size = [], 0
-        for url, what, item in self._changed(crawl_done):
-            length = len((item["markdown"] or "").encode())
-            if batch and (len(batch) >= BATCH_SITES or size + length > BATCH_BYTES):
-                await self._send(batch)
-                batch, size = [], 0
-            batch.append((url, what, item))
-            size += length
-        if batch:
-            await self._send(batch)
-
-    async def _send(self, batch: list) -> None:
-        reply = await self.coordinator.sites([item for _, _, item in batch])
-        for url, what, item in batch:
-            self.sent[url] = what
-            if item["final"]:
-                self.final.add(url)
-        if reply.get("stop"):
-            self.stop("stopped")
-
-    async def report(self) -> None:
-        while True:
-            await self.wake.wait()
-            self.wake.clear()
-            await self.flush()
-            if self.closing and not self.wake.is_set():
-                return
-
     async def heartbeat(self) -> None:
         while True:
             await asyncio.sleep(self.heartbeat_every)
@@ -355,9 +309,6 @@ class _Job:
                 continue
             if reply.get("stop"):
                 self.stop("stopped")
-
-    async def beat(self) -> dict:
-        return await self.coordinator.heartbeat(self.stats())
 
     # ── The job ───────────────────────────────────────────────────────────────
 
@@ -433,7 +384,7 @@ class _Job:
 
 
 class _JobCrawl(_Job):
-    """A crawl attempt of the job system."""
+    """A crawl attempt."""
 
     def __init__(self, coordinator, claim, guard, heartbeat_every, stop, sites: list[dict],
                  flush_every: float) -> None:
@@ -613,7 +564,7 @@ def _say(**line) -> None:
 # Cloud Run keeps everything written to stdout and stderr, and the libraries put
 # addresses in their messages (asyncio reports Playwright's `navigating to "..."`
 # when a cancelled task is collected, which can be after run() has returned). So
-# main() closes it for the life of the process; run() alone changes nothing.
+# main() closes it for the life of the process; run_job() alone changes nothing.
 
 def _withhold_details() -> None:
     """Every log record but our own becomes its exception's type and nothing more.
@@ -682,9 +633,10 @@ def _signals(stop: _Stop, reason: str):
             loop.remove_signal_handler(number)
 
 
-async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
+async def run_job(coordinator: Coordinator, *, resolve=None, connect=None,
                   heartbeat_every: float = 20.0, flush_every: float = FLUSH_EVERY) -> int:
-    """Do one crawl, rescan, collect or discover attempt of the job system and return the exit code."""
+    """Do one crawl, rescan, collect or discover attempt and return the exit code. resolve
+    and connect are NetGuard's, for tests only."""
     stop = _Stop()
     attempt = coordinator.attempt_id
     stats: dict = {}
@@ -752,62 +704,8 @@ async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
     return {"failed": 1, "cannot_start": 1, "superseded": 3}.get(outcome, 0)
 
 
-async def run(coordinator: Coordinator, *, resolve=None, connect=None,
-              heartbeat_every: float = 20.0) -> int:
-    """Do one attempt and return the exit code. resolve and connect are NetGuard's,
-    for tests only."""
-    stop = _Stop()
-    with _signals(stop, "stopped"), _quiet_logs():
-        return await _attempt(coordinator, stop, resolve, connect, heartbeat_every)
-
-
-async def _attempt(coordinator, stop, resolve, connect, heartbeat_every) -> int:
-    attempt = getattr(coordinator, "attempt_id", None)  # for the log only
-    generation = None  # until the claim gets through
-    stats: dict = {}
-    counts: collections.Counter = collections.Counter()
-    outcome, error = "failed", None
-    try:
-        claim = await stop.bounded(coordinator.claim())
-        urls = [s["url"] for s in claim["sites"]]
-        generation = claim["generation"]
-        _say(event="start", attempt=attempt, generation=generation, sites=len(urls))
-        counts["claimed"] = len(urls)
-        if not urls:
-            outcome = "done"
-        elif stop.reason:
-            outcome = stop.reason
-        else:
-            try:
-                guard = NetGuard(resolve=resolve, connect=connect, max_bytes=claim.get("max_bytes"))
-                async with guard:
-                    browser.isolate(guard.url)
-                    with _scratch_db(urls):
-                        job = _Job(coordinator, claim, guard, heartbeat_every, stop)
-                        try:
-                            outcome, error = await job.run()
-                        finally:
-                            stats = job.stats()
-                            counts.update(what[0] for what in job.sent.values())
-            except Exception as exc:
-                outcome, error = "failed", _first_line(exc)
-            finally:
-                browser.reset()
-        if outcome != "superseded":
-            await stop.bounded(coordinator.finish(outcome, error, stats))
-    except Superseded:
-        outcome = "superseded"
-    except Exception as exc:  # the coordinator is out of reach
-        logger.error("could not talk to the coordinator: %s", type(exc).__name__)
-        # A stop before the claim got through leaves nothing to report.
-        outcome = "stopped" if stop.reason == "stopped" and generation is None else "failed"
-    _say(event="end", attempt=attempt, generation=generation, outcome=outcome,
-         counts=dict(counts), stats=stats)
-    return {"failed": 1, "superseded": 3}.get(outcome, 0)
-
-
 def main(argv: list[str] | None = None) -> int:
-    jobs = (sys.argv[1:] if argv is None else argv) == ["jobs"]
+    # argv is ignored. deploy/pilot.sh still passes "jobs", which rolling back to an older image needs.
     names = ("COORDINATOR_URL", "ATTEMPT_ID", "ATTEMPT_TOKEN")
     values = [os.environ.get(n, "").strip() for n in names]
     # Out of the environment before anything starts a child process (the browser).
@@ -821,9 +719,9 @@ def main(argv: list[str] | None = None) -> int:
     async def go() -> int:
         # It stays on the loop, so it also covers what asyncio.run() closes.
         asyncio.get_running_loop().set_exception_handler(_loop_error)
-        coordinator = (JobCoordinator if jobs else Coordinator)(*values)
+        coordinator = Coordinator(*values)
         try:
-            return await (run_job if jobs else run)(coordinator)
+            return await run_job(coordinator)
         finally:
             await coordinator.aclose()
 
