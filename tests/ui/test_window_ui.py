@@ -241,7 +241,9 @@ def aged_results(ui, *cells):
     ui.wait("!document.getElementById('start').disabled")
     ui.page.click("#start")
     ui.wait("document.getElementById('current-title').textContent.includes('Finished')")
-    old = (datetime.now(timezone.utc) - timedelta(days=200)).strftime("%Y-%m-%d %H:%M:%S")
+    # Noon, local: ages count calendar days, and late in the evening a clock change would make it 199.
+    noon = (datetime.now() - timedelta(days=200)).replace(hour=12)
+    old = noon.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with db.get_conn() as c:
         c.execute("UPDATE site_results SET crawled_at = ?", (old,))
     ui.page.click("#choose")

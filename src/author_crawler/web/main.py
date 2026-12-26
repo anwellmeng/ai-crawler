@@ -3,9 +3,8 @@
     uvicorn --factory author_crawler.web.main:from_env --no-proxy-headers --no-access-log
 
 No access log: the sign-in's address carries Google's code. Searches can be run
-only when TASKS_QUEUE, WATCHDOG_ACCOUNT and CLOUD_REGION are set too. Until the crawl jobs
-move to the app's own storage, the pilot's routes are served beside it when
-PILOT_ADMIN_TOKEN and PILOT_DATABASE_URL are set.
+only when TASKS_QUEUE, WATCHDOG_ACCOUNT and CLOUD_REGION are set too. When FAKE_AUTHORS_URL
+is set (the test service), the made-up sites (web/madeup.py) are served under /fake/ beside it.
 """
 
 from __future__ import annotations
@@ -14,14 +13,12 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-from . import api, pilot
+from . import api, madeup
 from .auth import Google
 from .jobs import Jobs
 from .keys import SecretManager
 from .launch import CloudRunJobs, CloudTasks, google_caller
 from .store import Store
-
-_PILOT_PATHS = ("/internal/attempts/", "/pilot/", "/fake/")
 
 
 def _env(name: str) -> str:
@@ -53,15 +50,13 @@ def from_env():
         keys=SecretManager(_env("GOOGLE_CLOUD_PROJECT")),
         cookie_secret=_env("COOKIE_SECRET"), base_url=base_url)
 
-    token = os.environ.get("PILOT_ADMIN_TOKEN", "").strip()
-    database = os.environ.get("PILOT_DATABASE_URL", "").strip()
-    if not (token and database):
+    if not os.environ.get("FAKE_AUTHORS_URL", "").strip():
         return app
-    attempts = pilot.create_app(database, token)
+    made_up = madeup.create_app()
 
     async def both(scope, receive, send):
-        # Side by side, not nested: the pilot's callers send tokens, not cookies, and larger bodies.
-        ours = not (scope["type"] == "http" and scope["path"].startswith(_PILOT_PATHS))
-        await (app if ours else attempts)(scope, receive, send)
+        # Side by side, not nested: neither one's middleware or content policy applies to the other.
+        fake = scope["type"] == "http" and scope["path"].startswith("/fake/")
+        await (made_up if fake else app)(scope, receive, send)
 
     return both

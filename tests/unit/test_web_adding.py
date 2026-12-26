@@ -254,13 +254,10 @@ class TestTheQuestion(AddingBase):
 
 
     def test_the_made_up_award_of_the_test_service(self):
-        from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from author_crawler.web import pilot
-        app = FastAPI()
-        app.include_router(pilot._fake)
-        site, host = TestClient(app), "https://service.test"
+        from author_crawler.web import madeup
+        site, host = TestClient(madeup.create_app()), "https://service.test"
         paths = ["/fake/newaward/", *(f"/fake/newaward/book/{n}/" for n in range(31, 39))]
         with patch.dict("os.environ", {"FAKE_AUTHORS_URL": "https://authors.test"}):
             pages = {host + path: site.get(path).text for path in paths}

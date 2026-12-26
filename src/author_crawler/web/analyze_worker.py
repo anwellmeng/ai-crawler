@@ -32,7 +32,7 @@ from anthropic import APIStatusError
 
 from .. import analyze, db
 from ..diagnostics import redact
-from .worker import (FINISH_RESERVE, REFUSED, SHUTDOWN, JobCoordinator, Rejected, Superseded, _clean, _first_line,
+from .worker import (FINISH_RESERVE, REFUSED, SHUTDOWN, Coordinator, Rejected, Superseded, _clean, _first_line,
                      _loop_error, _private_output, _say, _signals, _Stop, by_size, logger, one_at_a_time)
 
 SEND_WINDOW = 0.5      # seconds requests gather so that one call records several
@@ -70,7 +70,7 @@ def _smallest(item: dict) -> dict:
 class Gate:
     """analyze()'s gate (see analyze.py): records each request before it goes."""
 
-    def __init__(self, coordinator: JobCoordinator, stop: _Stop, window: float = SEND_WINDOW) -> None:
+    def __init__(self, coordinator: Coordinator, stop: _Stop, window: float = SEND_WINDOW) -> None:
         self.coordinator, self.stop, self.window = coordinator, stop, window
         self.numbers: dict[str, int] = {}     # url -> the site's number in the attempt
         self.calls: dict[str, _Call] = {}
@@ -170,7 +170,7 @@ class Gate:
 class _Attempt:
     """One claimed attempt: the sites a page at a time, and the reporting beside it."""
 
-    def __init__(self, coordinator: JobCoordinator, claim: dict, client, key: str, stop: _Stop,
+    def __init__(self, coordinator: Coordinator, claim: dict, client, key: str, stop: _Stop,
                  heartbeat_every: float, flush_every: float, window: float) -> None:
         self.coordinator, self.claim, self.client, self.key, self.stop = coordinator, claim, client, key, stop
         self.heartbeat_every, self.flush_every, self.window = heartbeat_every, flush_every, window
@@ -385,7 +385,7 @@ def _key_source() -> Callable[[str | None], str]:
     raise ValueError("no key")
 
 
-async def run(coordinator: JobCoordinator, load_key: Callable[[str | None], str], *,
+async def run(coordinator: Coordinator, load_key: Callable[[str | None], str], *,
               heartbeat_every: float = 20.0, flush_every: float = FLUSH_EVERY,
               window: float = SEND_WINDOW) -> int:
     """Do one attempt and return the exit code."""
@@ -448,7 +448,7 @@ def main() -> int:
 
     async def go() -> int:
         asyncio.get_running_loop().set_exception_handler(_loop_error)
-        coordinator = JobCoordinator(*values)
+        coordinator = Coordinator(*values)
         try:
             return await run(coordinator, load_key)
         finally:
