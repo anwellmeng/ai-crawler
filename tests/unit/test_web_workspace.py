@@ -101,9 +101,11 @@ class Hosted(Base):
             self.addCleanup(p.stop)
         with db.using(self.desktop):
             db.init_db()
-        with patch.dict(os.environ, {"TZ": "UTC"}):
-            time.tzset()
-        self.addCleanup(time.tzset)
+        zone = patch.dict(os.environ, {"TZ": "UTC"})      # for the whole test: localtime reads it each time
+        zone.start()
+        time.tzset()
+        self.addCleanup(time.tzset)      # after the next line's, which puts the computer's own back
+        self.addCleanup(zone.stop)
 
     @classmethod
     def setUpClass(cls):

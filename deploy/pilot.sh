@@ -7,6 +7,8 @@
 # PROJECT and REGION come from the environment, else from deploy/pilot.env (untracked).
 # deploy also needs GOOGLE_CLIENT_ID (the sign-in's OAuth client) and BASE_URL
 # (the service's own https address, known after the first deploy) from there.
+# FAKE_AUTHORS_URL, if set, is another address of the same service: the made-up
+# award (/fake/award/) then links to the made-up author sites there.
 # The app's own searches use the jobs crawl and analyze-1..3, one Cloud Tasks
 # queue (the watchdog) and an account per analyze job. Apply the migrations
 # (web/migrate.py) before deploying a version that has new ones.
@@ -21,6 +23,7 @@ env_project="${PROJECT:-}"
 env_region="${REGION:-}"
 env_client="${GOOGLE_CLIENT_ID:-}"
 env_base="${BASE_URL:-}"
+env_fake="${FAKE_AUTHORS_URL:-}"
 if [ -f deploy/pilot.env ]; then
   # shellcheck disable=SC1091
   . deploy/pilot.env
@@ -29,6 +32,7 @@ PROJECT="${env_project:-${PROJECT:-}}"
 REGION="${env_region:-${REGION:-us-central1}}"
 GOOGLE_CLIENT_ID="${env_client:-${GOOGLE_CLIENT_ID:-}}"
 BASE_URL="${env_base:-${BASE_URL:-}}"
+FAKE_AUTHORS_URL="${env_fake:-${FAKE_AUTHORS_URL:-}}"
 
 DRY_RUN=0
 COMMAND=""
@@ -258,7 +262,7 @@ deploy() {
   run gcloud run deploy "$SERVICE" --project="$PROJECT" --region="$REGION" \
     --image="$IMAGES/web:$IMAGE_TAG" --service-account="$WEB_EMAIL" --allow-unauthenticated \
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
-    "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL" \
+    "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL${FAKE_AUTHORS_URL:+,FAKE_AUTHORS_URL=$FAKE_AUTHORS_URL}" \
     "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,PILOT_DATABASE_URL=$DB_SECRET:latest,PILOT_ADMIN_TOKEN=$ADMIN_SECRET:latest"
 
   # Jobs always run in the second generation environment. COORDINATOR_URL and the

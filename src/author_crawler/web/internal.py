@@ -13,7 +13,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from ..config import HOSTED_CRAWL_CONCURRENCY, LLM_CONCURRENCY
 from . import work
@@ -21,10 +21,14 @@ from .jobs import OUTCOMES, Jobs, Refused
 
 PREFIX = "/internal/work/"
 BODY_LIMITS = {"claim": 1_024, "sites": 1_024, "sending": 64 * 1024, "results": 12_000_000,
-               "heartbeat": 4_096, "finish": 16 * 1024}
+               "heartbeat": 4_096, "finish": 16 * 1024,
+               "editions": 1_024, "begin": 1_024, "collected": 12_000_000}
 _PATH = re.compile(r"/internal/work/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/(" + "|".join(BODY_LIMITS) + ")")
 MAX_BYTES = 200_000_000         # of page traffic for a crawl attempt, plus this much per site:
 MAX_BYTES_PER_SITE = 10_000_000
+COLLECT_MAX_BYTES = 2_000_000_000  # a collect attempt's page traffic, and the limits of one edition:
+EDITION_SECONDS = 3600
+EDITION_PAGES = 3000
 
 
 def _token(header: str) -> str:
@@ -77,6 +81,19 @@ class Beat(Holder):
     total: int | None = Field(None, ge=0, le=1_000_000)
 
 
+class Begin(Holder):
+    n: StrictInt = Field(ge=0)
+
+
+class Collected(Begin):
+    pairs: list[tuple[str, str]] = Field(max_length=100_000)
+    pages_read: StrictInt = Field(ge=0, le=100_000)
+    failed_pages: StrictInt = Field(ge=0, le=100_000)
+    refused_pages: StrictInt = Field(ge=0, le=100_000)
+    limited: StrictBool
+    broken: StrictBool = False
+
+
 class End(Holder):
     outcome: Literal[OUTCOMES]
     error: str | None = Field(None, max_length=2_000)
@@ -101,6 +118,10 @@ def register(app: FastAPI, jobs: Jobs) -> None:
         with _errors():
             found = jobs.claim(attempt, token(request))
         total = found.pop("sites")
+        if found["phase"] == "collect":
+            return {**found, "total": total, "concurrency": HOSTED_CRAWL_CONCURRENCY,
+                    "max_bytes": COLLECT_MAX_BYTES, "edition_seconds": EDITION_SECONDS,
+                    "edition_pages": EDITION_PAGES, "max_pairs": work.MAX_PAIRS}
         crawling = found["phase"] != "analyze"
         return {**found, "total": total,
                 "concurrency": HOSTED_CRAWL_CONCURRENCY if crawling else LLM_CONCURRENCY,
@@ -122,6 +143,21 @@ def register(app: FastAPI, jobs: Jobs) -> None:
         with _errors():
             return work.results(jobs, attempt, token(request), body.generation, body.results,
                                 body.released, body.probes)
+
+    @app.post(PREFIX + "{attempt}/editions")
+    def editions(attempt: UUID, body: Holder, request: Request):
+        with _errors():
+            return work.editions(jobs, attempt, token(request), body.generation)
+
+    @app.post(PREFIX + "{attempt}/begin")
+    def begin(attempt: UUID, body: Begin, request: Request):
+        with _errors():
+            return work.begin(jobs, attempt, token(request), body.generation, body.n)
+
+    @app.post(PREFIX + "{attempt}/collected")
+    def collected(attempt: UUID, body: Collected, request: Request):
+        with _errors():
+            return work.collected(jobs, attempt, token(request), **body.model_dump())
 
     @app.post(PREFIX + "{attempt}/heartbeat")
     def heartbeat(attempt: UUID, body: Beat, request: Request):

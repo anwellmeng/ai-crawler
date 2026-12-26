@@ -2,7 +2,7 @@
 
 Two contracts, one job: the pilot's (/internal/attempts/, `run`) and the job
 system's (/internal/work/, `run_job`, started with the argument "jobs"), which
-does a crawl or a rescan phase. In the second the sites are named by number,
+does a crawl or a rescan phase, or a collect (web/collect_worker.py). In the second the sites are named by number,
 only finished results are sent, and a stop asked for by the person ("stopped")
 is told from a container being shut down, after which the job goes on.
 
@@ -53,7 +53,8 @@ CRAWL_CANCEL = 3.0     # of those, the most the browser gets to close
 FLUSH_EVERY = 10.0     # job system: seconds results gather before they are sent, so saves are few
 JOB_BATCH_BYTES = 8_000_000   # job system: of JSON as sent; the service takes 12 MB
 REFUSED = "the report for this website couldn't be accepted"
-_QUIET = ("author_crawler.crawl", "author_crawler.web.netguard")
+_QUIET = ("author_crawler.crawl", "author_crawler.web.netguard",
+          "author_crawler.scrapers.engine", "author_crawler.scrapers.fetch")
 _PEAK_FILES = (("cgroup v2", Path("/sys/fs/cgroup/memory.peak")),
                ("cgroup v1", Path("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")))
 _PROC = Path("/proc")
@@ -146,6 +147,15 @@ class JobCoordinator(Coordinator):
             found += reply["sites"]
             after = reply["next"]
         return found
+
+    async def editions(self) -> list[dict]:
+        return (await self._post("/editions", {"generation": self.generation}))["editions"]
+
+    async def begin(self, n: int) -> dict:
+        return await self._post("/begin", {"generation": self.generation, "n": n})
+
+    async def collected(self, item: dict) -> dict:
+        return await self._post("/collected", {"generation": self.generation, **item})
 
     async def sending(self, sites: list[dict], probes: int) -> dict:
         return await self._post("/sending", {"generation": self.generation, "sites": sites, "probes": probes})
@@ -658,7 +668,7 @@ def _signals(stop: _Stop, reason: str):
 
 async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
                   heartbeat_every: float = 20.0, flush_every: float = FLUSH_EVERY) -> int:
-    """Do one crawl or rescan attempt of the job system and return the exit code."""
+    """Do one crawl, rescan or collect attempt of the job system and return the exit code."""
     stop = _Stop()
     attempt = coordinator.attempt_id
     stats: dict = {}
@@ -668,12 +678,14 @@ async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
         try:
             claim = await stop.bounded(coordinator.claim())
             generation = claim["generation"]
-            sites = await stop.bounded(coordinator.all_sites())
-            _say(event="start", attempt=attempt, generation=generation, phase=claim["phase"], sites=len(sites))
-            counts["claimed"] = len(sites)
-            if claim["phase"] not in ("crawl", "rescan"):
+            collecting = claim["phase"] == "collect"  # editions then, not sites
+            work = await stop.bounded(coordinator.editions() if collecting else coordinator.all_sites())
+            _say(event="start", attempt=attempt, generation=generation, phase=claim["phase"],
+                 **{"editions" if collecting else "sites": len(work)})
+            counts["claimed"] = len(work)
+            if claim["phase"] not in ("crawl", "rescan", "collect"):
                 outcome = "cannot_start"
-            elif not sites:
+            elif not work:
                 outcome = "done"
             elif stop.reason:
                 outcome = stop.reason
@@ -682,10 +694,18 @@ async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
                     guard = NetGuard(resolve=resolve, connect=connect, max_bytes=claim.get("max_bytes"))
                     async with guard:
                         browser.isolate(guard.url)
-                        with _scratch_db([s["url"] for s in sites]):
+                        claim = {**claim, "max_seconds": claim["seconds_left"]}
+                        if collecting:
+                            from .collect_worker import Collect
+
+                            database, kind = contextlib.nullcontext(), Collect
+                            options = (work,)
+                        else:
+                            database = _scratch_db([s["url"] for s in work])
                             kind = _JobCrawl if claim["phase"] == "crawl" else _JobRescan
-                            claim = {**claim, "max_seconds": claim["seconds_left"]}
-                            job = kind(coordinator, claim, guard, heartbeat_every, stop, sites, flush_every)
+                            options = (work, flush_every)
+                        with database:
+                            job = kind(coordinator, claim, guard, heartbeat_every, stop, *options)
                             try:
                                 outcome, error = await job.run()
                             finally:
@@ -785,4 +805,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Through the module's own name, so that collect_worker's import of it is
+    # this one and its exceptions are the ones caught.
+    from .worker import main as _main
+
+    raise SystemExit(_main())

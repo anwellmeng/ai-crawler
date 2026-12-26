@@ -22,9 +22,11 @@ import json
 import logging
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import config, db
 from .scrapers.recipe import Recipe, RecipeError, load_recipe, recipe_to_dict, var_values
@@ -315,8 +317,23 @@ def save_award(award: Award, path: str | Path) -> None:
 
 # ── The library ───────────────────────────────────────────────────────────────
 
+# The hosted app gives each request a throwaway folder (web/library.py).
+_LOCAL: ContextVar[Path | None] = ContextVar("awards_folder", default=None)
+
+
 def local_dir() -> Path:
-    return config.DATA_DIR / "awards"
+    """The folder of the user's own awards: the one `using` named, else the app's."""
+    return _LOCAL.get() or config.DATA_DIR / "awards"
+
+
+@contextmanager
+def using(folder: str | Path) -> Iterator[None]:
+    """Everything in this context reads and writes local awards in `folder`."""
+    token = _LOCAL.set(Path(folder))
+    try:
+        yield
+    finally:
+        _LOCAL.reset(token)
 
 
 def _builtin_awards(directory: Path) -> list[Award]:

@@ -3,8 +3,11 @@
 The service decides what is stored. A crawl container opens strangers' pages and
 is not trusted: it may say, for the sites of its own attempt and only once each,
 what a crawl produces (status, page text, error). An analyze container reports
-only analyses, of sites whose paid request was recorded first. Sites are named by
-their place in the attempt's list, so nothing else can be named at all.
+only analyses, of sites whose paid request was recorded first. A collect
+container (the crawl image too) reports, for an edition it began, the author
+websites it found; the service decides which are kept and what state the edition
+is in. Sites and editions are named by their place in the attempt's list, so
+nothing else can be named at all.
 
 Writes go through jobs.as_attempt, a few statements each, so the lock every job
 shares is not held for long. No crawler dependency is imported.
@@ -12,15 +15,17 @@ shares is not held for long. No crawler dependency is imported.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .. import awards, collect
 from ..config import HOSTED_MARKDOWN_LIMIT
 from ..diagnostics import redact
 from ..emails import page_marker, split_pages
-from ..utils import page_key, site
+from ..utils import clean_url, is_blocked_url, page_key, site
 from .jobs import Jobs, Refused
 from .workspace import _send
 
@@ -30,6 +35,10 @@ MARKDOWN_LIMIT = HOSTED_MARKDOWN_LIMIT
 RESULTS_LIMIT = 100            # items in one report
 _ERROR = 2_000
 _PHASES = ("crawl", "analyze", "rescan")
+
+MAX_PAIRS = 20_000             # (author site, page it was found on) kept of one edition
+MAX_ADDRESS = 2_000            # bytes: longer doesn't fit a run's database index
+LIMITED = "Stopped at the limit for one edition."
 
 
 class Invalid(ValueError):
@@ -107,6 +116,8 @@ def pages(jobs: Jobs, attempt_id: UUID, token: str, generation: int, after: int)
     with jobs.reading(attempt_id, token, generation) as conn:
         attempt = _attempt(conn, attempt_id)
         phase, todo = attempt["phase"], attempt["todo"]
+        if phase not in _PHASES:
+            raise Invalid("this attempt has no websites")
         ids = todo[after:after + PAGE_SITES]
         wanted = {"crawl": "crawl_status = 'pending'",
                   "analyze": "crawl_status = 'crawled' AND analyze_status = 'pending'",
@@ -172,6 +183,8 @@ def results(jobs: Jobs, attempt_id: UUID, token: str, generation: int, items: li
     with jobs.as_attempt(attempt_id, token, generation) as conn:
         attempt = _attempt(conn, attempt_id)
         phase = attempt["phase"]
+        if phase not in _PHASES:
+            raise Invalid("this attempt has no websites")
         if phase != "analyze" and (released or probes):
             raise Invalid("only an analysis has paid requests")
         try:
@@ -328,5 +341,139 @@ def _close_calls(conn, attempt_id: UUID, by_site: dict[int, Analyzed], released:
           {"site": "bigint", "number": "bigint", "state": "text", "input": "bigint", "output": "bigint"}, calls)
 
 
-__all__ = ["Invalid", "Refused", "Probe", "pages", "sending", "results",
+# ── Collecting ────────────────────────────────────────────────────────────────
+
+def _collecting(conn, attempt_id: UUID) -> tuple[dict, dict]:
+    """(the attempt, its job's awards by id), or Invalid for another phase."""
+    attempt = _attempt(conn, attempt_id)
+    if attempt["phase"] != "collect":
+        raise Invalid("this attempt collects nothing")
+    request = conn.execute("SELECT request FROM app.jobs WHERE id = %s", (attempt["job_id"],)).fetchone()["request"]
+    return attempt, {a["id"]: a for a in request["awards"]}
+
+
+def _edition(conn, attempt: dict, n: int) -> dict:
+    return conn.execute("SELECT id, award_id, state FROM app.collections WHERE id = %s FOR UPDATE",
+                        (_site_of(attempt, n),)).fetchone()
+
+
+def editions(jobs: Jobs, attempt_id: UUID, token: str, generation: int) -> dict:
+    """The attempt's editions still waiting, each with the recipe its job was
+    started with, whatever the library says now."""
+    with jobs.reading(attempt_id, token, generation) as conn:
+        attempt, chosen = _collecting(conn, attempt_id)
+        rows = {r["id"]: r for r in conn.execute(
+            "SELECT id, award_id, edition_key, sample FROM app.collections "
+            "WHERE id = ANY(%s::bigint[]) AND state = 'waiting'", (attempt["todo"],))}
+    loaded: dict[str, awards.Award] = {}
+    found = []
+    for n, row_id in enumerate(attempt["todo"]):
+        row = rows.get(row_id)
+        if row is None:
+            continue
+        definition = chosen[row["award_id"]]["definition"]
+        if row["award_id"] not in loaded:
+            loaded[row["award_id"]] = awards.load_award(definition)
+        found.append({"n": n, "recipe": definition["recipe"], "site": definition["site"],
+                      "urls": loaded[row["award_id"]].edition_urls([row["edition_key"]]), "sample": row["sample"]})
+    return {"editions": found}
+
+
+def begin(jobs: Jobs, attempt_id: UUID, token: str, generation: int, n: int) -> dict:
+    """The container is about to read an edition. Counted once, however often it says so."""
+    with jobs.as_attempt(attempt_id, token, generation) as conn:
+        attempt, _ = _collecting(conn, attempt_id)
+        row = _edition(conn, attempt, n)
+        stop = jobs.must_stop(conn, attempt_id)
+        if row["state"] == "running":
+            return {"stop": stop}
+        if row["state"] != "waiting":
+            raise Invalid("this edition is over")
+        if not stop:
+            conn.execute("UPDATE app.collections SET state = 'running', started_at = now(), tries = tries + 1 "
+                         "WHERE id = %s", (row["id"],))
+            conn.execute("UPDATE app.attempts SET done = 0 WHERE id = %s", (attempt_id,))
+    return {"stop": stop}
+
+
+def _address(url: str) -> str | None:
+    """url if it is an http(s) address that can be stored, else None."""
+    try:
+        if not url or len(url) > MAX_ADDRESS or len(url.encode("utf-8")) > MAX_ADDRESS:
+            return None
+        if not url.lower().startswith(("http://", "https://")) or any(c.isspace() or ord(c) < 32 for c in url):
+            return None
+        if not 0 < len(site(url)) <= 253:
+            return None
+        page_key(url)
+        clean_url(url)
+    except ValueError:  # also a lone surrogate
+        return None
+    return url
+
+
+def _kept(pairs: list, award_site: str) -> tuple[list[dict], bool]:
+    """(the rows to store, whether some were over the limit). As the engine
+    does it: pages on the award's site, authors' websites off it, each pair once."""
+    rows, seen = [], set()
+    for url, found_on in pairs:
+        url, found_on = _address(url), _address(found_on)
+        if url is None or found_on is None:
+            continue
+        url = clean_url(url)
+        if not awards._on_site(found_on, award_site) or awards._on_site(url, award_site) or is_blocked_url(url):
+            continue
+        key = page_key(url)
+        if (key, page_key(found_on)) in seen:
+            continue
+        if len(rows) == MAX_PAIRS:
+            return rows, True
+        seen.add((key, page_key(found_on)))
+        rows.append({"url": url, "source_url": found_on, "page_key": key, "position": len(rows)})
+    return rows, False
+
+
+def collected(jobs: Jobs, attempt_id: UUID, token: str, generation: int, n: int, *, pairs: list,
+              pages_read: int, failed_pages: int, refused_pages: int, limited: bool, broken: bool) -> dict:
+    """What reading an edition found, stored with its state. The same report
+    again changes nothing. broken: the container failed, not the site."""
+    # Filtering a large report takes a while: not inside the lock every job shares.
+    with jobs.reading(attempt_id, token, generation) as conn:
+        attempt, chosen = _collecting(conn, attempt_id)
+        award_id = conn.execute("SELECT award_id FROM app.collections WHERE id = %s",
+                                (_site_of(attempt, n),)).fetchone()["award_id"]
+    kept, cut = _kept([] if broken else pairs, chosen[award_id]["definition"]["site"])
+    with jobs.as_attempt(attempt_id, token, generation) as conn:
+        attempt, _ = _collecting(conn, attempt_id)
+        row = _edition(conn, attempt, n)
+        if row["state"] in ("complete", "partial", "failed"):
+            return {"stop": jobs.must_stop(conn, attempt_id)}
+        if row["state"] != "running":
+            raise Invalid("this edition wasn't begun")
+        limited = limited or cut
+        if broken:
+            state, sites, error = "failed", 0, collect.BROKEN
+        else:  # the desktop's rule
+            found = SimpleNamespace(pairs=[(r["url"], r["source_url"]) for r in kept], failed=[None] * failed_pages)
+            state, sites, error = collect.Collector._judge(found)
+        said = [error] if error else []
+        if limited:
+            state = "partial" if state == "complete" else state
+            said.append(LIMITED)
+        if refused_pages:
+            said.append(f"The award's site refused our server on {refused_pages} "
+                        f"page{'' if refused_pages == 1 else 's'}.")
+        _send(conn, "INSERT INTO app.collection_sites (owner_id, collection_id, url, source_url, page_key, position) "
+                    f"SELECT app.current_user_id(), {int(row['id'])}, url, source_url, page_key, position FROM {{rows}}",
+              {"url": "text", "source_url": "text", "page_key": "text", "position": "integer"}, kept)
+        conn.execute("UPDATE app.collections SET state = %s, finished_at = now(), sites = %s, failed_pages = %s, "
+                     "refused_pages = %s, pages_read = %s, limited = %s, error = %s WHERE id = %s",
+                     (state, sites, failed_pages, refused_pages, pages_read, limited, " ".join(said) or None,
+                      row["id"]))
+        conn.execute("UPDATE app.attempts SET finished_sites = finished_sites + 1 WHERE id = %s", (attempt_id,))
+        stop = jobs.must_stop(conn, attempt_id)
+    return {"stop": stop}
+
+
+__all__ = ["Invalid", "Refused", "Probe", "pages", "sending", "results", "editions", "begin", "collected",
            "PAGE_SITES", "PAGE_BYTES", "MARKDOWN_LIMIT", "RESULTS_LIMIT"]

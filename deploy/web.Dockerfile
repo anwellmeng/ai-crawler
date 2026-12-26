@@ -23,6 +23,8 @@ RUN python3 -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.tom
  && pip install -r /tmp/requirements.txt -c packaging/constraints.txt
 
 COPY src /app/src
+# The built-in awards: config.RECIPES_DIR, beside the source.
+COPY recipes /app/recipes
 COPY --from=page /build/src/author_crawler/web/static/app /app/src/author_crawler/web/static/app
 
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin web

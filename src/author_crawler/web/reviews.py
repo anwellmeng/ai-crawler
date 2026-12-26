@@ -1,22 +1,28 @@
 """Lists that were read and not yet started, and starting one.
 
-A review is stored as the plan ingest made of the file, and classified again
+A list comes from an uploaded file or from collected award editions. Either way
+a review is stored as the plan ingest made of it, and classified again
 each time it is looked at. `stamp` covers what the person decides on, and is
 compared inside the transaction that starts the search.
 """
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import io
 import json
+import re
 from dataclasses import asdict
+from pathlib import Path
 from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
 from .. import planning
-from ..ingest import ListPlan, PlannedSite
-from . import upload, workspace
+from ..export import WEBSITE_URL_HEADER, website_url_rows
+from ..ingest import ListError, ListPlan, PlannedSite, plan_from_collections
+from . import collecting, library, upload, workspace
 from .jobs import Conflict, Jobs, NotFound, iso
 
 KEEP_DAYS = 30
@@ -47,7 +53,8 @@ def _load(data: dict) -> ListPlan:
     return ListPlan(
         file_name=data["file_name"], blocked=data["blocked"], repeated=data["repeated"],
         unusable=[tuple(u) for u in data["unusable"]],
-        sites=[PlannedSite(s["url"], s["key"], [tuple(p) for p in s["sources"]]) for s in data["sites"]])
+        sites=[PlannedSite(s["url"], s["key"], [tuple(p) for p in s["sources"]],
+                           [tuple(a) for a in s.get("awards", [])]) for s in data["sites"]])
 
 
 def _look(conn, row: dict) -> tuple[dict, planning.Review, ListPlan, set[str]]:
@@ -75,6 +82,7 @@ def _look(conn, row: dict) -> tuple[dict, planning.Review, ListPlan, set[str]]:
         "blocked": review.blocked, "repeated": review.repeated, "reuse_days": review.reuse_days,
         "estimate": {name: estimate[name] for name in ("per_site", "low_each", "high_each")},
         "key": key,
+        "source": row["source"],
     }, review, plan, unknown
 
 
@@ -89,18 +97,62 @@ def _room(conn) -> None:
         raise Conflict(f"You have {MAX_UNSTARTED} lists waiting to be started. Delete one first.")
 
 
+def _keep(conn, user_id: UUID, plan: ListPlan, source: dict | None = None) -> dict:
+    """Store a plan as a new review and return it as shown, if there is room."""
+    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"reviews:{user_id}",))
+    _room(conn)
+    row = conn.execute("INSERT INTO app.reviews (owner_id, file_name, plan, total, source) "
+                       "VALUES (app.current_user_id(), %s, %s, %s, %s) RETURNING *",
+                       (plan.file_name, Jsonb(_dump(plan)), len(plan.sites),
+                        None if source is None else Jsonb(source))).fetchone()
+    return _look(conn, row)[0]
+
+
 def create(store, user_id: UUID, data: bytes, file_name: str) -> dict:
     with store.as_user(user_id) as conn:
         _tidy(conn)
         _room(conn)  # before the file is read
     plan = upload.read(data, file_name)
     with store.as_user(user_id) as conn:
-        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"reviews:{user_id}",))
+        return _keep(conn, user_id, plan)
+
+
+def from_collections(store, user_id: UUID, *, chosen: list[dict] | None = None, job_id: UUID | None = None,
+                     award_id: str | None = None) -> dict:
+    """A review of collected editions: those `chosen` ([{"id", "editions" or
+    None}]), or what the job found, of one award if award_id is given."""
+    with store.as_user(user_id) as conn:
+        _tidy(conn)
         _room(conn)
-        row = conn.execute("INSERT INTO app.reviews (owner_id, file_name, plan, total) "
-                           "VALUES (app.current_user_id(), %s, %s, %s) RETURNING *",
-                           (plan.file_name, Jsonb(_dump(plan)), len(plan.sites))).fetchone()
-        return _look(conn, row)[0]
+        with library.opened(conn) as current:
+            if job_id is None:
+                ids = collecting.review_ids(conn, current, chosen)
+            else:
+                ids = collecting.job_ids(conn, job_id, award_id)
+            with workspace.open_collections(conn, ids=ids, pairs=True):
+                try:
+                    plan = plan_from_collections(ids)
+                except ListError as exc:
+                    raise Conflict(exc.message) from None
+        if len(plan.sites) > upload.MAX_SITES:
+            raise Conflict(f"These editions have {len(plan.sites):,} websites. A search takes at most "
+                           f"{upload.MAX_SITES:,}: choose fewer editions.")
+        return _keep(conn, user_id, plan, collecting.source(conn, ids))
+
+
+def websites_csv(store, user_id: UUID, review_id: UUID) -> tuple[str, str]:
+    """(file name, text) of the review's list, as the desktop saves it. There is
+    no do-not-email list here yet, so nothing is taken out."""
+    with store.as_user(user_id) as conn:
+        plan = _load(_waiting(conn, review_id)["plan"])
+    stem = Path(plan.file_name).stem if Path(plan.file_name).suffix.lower() in (".csv", ".xlsx", ".xlsm") \
+        else plan.file_name
+    stem = re.sub(r"[^A-Za-z0-9 ._()+,-]+", "-", stem)[:80].strip(" .-") or "list"
+    text = io.StringIO()
+    writer = csv.writer(text)
+    writer.writerow(WEBSITE_URL_HEADER)
+    writer.writerows(website_url_rows(plan, set()))
+    return f"websites-{stem}.csv", text.getvalue()
 
 
 def listing(store, user_id: UUID) -> list[dict]:
