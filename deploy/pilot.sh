@@ -61,6 +61,9 @@ CRAWL_ACCOUNT=pilot-crawl   # deliberately has no roles: it runs pages written b
 WEB_DB_SECRET=web-database-url          # the app's own login, a member of crawler_app
 CLIENT_SECRET=web-oauth-client-secret
 COOKIE_SECRET=web-cookie-secret
+# Keys the fingerprints of exported addresses. It must never change, or old
+# "previously exported" warnings are lost.
+EXPORT_SECRET=web-export-digest-key
 CONFIG_SECRETS=("$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
 KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web service fills them
 APP_CRAWL_JOB=crawl         # the job system's, run by the web service (web/launch.py)
@@ -134,19 +137,21 @@ create_secret() {
   grant "$name" roles/secretmanager.secretAccessor
 }
 
-# Signs the sign-in cookie. Made here and piped straight in: nobody ever sees it.
-create_cookie_secret() {
-  if exists gcloud secrets describe "$COOKIE_SECRET" --project="$PROJECT"; then
-    echo "Secret $COOKIE_SECRET exists; left as it is."
+# A key only the service needs (the sign-in cookie's, the export fingerprints').
+# Made here and piped straight in: nobody ever sees it.
+create_random_secret() {
+  local name="$1"
+  if exists gcloud secrets describe "$name" --project="$PROJECT"; then
+    echo "Secret $name exists; left as it is."
   else
-    echo "+ (48 random bytes from python3) | gcloud secrets create $COOKIE_SECRET --project=$PROJECT --replication-policy=automatic --data-file=-"
+    echo "+ (48 random bytes from python3) | gcloud secrets create $name --project=$PROJECT --replication-policy=automatic --data-file=-"
     if [ "$DRY_RUN" -eq 0 ]; then
       python3 -c 'import secrets, sys; sys.stdout.write(secrets.token_urlsafe(48))' |
-        gcloud secrets create "$COOKIE_SECRET" --project="$PROJECT" \
+        gcloud secrets create "$name" --project="$PROJECT" \
           --replication-policy=automatic --data-file=-
     fi
   fi
-  grant "$COOKIE_SECRET" roles/secretmanager.secretAccessor
+  grant "$name" roles/secretmanager.secretAccessor
 }
 
 # A person's Claude key: empty until they save one. The web service may add and
@@ -191,7 +196,8 @@ JSON
 
   create_secret "$WEB_DB_SECRET" "Database URL of the app's login (postgresql://...)"
   create_secret "$CLIENT_SECRET" "Google OAuth client secret"
-  create_cookie_secret
+  create_random_secret "$COOKIE_SECRET"
+  create_random_secret "$EXPORT_SECRET"
   local name
   for name in "${KEY_SECRETS[@]}"; do
     create_key_secret "$name"
@@ -258,7 +264,7 @@ deploy() {
     --image="$IMAGES/web:$IMAGE_TAG" --service-account="$WEB_EMAIL" --allow-unauthenticated \
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
     "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL${FAKE_AUTHORS_URL:+,FAKE_AUTHORS_URL=$FAKE_AUTHORS_URL}" \
-    "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest"
+    "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,EXPORT_DIGEST_KEY=$EXPORT_SECRET:latest"
 
   # Jobs always run in the second generation environment.
   run gcloud run jobs deploy "$CHECK_JOB" --project="$PROJECT" --region="$REGION" \
@@ -296,6 +302,8 @@ teardown() {
   echo "the secrets ${FIRST_PILOT_SECRETS[*]} ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
   echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT and ${ANALYZE_JOBS[*]},"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
+  echo "The export fingerprint key $EXPORT_SECRET is kept: the database still holds fingerprints made with it."
+  echo "Delete it by hand, and only together with the database."
   if [ "$DRY_RUN" -eq 0 ]; then
     local answer=""
     read -rp "Type the project id to confirm: " answer

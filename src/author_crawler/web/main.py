@@ -48,7 +48,8 @@ def from_env():
         store=store, jobs=jobs, watchdog_caller=caller,
         google=Google(_env("GOOGLE_CLIENT_ID"), _env("GOOGLE_CLIENT_SECRET"), base_url + "/auth/callback"),
         keys=SecretManager(_env("GOOGLE_CLOUD_PROJECT")),
-        cookie_secret=_env("COOKIE_SECRET"), base_url=base_url)
+        cookie_secret=_env("COOKIE_SECRET"), base_url=base_url,
+        export_key=os.environ.get("EXPORT_DIGEST_KEY", "").strip() or None)
 
     if not os.environ.get("FAKE_AUTHORS_URL", "").strip():
         return app

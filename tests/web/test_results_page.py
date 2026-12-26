@@ -1,5 +1,5 @@
-"""Results, 4.2, in real browsers against the real service and a real Postgres: both views, a jump and Back,
-ticks kept across tabs, exclusion, a retry with its question, and the websites that refused our server.
+"""Results, 4.2 and 4.3, in real browsers against the real service and a real Postgres: both views, a jump and Back,
+ticks kept across tabs, exclusion, a retry with its question, the websites that refused our server, and exports.
 Skipped like test_page.py. Screenshots go to $RESULTS_SCREENSHOTS when it is set."""
 
 import os
@@ -18,7 +18,12 @@ SHOTS = os.environ.get("RESULTS_SCREENSHOTS")
 
 
 class ResultsPage(PageBase, ResultsBase):
-    pass
+    export_key = "made-up-export-key-for-tests-" + "k" * 20
+
+    def setUp(self):
+        super().setUp()
+        with self.owner() as conn:
+            conn.execute("TRUNCATE app.export_digests")
 
 
 class TestResults(ResultsPage):
@@ -27,10 +32,10 @@ class TestResults(ResultsPage):
         page = self.visit(self.ann, f"#/results/{run}")
         main = page.locator("main")
         expect(main.get_by_role("heading", name="https://a.example")).to_be_visible()
-        expect(main.get_by_text("Exporting comes with the next version.").first).to_be_visible()
+        expect(main.get_by_text("Exporting comes with the next version.")).to_have_count(0)
 
         main.get_by_role("button", name="View emails of https://b.example").click()
-        expect(main.get_by_role("button", name="Mailing list")).to_have_attribute("aria-pressed", "true")
+        expect(main.get_by_role("button", name="Mailing list", exact=True)).to_have_attribute("aria-pressed", "true")
         expect(main.locator("[data-hit]").first).to_contain_text("me@b.example")
         main.get_by_role("checkbox", name="me@b.example").uncheck()
         expect(main.get_by_text("2 selected")).to_be_visible()
@@ -40,7 +45,7 @@ class TestResults(ResultsPage):
         page.get_by_role("link", name="Settings").click()
         page.get_by_role("heading", name="Settings").wait_for()
         page.get_by_role("link", name="Results", exact=True).first.click()
-        main.get_by_role("button", name="Mailing list").click()
+        main.get_by_role("button", name="Mailing list", exact=True).click()
         expect(main.get_by_role("checkbox", name="me@b.example")).not_to_be_checked()     # kept
         expect(main.get_by_role("checkbox", name="me@a.example")).to_be_checked()
 
@@ -75,6 +80,41 @@ class TestResults(ResultsPage):
         expect(main.get_by_text("me@a.example").first).to_be_visible()
         self.assertEqual(self.trouble, [])
 
+    def test_an_export_and_a_file_withdrawn(self):
+        run = self.finish_search("a", "b", "c")["run_id"]
+        page = self.visit(self.ann, f"#/results/{run}")
+        main = page.locator("main")
+        main.get_by_role("button", name="Mailing list", exact=True).click()
+        main.get_by_role("checkbox", name="me@c.example").uncheck()
+        main.get_by_role("button", name="Export mailing list…").click()
+        card = main.get_by_role("group", name="Export preview")
+        expect(card).to_contain_text("Export 2 addresses: 2 authors")
+        expect(card).to_contain_text("Not included: 1 unticked.")
+        with page.expect_download() as saving:
+            card.get_by_role("button", name="Save CSV").click()
+        self.assertEqual(saving.value.suggested_filename, "mailing-list-authors.csv")
+        lines = Path(saving.value.path()).read_text().splitlines()
+        self.assertEqual([line.split(",")[0] for line in lines[1:]], ["me@a.example", "me@b.example"])
+        expect(page.get_by_text("Saved mailing-list-authors.csv: 2 addresses.")).to_be_visible()
+        expect(main.get_by_text("Exported before:", exact=False)).to_have_count(2)
+        expect(main.get_by_role("checkbox", name="me@a.example")).not_to_be_checked()
+        expect(main.get_by_role("checkbox", name="me@c.example")).not_to_be_checked()
+
+        with self.store.as_user(self.ben) as conn:                                        # someone else blocks it
+            conn.execute("SELECT * FROM app.change_blocks(%s, %s)", (["me@b.example"], []))
+        main.get_by_role("button", name="Download mailing-list-authors.csv", exact=False).click()
+        expect(main.get_by_text("so the file was withdrawn", exact=False)).to_be_visible()
+        expect(main.get_by_text("No longer available")).to_be_visible()
+
+        main.get_by_role("button", name="Websites", exact=True).click()
+        with page.expect_download() as saving:
+            main.get_by_role("button", name="Export website report").click()
+        self.assertEqual(saving.value.suggested_filename, "websites-authors.csv")
+        report = Path(saving.value.path()).read_text()
+        self.assertIn("https://c.example", report)
+        self.assertNotIn("me@b.example", report)
+        self.assertEqual([t for t in self.trouble if "status of 410" not in t], [])
+
     def test_the_sizes_and_both_colours(self):
         names = [f"author-with-a-long-name-{n}" for n in range(6)]
         run = self.finish_search(*names)["run_id"]
@@ -100,6 +140,7 @@ class TestResultsSafari(ResultsPage):
     engine = "webkit"
     test_two_views_ticks_and_exclusion = TestResults.test_two_views_ticks_and_exclusion
     test_a_retry_and_the_refused = TestResults.test_a_retry_and_the_refused
+    test_an_export_and_a_file_withdrawn = TestResults.test_an_export_and_a_file_withdrawn
 
 
 class TestResultsFirefox(TestResultsSafari):

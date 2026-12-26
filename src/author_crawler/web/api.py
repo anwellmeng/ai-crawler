@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
 from .. import awards
-from . import auth, award_routes, block_routes, internal, screens, upload
+from . import auth, award_routes, block_routes, export_routes, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -44,7 +44,7 @@ _IMPORT_PATH = "/api/awards/import"    # an award file
 _BLOCKS_IMPORT_PATH = "/api/blocks/import"  # a file of addresses not to email
 _BLOCKS_REMOVE_PATH = "/api/blocks/remove"
 # Acting on a search's results: thousands of addresses or websites at once.
-_CHOICES_PATH = re.compile(r"/api/runs/[^/]+/(exclusions|retry|refresh|pass-preview)")
+_CHOICES_PATH = re.compile(r"/api/runs/[^/]+/(exclusions|retry|refresh|pass-preview|export-preview)")
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
@@ -169,10 +169,12 @@ class _Guard:
 
 
 def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
-               check_key=ask_anthropic, jobs=None, watchdog_caller=None) -> FastAPI:
+               check_key=ask_anthropic, jobs=None, watchdog_caller=None,
+               export_key: str | None = None) -> FastAPI:
     """store: web.store.Store. google: auth.Google. keys: keys.SecretManager.
     jobs: jobs.Jobs; without it nothing can be started. watchdog_caller: says
-    whether an Authorization header is the watchdog's (launch.google_caller)."""
+    whether an Authorization header is the watchdog's (launch.google_caller).
+    export_key: of the exported addresses' fingerprints; without it nothing is exported."""
     if len(cookie_secret or "") < 32:
         raise ValueError("the cookie secret must be at least 32 characters")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -431,10 +433,12 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
         internal.register(app, jobs)
 
     screens.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
-                     idempotency_key=idempotency_key)
+                     idempotency_key=idempotency_key, export_key=export_key)
     award_routes.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
                           idempotency_key=idempotency_key)
     block_routes.register(app, store=store, person=person)
+    export_routes.register(app, store=store, person=person, known=known, job_errors=job_errors,
+                           key=export_key)
 
     # ── The page ──────────────────────────────────────────────────────────────
 

@@ -30,7 +30,7 @@ from typing import Iterator
 from uuid import UUID
 
 from .. import db, eligibility, mail, planning, runstate
-from ..export import _domain
+from ..export import _domain, _split
 from ..ingest import ListPlan, _key, store_list
 
 _STAMP = "%Y-%m-%d %H:%M:%S"
@@ -508,11 +508,39 @@ def create_run(conn, plan: ListPlan, *, name: str | None = None, kinds: dict[str
         return ws.save(conn)
 
 
-def _domains(run_id: int, entries) -> set[str]:
+# A mailing list gives the address as it is, and a spreadsheet would take one of
+# these as the start of a formula.
+_NOT_FOR_A_SHEET = ("+", "-", "'")
+
+
+def _rows(run_id: int) -> list[dict]:
+    """runstate.run_rows, with such addresses among those to check by hand."""
+    rows = runstate.run_rows(run_id)
+    for row in rows:
+        check = _split(row["check_emails"])
+        for column in ("author_emails", "rep_emails"):
+            found = _split(row[column])
+            odd = [a for a in found if a.startswith(_NOT_FOR_A_SHEET)]
+            if odd:  # else NULL ("never analysed") stays apart from ""
+                row[column] = "; ".join(a for a in found if a not in odd)
+                check += [a for a in odd if a not in check]
+                row["check_emails"] = "; ".join(check)
+    return rows
+
+
+def _sendable(run_id: int, entries) -> list[str]:
     if entries is None:  # the do-not-email list wasn't read: that is not an empty one
         raise TypeError("entries is needed")
-    rows = runstate.run_rows(run_id)
-    return {_domain(a) for a in eligibility._sendable(rows, entries)} - {""}
+    return eligibility._sendable(_rows(run_id), entries)
+
+
+def _domains(run_id: int, entries) -> set[str]:
+    return {_domain(a) for a in _sendable(run_id, entries)} - {""}
+
+
+def addresses(ws: Workspace, *, entries) -> set[str]:
+    """Those the entered workspace's run could send to, lower case."""
+    return {a.lower() for a in _sendable(ws.run_id, entries)}
 
 
 def evaluate_open(ws: Workspace, *, entries, history, answers=None) -> eligibility.Evaluation:
@@ -526,7 +554,7 @@ def evaluate_open(ws: Workspace, *, entries, history, answers=None) -> eligibili
     problems = {d: p for d, p in known.items() if p}
     problems.update({d: mail._UNCHECKED for d in _domains(ws.run_id, entries) - set(known)})
     result = eligibility.evaluate(ws.run_id, entries=entries, problems=problems, history=history,
-                                  exclusions=eligibility.exclusions(ws.run_id))
+                                  exclusions=eligibility.exclusions(ws.run_id), rows=_rows(ws.run_id))
     result.run_id = ws.run_uuid
     return result
 

@@ -15,6 +15,7 @@ const base = {
   'GET /api/settings': { body: { reuse_days: 180, time_zone: 'UTC' } },
   'GET /api/reviews': { body: { reviews: [] } }, 'GET /api/jobs': { body: { jobs: [] } },
   'GET /api/blocks': { body: { addresses: 0, domains: 0, shown: false, entries: [], history: [] } },
+  'GET /api/runs/run1/exports': { body: { exports: [] } },
 };
 const finished = run({ state: 'finished', job: job({ state: 'done' }) });
 
@@ -103,7 +104,7 @@ describe('the two views', () => {
     open('#/results/run1');
     await screen.findByText('https://a.example');
     expect(screen.getByText(/refused our server\./, { selector: 'p' })).toBeTruthy();
-    expect(screen.getByText(/Exporting comes with the next version/)).toBeTruthy();
+    expect(screen.queryByText(/Exporting comes with the next version/)).toBeNull();
     await userEvent.click(screen.getByRole('checkbox', { name: /Refused our server \(1\)/ }));
     expect(screen.queryByText('https://a.example')).toBeNull();
     expect(screen.getByText('https://c.example')).toBeTruthy();

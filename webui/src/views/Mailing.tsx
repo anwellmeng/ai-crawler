@@ -5,8 +5,10 @@ import {
   actSlot, addressKey, block, blockAddressQuestion, blockDomainQuestion, domainOf, exclude, mailMatches, outsideWords,
   PAGE_SIZE, selectedWords, sharedRefusal, sortRecipients, visible, type MailFilters, type ResultsMemory,
 } from '../results';
+import { closeExport } from '../exports';
 import { Confirm, Tag } from '../ui';
-import { number, plural } from '../words';
+import { day, number, plural } from '../words';
+import { ExportArea, PastExports } from './Export';
 
 const SORTS: Record<string, string> = { list: 'Order of your list', address: 'Address, A to Z' };
 const TYPES = { author: 'Author', rep: 'Agent or publicist' };
@@ -14,8 +16,12 @@ const TYPES = { author: 'Author', rep: 'Agent or publicist' };
 /** Asked where it was pressed: a row's address, or '' for the ticked ones. */
 interface Asking { at: string; question: string; yes: string; entries: string[]; opener: HTMLElement }
 
-export function Mailing({ run, recipients, memory, change, website }: {
+const exportedWords = ({ date }: { date: string | null }) =>
+  (date ? `Exported before: ${day(`${date}T12:00:00`)}` : 'Previously exported');
+
+export function Mailing({ run, recipients, memory, change, website, going }: {
   run: string; recipients: Recipient[]; memory: ResultsMemory; change: () => void; website: (r: Recipient) => void;
+  going: boolean;
 }) {
   const session = useSession();
   const [asking, setAsking] = useState<Asking>();
@@ -42,11 +48,12 @@ export function Mailing({ run, recipients, memory, change, website }: {
   const setExcluded = (addresses: string[], excluded: boolean) => {
     setAsking(undefined);
     if (!addresses.length) return none();
+    closeExport(memory);
     void exclude(session, run, memory, addresses, excluded);
   };
   const question = (at: string) => asking?.at === at && (
     <Confirm question={asking.question} yes={asking.yes}
-             onYes={() => { setAsking(undefined); void block(session, run, memory, asking.entries); }}
+             onYes={() => { setAsking(undefined); closeExport(memory); void block(session, run, memory, asking.entries); }}
              onNo={() => { setAsking(undefined); asking.opener.focus(); }} />
   );
 
@@ -54,7 +61,7 @@ export function Mailing({ run, recipients, memory, change, website }: {
     <>
       <div className="box export">
         <p><b>{selectedWords(recipients, memory.ticks, matches)}</b></p>
-        <p className="small">Saves a CSV. No email is sent. Exporting comes with the next version.</p>
+        <ExportArea run={run} memory={memory} change={change} ticked={ticked} going={going} />
         <div className="row">
           <span>Ticked addresses:</span>
           <button type="button" disabled={busy} onClick={() => setExcluded(ticked, true)}>Exclude</button>
@@ -68,6 +75,7 @@ export function Mailing({ run, recipients, memory, change, website }: {
           <li>Do-not-email list and domain blocks: for all three of you, in every search. Undo in Settings.</li>
         </ul>
       </div>
+      <PastExports run={run} round={memory.round} />
       <div className="filters">
         <label>Search
           <input type="search" value={filters.query} onChange={(e) => set({ query: e.target.value, shown: PAGE_SIZE })} />
@@ -92,6 +100,7 @@ export function Mailing({ run, recipients, memory, change, website }: {
             <option value="publisher">May be the publisher</option>
             <option value="free">Free mail service</option>
             <option value="excluded">Excluded from this search</option>
+            <option value="exported">Exported before</option>
           </select>
         </label>
         <label>Sort by
@@ -114,14 +123,15 @@ export function Mailing({ run, recipients, memory, change, website }: {
               <li key={key} className={hit ? 'site hit' : 'site'} data-key={key} data-hit={hit || undefined} tabIndex={hit ? -1 : undefined}>
                 <label className="option">
                   <input type="checkbox" aria-label={r.address} checked={!!memory.ticks.get(key)}
-                         onChange={(e) => { memory.ticks.set(key, e.target.checked); change(); }} />
+                         onChange={(e) => { memory.ticks.set(key, e.target.checked); closeExport(memory); change(); }} />
                   <span><b>{r.address}</b><small>{TYPES[r.type] ?? r.type}</small></span>
                 </label>
-                {(r.publisher_possible || r.free_mail || r.excluded) && (
+                {(r.publisher_possible || r.free_mail || r.excluded || r.previously_exported) && (
                   <div className="row">
                     {r.publisher_possible && <Tag kind="caution">May be the publisher</Tag>}
                     {r.free_mail && <Tag>Free mail service</Tag>}
                     {r.excluded && <Tag kind="bad">Excluded from this search</Tag>}
+                    {r.previously_exported && <Tag kind="caution">{exportedWords(r.previously_exported)}</Tag>}
                   </div>
                 )}
                 <ul className="small">{r.sites.map((url) => <li key={url}>{url}</li>)}</ul>

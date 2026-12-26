@@ -22,6 +22,7 @@ _FIXED = {
 _PREFIXED = (("email already listed for ", "An address here is kept for {}, where it was found first."),
              ("blocked: ", "{} refused our server."),
              ("out of time: ", "Ran out of time before {}."),
+             ("exported before: ", "Exported before: {}."),
              ("page_status: ", "The page looked like: {}."))
 
 
