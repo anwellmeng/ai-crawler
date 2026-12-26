@@ -275,13 +275,41 @@ export interface Website {
   addresses: Address[];
   contact_links: string[];
   sources: { source_url: string; source_award: string }[];
+  /** Its homepage turned our server away. */
+  refused: boolean;
+  retryable: boolean;
+  refreshing: boolean;
+  refresh_error: string | null;
+}
+/** One address that may be emailed, on every website that has it. */
+export interface Recipient {
+  address: string;
+  type: 'author' | 'rep';
+  publisher_possible: boolean;
+  sites: string[];
+  excluded: boolean;
+  selected_by_default: boolean;
+  free_mail: boolean;
+  previously_exported: null;
 }
 export interface Results {
   run: Run;
   unchecked_domains: number;
   websites: Website[];
+  recipients: Recipient[];
+  /** How many websites Retry and Refresh all would queue now. */
+  actions: { retry: number; refresh: number };
   counts: { recipients?: { eligible: number; authors?: number; reps?: number } };
 }
+export type PassAction = 'retry' | 'refresh';
+export interface PassPreview {
+  /** Visited or sent to Claude; the estimate covers only these. */
+  websites: number;
+  /** Only take a newer result already stored: free. */
+  updated: number;
+  estimate: { per_site: number | null; low: number | null; high: number | null; low_each: number | null; high_each: number | null };
+}
+export interface Download { blob: Blob; name: string }
 
 export interface StartBody { seen: string; refresh: 'none' | 'all' | string[]; ask_again: boolean | null }
 
@@ -310,7 +338,7 @@ function sentence(text: string, sent?: string): string {
 }
 
 async function request<T>(method: string, path: string, options: {
-  json?: unknown; body?: Blob; headers?: Record<string, string>; timeout?: number;
+  json?: unknown; body?: Blob; headers?: Record<string, string>; timeout?: number; file?: boolean;
 } = {}): Promise<T> {
   const headers: Record<string, string> = { ...options.headers };
   if (method !== 'GET') headers['X-Requested-With'] = 'author-crawler';
@@ -325,7 +353,9 @@ async function request<T>(method: string, path: string, options: {
   let data: unknown = null;
   try {
     reply = await fetch(path, { method, headers, body, signal: abort.signal, credentials: 'same-origin' });
-    if (reply.status !== 204) {
+    if (options.file && reply.ok) {
+      data = { blob: await reply.blob(), name: fileName(reply.headers.get('Content-Disposition')) };
+    } else if (reply.status !== 204) {
       try {
         data = await reply.json();
       } catch {
@@ -344,6 +374,14 @@ async function request<T>(method: string, path: string, options: {
     throw new ApiError(reply.status, sentence(text, headers['X-File-Name']), data);
   }
   return data as T;
+}
+
+function fileName(disposition: string | null): string {
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition ?? '')?.[1];
+  try {
+    if (encoded) return decodeURIComponent(encoded);
+  } catch { /* fall back to the plain name */ }
+  return /filename="([^"]*)"/i.exec(disposition ?? '')?.[1] || 'websites.csv';
 }
 
 const id = encodeURIComponent;
@@ -418,6 +456,14 @@ export const api = {
   run: (run: string) => request<Run>('GET', `/api/runs/${id(run)}`),
   rename: (run: string, name: string | null) => request<Run>('PATCH', `/api/runs/${id(run)}`, { json: { name } }),
   results: (run: string) => request<Results>('GET', `/api/runs/${id(run)}/results`, { timeout: UPLOAD_TIMEOUT_MS }),
+  exclude: (run: string, addresses: string[], excluded: boolean) =>
+    request<{ changed: number }>('POST', `/api/runs/${id(run)}/exclusions`, { json: { addresses, excluded } }),
+  passPreview: (run: string, action: PassAction, urls: string[] | null) =>
+    request<PassPreview>('POST', `/api/runs/${id(run)}/pass-preview`, { json: { action, urls }, timeout: UPLOAD_TIMEOUT_MS }),
+  pass: (run: string, action: PassAction, urls: string[] | null, key: string) =>
+    request<SearchJob>('POST', `/api/runs/${id(run)}/${action}`, { json: { urls }, headers: keyed(key), timeout: UPLOAD_TIMEOUT_MS }),
+  refusedFile: (run: string) =>
+    request<Download>('GET', `/api/runs/${id(run)}/refused.csv`, { file: true, timeout: UPLOAD_TIMEOUT_MS }),
   jobs: () => request<{ jobs: Job[] }>('GET', '/api/jobs?active=1'),
   stop: (job: string) => request<Job>('POST', `/api/jobs/${id(job)}/stop`),
   resume: (run: string, key: string) => request<SearchJob>('POST', `/api/runs/${id(run)}/resume`, { headers: keyed(key) }),

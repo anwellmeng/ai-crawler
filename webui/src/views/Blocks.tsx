@@ -5,6 +5,7 @@ import {
   MAX_TEXT, PAGE, previewWords, removedWords, removeQuestion, selectedWords, selection, take, type Note,
 } from '../blocks';
 import { useMemoryChanges, useSession, type Session } from '../context';
+import { forgetResults } from '../results';
 import { who } from '../sharing';
 import { Confirm, Problem } from '../ui';
 import { day, number, plural } from '../words';
@@ -21,11 +22,6 @@ async function load(session: Session): Promise<void> {
     if (round === memory.round) memory.loadError = failure.message;
   }
   session.changed();
-}
-
-/** Results seen before may show someone who is blocked now. */
-function forgetResults(session: Session): void {
-  for (const key of [...session.data.keys()]) if (key.startsWith('results:')) session.data.delete(key);
 }
 
 /** After no reply the change may have happened all the same. */

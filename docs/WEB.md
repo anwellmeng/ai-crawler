@@ -22,8 +22,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.3 Adding an award | merged (#33), live on the test service |
 | 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
 | 4.0 The first pilot's leftovers removed | merged (#35) |
-| 4.1 Shared do-not-email list | this PR |
-| 4.2 Results views, retry, refresh · 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
+| 4.1 Shared do-not-email list | merged (#36) |
+| 4.2 Results views, retry, refresh | this PR; never live without 4.3 |
+| 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
 | 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -178,6 +179,18 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Names:** `app.block_names()` gives the names, and nothing else, of the people in either table.
 - Entries and file names are never logged.
 
+## Results
+
+`web/results.py`, `web/notes.py`, `jobs.queue_pass` and `Jobs.retry`/`refresh`; routes in `web/screens.py`; the page is `webui/src/views/Results.tsx`, `Websites.tsx`, `Mailing.tsx`, `ResultsAsk.tsx` and `results.ts`. A search's results come from one evaluation (`eligibility`, as on the desktop): its websites and its recipients, the addresses that passed every protection.
+
+- **Two views:** Websites (one row per site: status, every address with its state and page, contact pages, sources, the note, Checked) and Mailing list (one row per recipient, with a tick). **View emails** and **View website** jump to the other view and point at the related rows, also those the filters hide; **Back** puts the view, filters and highlights back. No jump changes a tick.
+- **Ticks** are the page's memory per search (`session.results`): they last across tabs and reloads while the page is open, an address that comes back keeps its tick and a new one takes `selected_by_default`. Nothing about them is sent before 4.3's export.
+- **Exclude / Include** (`POST /api/runs/{run}/exclusions`, at most 5,000 addresses) write `run_exclusions`: only the search's own recipients, lower case, one search only. Excluding unticks. Blocking from the Mailing list uses `/api/blocks` (an address, or `@domain` after asking; a free-mail domain is refused on the page and by the service).
+- **Notes in plain words:** `notes.plain` turns export's note into sentences for the page only (`blocked: <url>` is "<url> refused our server.", a dead domain says why, "could not be checked" is not called dead). The CSVs keep export's wording.
+- **Refused:** a website whose homepage turned our server away (`refused`, from its `blocked:` note) can be filtered, and `GET /api/runs/{run}/refused.csv` saves them as a list the desktop reads (`refused-<name>.csv`, the same columns and checks as a review's website list). A homepage refused during a refresh of a site that already has a result doesn't count.
+- **Retry and Refresh** of a finished search (`POST /api/runs/{run}/retry` and `/refresh`, `{urls: [...] | null}`, an `Idempotency-Key`) run `runstate.prepare` on the search inside the jobs' lock (`queue_pass`, with `_bound`, so an older stored result can't satisfy a refresh) and start a new job of the run. As on the desktop, Refresh also queues failed sites. A site whose last paid call is `unknown` is left out: only "ask again" queues it. Refused while the search is going; a press counts against the start limits with new searches (`reviews.check_starts`), also one that costs nothing. `actions` in the results gives the counts for the buttons, 0 while a job runs.
+- **Before either starts** the page asks with `POST /api/runs/{run}/pass-preview`, which writes nothing: `websites` to visit or send to Claude, with the cost estimate for those only, and `updated`, sites that only take a newer result already stored (free; such a press still starts a job, which ends at once).
+
 ## Sharing awards
 
 `web/shelf.py`, `migrations/0008_award_history.sql`; routes under `/api/awards`. The rules for files are `sharing.py`'s, as on the desktop.
@@ -198,7 +211,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Starting:** the page sends back the review's `stamp`. If anything the person decides on has changed, nothing starts and they see the new numbers. A review gives one search, however often it is started. Choices that cost money are dropped, not stretched, when more websites fall under them.
 - **`starting`** in a job: its container hasn't reported yet. The page says "Starting…" and how long that takes, at every step.
 - **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
-- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. An address on the do-not-email list is `listed`. Choosing and exporting come with 4.2 and 4.3.
+- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. An address on the do-not-email list is `listed`. Views, ticks, retry and refresh: see Results above. Exporting comes with 4.3.
 - **Do-not-email list:** in Settings. Its ticks are its own memory (`session.blocks`), never the award library's. Every change drops the remembered results, so Results shows the new state.
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 - **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
