@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 from typing import Literal
 
@@ -9,8 +10,8 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
-from . import adding, asking, collecting, library, reviews
-from .common import Unprocessable
+from . import adding, asking, collecting, library, reviews, shelf, upload
+from .common import NotFound, Unprocessable
 
 _AwardId = Field(pattern=r"^[a-z0-9_]{1,80}$")
 _Keys = Field(default_factory=list, max_length=collecting.MAX_EDITIONS)
@@ -35,6 +36,14 @@ class Collect(_Body):
 class StartPages(_Body):
     version: StrictInt = Field(ge=0, le=1_000_000_000)
     text: str = Field(max_length=50_000)
+
+
+class Seen(_Body):
+    version: StrictInt = Field(ge=0, le=1_000_000_000)
+
+
+class Restore(Seen):
+    to: StrictInt = Field(ge=0, le=1_000_000_000)
 
 
 class Reviewed(_Body):
@@ -87,7 +96,11 @@ def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotenc
         return text
 
     def changed(who: dict, exc: library.Changed) -> JSONResponse:
-        return JSONResponse({"detail": str(exc), "award": collecting.award(store, who["id"], exc.award_id)}, 409)
+        try:
+            now = collecting.award(store, who["id"], exc.award_id)
+        except (NotFound, library.Changed):  # it is no longer in the library
+            now = None
+        return JSONResponse({"detail": str(exc), "award": now}, 409)
 
     @app.get("/api/awards")
     def list_awards(who: dict = Depends(person)):
@@ -109,9 +122,12 @@ def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotenc
         if (body.awards is None) == (body.job is None) or (body.award is not None and body.job is None):
             raise HTTPException(422, "name the awards, or a collection")
         with errors():
-            return reviews.from_collections(
-                store, who["id"], chosen=None if body.awards is None else [a.model_dump() for a in body.awards],
-                job_id=None if body.job is None else known(body.job), award_id=body.award)
+            try:
+                return reviews.from_collections(
+                    store, who["id"], chosen=None if body.awards is None else [a.model_dump() for a in body.awards],
+                    job_id=None if body.job is None else known(body.job), award_id=body.award)
+            except library.Changed as exc:
+                return changed(who, exc)
 
     @app.get("/api/awards/{award}/collections")
     def award_collections(award: str, who: dict = Depends(person)):
@@ -126,6 +142,53 @@ def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotenc
             except library.Changed as exc:
                 return changed(who, exc)
             return collecting.award(store, who["id"], award)
+
+    # ── Sharing and history ───────────────────────────────────────────────────
+
+    @app.post("/api/awards/import")
+    async def import_award(request: Request, choice: str | None = None, stamp: str | None = None,
+                           who: dict = Depends(person)):
+        data = await request.body()  # bounded in api.py
+        name = upload.safe_name(request.headers.get("x-file-name") or "award.json")
+
+        def act():
+            with errors():
+                try:
+                    if choice is None:
+                        return shelf.preview(store, who["id"], data, name)
+                    return JSONResponse({"award": shelf.bring_in(store, who["id"], data, name, choice, stamp)}, 201)
+                except shelf.Moved as exc:
+                    return JSONResponse({"detail": str(exc), "preview": exc.preview}, 409)
+        return await asyncio.to_thread(act)
+
+    @app.get("/api/awards/{award}/file")
+    def award_file(award: str, who: dict = Depends(person)):
+        with errors():
+            found = award_id(award)
+            text = shelf.file_text(store, who["id"], found)
+        return Response(text, media_type="application/json",
+                        headers={"content-disposition": f'attachment; filename="{found}.award.json"'})
+
+    @app.get("/api/awards/{award}/versions")
+    def award_versions(award: str, who: dict = Depends(person)):
+        with errors():
+            return shelf.versions(store, who["id"], award_id(award))
+
+    @app.post("/api/awards/{award}/restore")
+    def restore_award(award: str, body: Restore, who: dict = Depends(person)):
+        with errors():
+            try:
+                return shelf.restore(store, who["id"], award_id(award), body.version, body.to)
+            except library.Changed as exc:
+                return changed(who, exc)
+
+    @app.post("/api/awards/{award}/remove")
+    def remove_award(award: str, body: Seen, who: dict = Depends(person)):
+        with errors():
+            try:
+                return {"removed": shelf.remove(store, who["id"], award_id(award), body.version)}
+            except library.Changed as exc:
+                return changed(who, exc)
 
     @app.get("/api/collections/{job_id}")
     def get_collection(job_id: str, who: dict = Depends(person)):

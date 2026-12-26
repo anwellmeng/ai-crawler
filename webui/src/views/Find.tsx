@@ -1,8 +1,8 @@
-import { useState, type DragEvent } from 'react';
+import { useState } from 'react';
 import { api, ApiError, type Run, type SearchJob, type Unusable } from '../api';
 import { useJobs, useLoad, useRestoreScroll, useSession } from '../context';
 import { go } from '../router';
-import { Heading, Problem, Tag } from '../ui';
+import { DropBox, Heading, Problem, Tag } from '../ui';
 import { day, ended, money, plural, runName } from '../words';
 
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -11,7 +11,6 @@ function Upload() {
   const session = useSession();
   const [reading, setReading] = useState<string>();
   const [error, setError] = useState<{ text: string; unusable: Unusable[] }>();
-  const [over, setOver] = useState(false);
 
   async function open(file: File | undefined) {
     if (!file || reading) return;
@@ -36,17 +35,10 @@ function Upload() {
     }
   }
 
-  const drag = (event: DragEvent, on: boolean) => { event.preventDefault(); setOver(on); };
   return (
-    <div className={`box drop ${over ? 'over' : ''}`} onDragOver={(e) => drag(e, true)} onDragLeave={(e) => drag(e, false)}
-         onDrop={(e) => { drag(e, false); void open(e.dataTransfer.files[0]); }}>
-      <h2>Your list of author websites</h2>
-      <p>Choose a CSV or Excel file, or drop it here. You can check the list before anything starts.</p>
-      <label className="button primary file">
-        Choose a file
-        <input type="file" accept=".csv,.xlsx,.xlsm" disabled={!!reading}
-               onChange={(e) => { void open(e.target.files?.[0]); e.target.value = ''; }} />
-      </label>
+    <DropBox title="Your list of author websites" accept=".csv,.xlsx,.xlsm" disabled={!!reading}
+             hint="Choose a CSV or Excel file, or drop it here. You can check the list before anything starts."
+             onFile={(file) => void open(file)}>
       {reading && <p role="status">Reading {reading}…</p>}
       {error && (
         <div className="note bad" role="alert">
@@ -56,7 +48,7 @@ function Upload() {
           )}
         </div>
       )}
-    </div>
+    </DropBox>
   );
 }
 

@@ -17,6 +17,13 @@ listing sample, a failed check, a refused site, nothing found, stopped), stale (
 first check are answered with 409); hostile has one too. Adding your own goes reading, question,
 reading, sample. A check in which you choose "None of these" finds no rule; any other one succeeds.
 A name containing "refused" is turned away by its site.
+
+Sharing: sharing (histories with names, and two removed awards); hostile has them too. While a state
+runs, /__mock/do/remove/ID and /__mock/do/change/ID act as somebody else would. An imported file is
+judged by its name: "new", "back" (was removed), "same", "builtin" (differs from a built-in), "differs"
+(the shared one does), "input" (the same, winners pages), "copy"; with "stale" the first save gets 409,
+with "lost" it is saved and the reply is 503; "bad" and anything else is refused. Restoring or removing
+in Harbor Book Prize after /__mock/do/lose answers 503 once, having done it.
 """
 
 from __future__ import annotations
@@ -25,7 +32,7 @@ import json
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 APP = Path(__file__).resolve().parents[2] / "src/author_crawler/web/static/app"
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -405,6 +412,59 @@ def additions(name: str) -> dict:
     return {x.id: x for x in made}
 
 
+# ── Sharing ──
+
+def by(name: str | None, you: bool = False, at: str = NOW) -> dict:
+    return {"by": name, "you": you, "at": at}
+
+
+def version(n: int, change: str, who: dict, snapshot: dict | None, usable: bool = True) -> dict:
+    return {"version": n, "change": change, "snapshot": snapshot, "usable": usable and snapshot is not None, **who}
+
+
+def removed_entry(found: dict, number: int, restore: int, who: dict) -> dict:
+    return {"id": found["id"], "name": found["name"], "site": found["site"], "version": number, "restore": restore, **who}
+
+
+def differences(**change) -> dict:
+    return {"only_in_file": [], "only_here": [], "in_both": ["Winners"], "recipe_same": True, "name_same": True,
+            "start_pages_kept": False, **change}
+
+
+def preview_of(file_name: str) -> dict | None:
+    """What an import of a file with this name would do."""
+    seasons = [f"{season} {year}" for year in range(2026, 2020, -1) for season in ("Spring", "Fall")]
+    base = {"award": {"id": "lantern", "name": "Lantern Prize", "site": "https://lantern.example", "editions": 12,
+                      "first_labels": seasons[:10], "input": False},
+            "case": "new", "choices": ["save"], "stamp": "st1", "version": 0, "removed": None, "last_change": None,
+            "comparison": None, "copy": None}
+    harbor = {"id": "harbor", "name": "Harbor Book Prize", "site": "https://harbor.example", "editions": 1,
+              "first_labels": ["Winners"], "input": False}
+    if "back" in file_name:
+        return {**base, "version": 3, "removed": by("Ann")}
+    if "new" in file_name:
+        return base
+    if "same" in file_name:
+        return {**base, "award": harbor, "case": "same_local", "choices": [], "version": 1}
+    if "builtin" in file_name:
+        return {**base, "case": "differs_builtin",
+                "award": {**harbor, "id": "bookfest", "name": "BookFest, our way", "editions": 14, "first_labels": seasons[:10]},
+                "comparison": differences(only_in_file=seasons, only_here=["Spring 2020"], recipe_same=False, name_same=False)}
+    if "input" in file_name:
+        return {**base, "case": "differs_local", "choices": ["replace", "keep_both"], "last_change": by(None),
+                "award": {**harbor, "id": "ibpa", "name": "IBPA Book Awards", "editions": 0, "first_labels": [], "input": True},
+                "comparison": differences(only_in_file=["ibpabookaward.org/2025"], start_pages_kept=True)}
+    if "copy" in file_name:
+        return {**base, "award": harbor, "case": "differs_local", "choices": ["replace"], "version": 1,
+                "last_change": by("Ben"), "copy": {"id": "harbor_2", "name": "Harbor Book Prize (imported)"},
+                "comparison": differences(name_same=False)}
+    if "differs" in file_name:
+        return {**base, "award": {**harbor, "editions": 2, "first_labels": ["Winners", "Finalists"]},
+                "case": "differs_local", "choices": ["replace", "keep_both"], "version": 1, "last_change": by("Ann"),
+                "comparison": differences(only_in_file=["Finalists"], recipe_same=False)}
+    return None
+
+
 class State:
     def __init__(self, name: str = "full") -> None:
         self.name = name
@@ -423,6 +483,28 @@ class State:
         self.collect_changed = name == "changed"
         self.adding = additions(name)
         self.answer_changed = self.check_changed = name == "stale"
+        self.history: dict[str, list[dict]] = {}
+        self.removed: list[dict] = []
+        self.lose = self.import_stale = False
+        self.stale_done: set[str] = set()
+        by_name = {a["id"]: a for a in self.awards}
+        if name in ("sharing", "hostile"):
+            harbor, copy = by_name["harbor"], by_name["mca_store"]
+            older = {**harbor, "name": "Harbor Prize (first try)"}
+            who = HOSTILE + LONG if name == "hostile" else "Ann"
+            self.history["harbor"] = [version(1, "added", by(who), older)]
+            harbor["version"] = 2
+            self.history["harbor"].insert(0, version(2, "start pages", by(None, True), dict(harbor)))
+            self.history["mca_store"] = [version(2, "restored", by("Ben"), dict(copy)),
+                                         version(1, "restored", by(None), None)]
+            gone = award("cedar", HOSTILE + LONG if name == "hostile" else "Cedar Honors",
+                         "javascript:alert(1)" if name == "hostile" else "https://cedar.example",
+                         [edition("Winners")], origin="added", version=2)
+            other = award("juniper", "Juniper Medal", "https://juniper.example", [edition("Winners")],
+                          origin="added", version=4)
+            self.history["cedar"] = [version(2, "removed", by(who), None), version(1, "added", by(who), gone)]
+            self.history["juniper"] = [version(4, "removed", by(None, True), None), version(3, "imported", by("Ben"), other)]
+            self.removed = [removed_entry(gone, 2, 1, by(who)), removed_entry(other, 4, 3, by(None, True))]
         if name == "empty":
             return
         brief = {"configured": saved, "state": self.key["state"]}
@@ -486,6 +568,24 @@ class State:
             for row in self.collections["col-6"].rows:
                 row.update(state="partial", error=f"{HOSTILE} {LONG}", unread=2)
 
+    def save(self, found: dict, change: str, who: dict) -> None:
+        """A new version of an award, which is now the one in the library."""
+        history = self.history.setdefault(found["id"], [])
+        found["version"] = (history[0]["version"] if history else found["version"]) + 1
+        history.insert(0, version(found["version"], change, who, json.loads(json.dumps(found))))
+        self.awards = [a for a in self.awards if a["id"] != found["id"]] + [found]
+        self.removed = [r for r in self.removed if r["id"] != found["id"]]
+
+    def remove(self, aid: str, who: dict) -> dict:
+        found = next(a for a in self.awards if a["id"] == aid)
+        history = self.history.setdefault(aid, [version(found["version"], "added", who, dict(found))])
+        number = history[0]["version"] + 1
+        history.insert(0, version(number, "removed", who, None))
+        self.awards.remove(found)
+        entry = removed_entry(found, number, number - 1, who)
+        self.removed.insert(0, entry)
+        return entry
+
     def all_jobs(self) -> list[dict]:
         found = [self.collections[j["id"]].job() if j["id"] in self.collections else j for j in self.jobs]
         # As the service does: only the unfinished ones, but the mock keeps the latest of each for the strip.
@@ -532,6 +632,15 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         path, method = url.path, self.command
         body = self.body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if path.startswith("/__mock/do/"):
+            what, _, aid = path[len("/__mock/do/"):].partition("/")
+            if what == "remove":
+                STATE.remove(aid, by("Ann"))
+            elif what == "change":
+                STATE.save(dict(next(a for a in STATE.awards if a["id"] == aid)), "edited", by("Ann"))
+            elif what == "lose":
+                STATE.lose = True
+            return self.reply(204)
         if path.startswith("/__mock/"):
             STATE = State(path.split("/")[-1])
             return self.reply(303, headers={"Location": "/"})
@@ -619,6 +728,37 @@ class Handler(BaseHTTPRequestHandler):
                 del s.adding[item.id]
                 return self.reply(200, {"award": new})
         self.refuse(404, "not found")
+
+    def imported(self) -> None:
+        s = STATE
+        name = unquote(self.headers.get("X-File-Name", ""))
+        query = dict(parse_qsl(urlsplit(self.path).query))
+        preview = preview_of(name)
+        if preview is None:
+            return self.refuse(422, f"{HOSTILE if 'bad' in name else name} is not an award file.")
+        aid = preview["award"]["id"]
+        if "stale" in name and name in s.stale_done:
+            preview.update(stamp="st2", last_change=by("Ben"))
+        if aid == "lantern" and any(a["id"] == aid for a in s.awards):
+            preview.update(case="same_local", choices=[], removed=None)
+        if "choice" not in query:
+            return self.reply(200, preview)
+        if "stale" in name and name not in s.stale_done:
+            s.stale_done.add(name)
+            preview.update(stamp="st2", last_change=by("Ben"))
+            return self.refuse(409, "The library has changed since you looked. Nothing was saved. Check the file again.",
+                               preview=preview)
+        if query["choice"] not in preview["choices"] or query.get("stamp") != preview["stamp"]:
+            return self.refuse(422, "That choice isn't offered.")
+        new_id = f"{aid}_2" if query["choice"] == "keep_both" else aid
+        title = preview["award"]["name"] + (" (imported)" if query["choice"] == "keep_both" else "")
+        known = next((a for a in s.awards if a["id"] == aid), None)
+        made = award(new_id, title, preview["award"]["site"], [edition(x) for x in preview["award"]["first_labels"]],
+                     origin="copy" if known and known["origin"] != "added" else "added", version=preview["version"])
+        s.save(made, "imported", by(None, True))
+        if "lost" in name:
+            return self.refuse(503, "try again")
+        self.reply(201, {"award": made})
 
     def file(self, path: Path) -> None:
         if not path.resolve().is_relative_to(APP) or not path.is_file():
@@ -736,7 +876,48 @@ class Handler(BaseHTTPRequestHandler):
             case "GET", ["awards"]:
                 problems = [] if s.name == "empty" else [
                     {"id": "old_prize", "message": "It was made by a newer version of the app."}]
-                return self.reply(200, {"awards": s.awards, "problems": problems})
+                return self.reply(200, {"awards": s.awards, "problems": problems, "removed": s.removed})
+            case "GET", ["awards", aid, "file"]:
+                if not any(a["id"] == aid for a in s.awards):
+                    return self.refuse(404, "not found")
+                return self.reply(200, {"format": "author-crawler-award", "version": 1, "id": aid},
+                                  headers={"Content-Disposition": f'attachment; filename="{aid}.award.json"'})
+            case "GET", ["awards", aid, "versions"]:
+                found = next((a for a in s.awards if a["id"] == aid), None)
+                history = s.history.get(aid, [])
+                if not found and not history:
+                    return self.refuse(404, "not found")
+                current = history[0]["version"] if history else 0
+                return self.reply(200, {"id": aid, "version": current, "built_in": bool(found) and aid in
+                                        ("bookfest", "pageturner", "niea", "ibpa", "mca_store"), "versions": [
+                    {**{k: v[k] for k in ("version", "change", "by", "you", "at", "usable")},
+                     "removed": v["snapshot"] is None, "current": v["version"] == current,
+                     "name": v["snapshot"] and v["snapshot"]["name"],
+                     "editions": v["snapshot"] and len(v["snapshot"]["editions"])} for v in history]})
+            case "POST", ["awards", aid, "restore" | "remove"]:
+                found = next((a for a in s.awards if a["id"] == aid), None)
+                history = s.history.get(aid, [])
+                current = history[0]["version"] if history else (found["version"] if found else 0)
+                if sent.get("version") != current:
+                    return self.refuse(409, "Somebody has changed this award since you looked at it.", award=found)
+                lose, s.lose = s.lose, False
+                if parts[-1] == "remove":
+                    if found["origin"] != "added":
+                        return self.refuse(422, "A built-in award can't be removed.")
+                    entry = s.remove(aid, by(None, True))
+                    return self.refuse(503, "try again") if lose else self.reply(200, {"removed": entry})
+                if sent["to"] == 0:
+                    s.save({**found, "origin": "built in"}, "restored", by(None, True))
+                    s.history[aid][0].update(snapshot=None, usable=False)
+                else:
+                    old = next((v for v in history if v["version"] == sent["to"] and v["usable"]), None)
+                    if not old:
+                        return self.refuse(422, "That version can't be restored.")
+                    s.save(json.loads(json.dumps(old["snapshot"])), "restored", by(None, True))
+                restored = next(a for a in s.awards if a["id"] == aid)
+                return self.refuse(503, "try again") if lose else self.reply(200, restored)
+            case "POST", ["awards", "import"]:
+                return self.imported()
             case "GET", ["awards", aid, "collections"]:
                 made = [c for c in s.collections.values() if any(r["award"] == aid for r in c.rows)]
                 return self.reply(200, {"collections": [{
@@ -744,7 +925,9 @@ class Handler(BaseHTTPRequestHandler):
                     "websites": sum(r["sites_final"] for r in c.rows if r["award"] == aid), "editions": []}
                     for c in made]})
             case "POST", ["awards", aid, "start-pages"]:
-                found = next(a for a in s.awards if a["id"] == aid)
+                found = next((a for a in s.awards if a["id"] == aid), None)
+                if not found:
+                    return self.refuse(409, "That award was removed.", award=None)
                 if s.page_changed:
                     s.page_changed = False
                     found["version"] += 1
@@ -757,6 +940,8 @@ class Handler(BaseHTTPRequestHandler):
                 found.update(needs_start_pages=False, origin="copy", version=found["version"] + 1)
                 return self.reply(200, found)
             case "POST", ["awards", "collect"]:
+                if any(c["id"] not in {a["id"] for a in s.awards} for c in sent["awards"]):
+                    return self.refuse(409, "That award was removed.", award=None)
                 if s.collect_changed:
                     s.collect_changed = False
                     found = next(a for a in s.awards if a["id"] == sent["awards"][0]["id"])
@@ -782,6 +967,8 @@ class Handler(BaseHTTPRequestHandler):
                     ids = [sent["award"]] if sent.get("award") else [r["award"] for r in made.rows]
                 else:
                     ids = [a["id"] for a in sent["awards"]]
+                    if any(i not in {a["id"] for a in s.awards} for i in ids):
+                        return self.refuse(409, "That award was removed.", award=None)
                 rid = f"rev-{len(s.reviews) + 2}"
                 s.reviews[rid] = s.review_of(rid, ids)
                 return self.reply(201, s.reviews[rid])

@@ -167,6 +167,14 @@ main > .sources > * { margin: 0; }
 .box.footer { position: sticky; bottom: 0; z-index: 2; padding-block: 12px; box-shadow: 0 -2px 8px rgb(0 0 0 / .08); }
 .box.footer > * + * { margin-top: 8px; }
 
+/* Sharing: removed awards, and an imported file's preview. */
+.removed > ul > li { padding-block: 10px; }
+.removed > ul > li + li { border-top: 1px solid var(--line); }
+.removed > ul > li > * + * { margin-top: 8px; }
+.editions .row { margin-top: 4px; }
+.confirm { flex-basis: 100%; }
+.preview h2:focus { outline: none; }
+
 /* Adding an award. */
 .titled { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
 .titled .intro { flex: 1 1 240px; min-width: 0; }

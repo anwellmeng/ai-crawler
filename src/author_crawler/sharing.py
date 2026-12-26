@@ -48,22 +48,31 @@ def read_award_file(path: Path) -> awards.Award:
     try:
         if path.stat().st_size > awards.MAX_FILE_BYTES:
             raise awards.AwardError("The file is too big to be an award.")
-        raw = path.read_bytes()
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except (ValueError, RecursionError) as exc:    # a bad UTF-8 file is a ValueError too
-            raise awards.AwardError(f"Not valid JSON ({exc}).") from None
-        if not isinstance(data, dict):     # a string would be taken by load_award as the path of another file
-            raise awards.AwardError("Not an award file.")
-        award = awards.load_award(data)
-        if award.id in awards.RESERVED_IDS:
-            raise awards.AwardError(f"'{award.id}' is reserved for the list of built-in awards.")
-        if is_blocked_url(award.site):
-            raise awards.AwardError("This site is a shop, a social network or a bookstore, not an award site.")
+        award = check_award(parse_file(path.read_bytes()))
     except awards.AwardError as exc:
         raise awards.AwardError(f"{name}: {exc}") from None
     except OSError as exc:
         raise awards.AwardError(f"{name}: cannot read the file ({exc.strerror or exc}).") from None
+    return award
+
+
+def parse_file(raw: bytes):
+    """What an award file says, not yet checked."""
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:    # a bad UTF-8 file is a ValueError too
+        raise awards.AwardError(f"Not valid JSON ({exc}).") from None
+
+
+def check_award(data) -> awards.Award:
+    """The award `data` describes, with the import's own refusals."""
+    if not isinstance(data, dict):     # a string would be taken by load_award as the path of another file
+        raise awards.AwardError("Not an award file.")
+    award = awards.load_award(data)
+    if award.id in awards.RESERVED_IDS:
+        raise awards.AwardError(f"'{award.id}' is reserved for the list of built-in awards.")
+    if is_blocked_url(award.site):
+        raise awards.AwardError("This site is a shop, a social network or a bookstore, not an award site.")
     return award
 
 
@@ -140,9 +149,9 @@ def _imported_name(name: str) -> str:
     return name[: awards._NAME_LENGTH - len(IMPORTED)] + IMPORTED
 
 
-def _unused_id(award_id: str) -> str:
+def _unused_id(award_id: str, also_taken=()) -> str:
     builtin, local = _parts()
-    taken = set(builtin) | set(local) | set(awards.RESERVED_IDS)
+    taken = set(builtin) | set(local) | set(awards.RESERVED_IDS) | set(also_taken)
     n = 2
     while f"{award_id}_{n}" in taken or (awards.local_dir() / f"{award_id}_{n}.award.json").exists():
         n += 1
@@ -160,12 +169,21 @@ def choice_error(case: str, choice: str) -> str | None:
     return None if choice in ("replace", "keep_both") else "Choose Replace mine, Keep both or Cancel."
 
 
-def apply(award: awards.Award, case: str, choice: str, signature: tuple) -> awards.Award:
-    """Write what the user chose. Checks first that the library is as the preview saw it."""
+def apply(award: awards.Award, case: str, choice: str, signature: tuple, also_taken=()) -> awards.Award:
+    """Write what the user chose. Checks first that the library is as the preview saw it.
+    `also_taken`: ids "keep both" mustn't use, beyond those the library holds."""
     if case in NOTHING_TO_IMPORT:
         raise awards.AwardError("Nothing to import: this award is already in the app as it is.")
     if _signature(award.id) != signature:
         raise awards.AwardError(CHANGED)
+    out = result(award, case, choice, also_taken)
+    out = awards.load_award(awards.award_to_dict(out))      # every check again, on what is about to be written
+    awards.save_award(out, awards.local_dir() / f"{out.id}.award.json")
+    return out
+
+
+def result(award: awards.Award, case: str, choice: str, also_taken=()) -> awards.Award:
+    """What `apply` would write for this choice; writes nothing."""
     builtin, local = _parts()
     current_builtin = awards.fingerprint(builtin[award.id]) if award.id in builtin else None
     based_on = award.based_on or current_builtin
@@ -182,9 +200,7 @@ def apply(award: awards.Award, case: str, choice: str, signature: tuple) -> awar
             declared = tuple(mine.declared) + tuple(e for e in award.declared if not any(page_key(u) in have for u in e.urls))
         out = replace(award, declared=declared, based_on=based_on if award.id in builtin else award.based_on)
     elif choice == "keep_both":
-        out = replace(award, id=_unused_id(award.id), name=_imported_name(award.name), based_on=None)
+        out = replace(award, id=_unused_id(award.id, also_taken), name=_imported_name(award.name), based_on=None)
     else:
         raise awards.AwardError("Choose Replace mine, Keep both or Cancel.")
-    out = awards.load_award(awards.award_to_dict(out))      # every check again, on what is about to be written
-    awards.save_award(out, awards.local_dir() / f"{out.id}.award.json")
     return out
