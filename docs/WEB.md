@@ -22,7 +22,7 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.3 Adding an award | merged (#33), live on the test service |
 | 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
 | 4.0 The first pilot's leftovers removed | this PR |
-| 4.1 Shared do-not-email list · 4.2 Results views, retry, refresh · 4.3 Exports | not started |
+| 4.1 Shared do-not-email list · 4.2 Results views, retry, refresh · 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
 | 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
