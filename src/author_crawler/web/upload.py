@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unicodedata
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote
 from xml.parsers import expat
@@ -221,20 +222,36 @@ def _clean(plan: ListPlan) -> ListPlan:
     return plan
 
 
+@contextmanager
+def one_at_a_time():
+    """Held while an uploaded file is read. Raises Busy if the others don't finish."""
+    if not _reading.acquire(timeout=20):
+        raise Busy
+    try:
+        yield
+    finally:
+        _reading.release()
+
+
+@contextmanager
+def as_file(data: bytes, name: str):
+    """The upload as a file called `name` (from safe_name), gone afterwards."""
+    with tempfile.TemporaryDirectory(prefix="upload-") as folder:
+        path = Path(folder) / name
+        path.write_bytes(data)
+        yield path
+
+
 def read(data: bytes, header: str) -> ListPlan:
     """The list in an upload, named by its X-File-Name header. Raises Unusable,
     or Busy if other files are being read and don't finish."""
     name = safe_name(header)
-    if not _reading.acquire(timeout=20):
-        raise Busy
-    try:
+    with one_at_a_time():
         if Path(name).suffix.lower() in (".xlsx", ".xlsm"):
             _check_workbook(data, name)
         elif data.count(b"\n") + data.count(b"\r") > 2 * MAX_LINES or data.count(b",") > MAX_COMMAS:
             raise Unusable(f"{name} has far more rows or columns than a list of websites. Nothing was saved.")
-        with tempfile.TemporaryDirectory(prefix="upload-") as folder:
-            path = Path(folder) / name
-            path.write_bytes(data)
+        with as_file(data, name) as path:
             _quiet.on = True
             try:
                 plan = read_list(path)
@@ -243,8 +260,6 @@ def read(data: bytes, header: str) -> ListPlan:
                 raise Unusable(message, exc.unusable) from None
             finally:
                 _quiet.on = False
-    finally:
-        _reading.release()
     plan = _clean(plan)
     if not plan.sites:
         raise Unusable(f"{name} has no usable URL. Nothing was saved.", plan.unusable)

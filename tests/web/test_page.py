@@ -19,6 +19,7 @@ from author_crawler.web import api, auth  # noqa: E402
 from tests.unit.test_web_screens import ScreensBase, csv, xlsx  # noqa: E402
 
 SECRET = "c" * 40
+CHROMIUM_FALLBACK = "/opt/pw-browsers/chromium"      # as tests/ui/harness.py
 expect.set_options(timeout=12_000)      # the page asks for news every 5 seconds
 
 
@@ -44,7 +45,12 @@ class PageBase(ScreensBase):
         try:
             cls.browser = getattr(playwright, cls.engine).launch(timeout=20_000)
         except Error:
-            raise unittest.SkipTest(f"{cls.engine} isn't installed or doesn't open here") from None
+            try:      # Playwright's own Chromium can't be downloaded everywhere; the desktop UI tests' fallback
+                if cls.engine != "chromium":
+                    raise
+                cls.browser = playwright.chromium.launch(timeout=20_000, executable_path=CHROMIUM_FALLBACK)
+            except Error:
+                raise unittest.SkipTest(f"{cls.engine} isn't installed or doesn't open here") from None
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):

@@ -29,6 +29,9 @@ from .db import get_conn
 
 # An empty local part is a whole-domain entry: "@janedoe.com".
 _ENTRY_RE = re.compile(r"([\w.%+'\-]*)@((?:[\w\-]+\.)+[\w\-]+)")
+# For finding entries inside a text: the characters one can be made of, and its end.
+_RUN_RE = re.compile(r"[\w.%+'\-@]+")
+_DOMAIN_RE = re.compile(r"(?:[\w\-]+\.)+[\w\-]+")
 # A stretch of a cell that can hold one address or URL.
 _TOKEN_RE = re.compile(r'[^\s;,<>()"]+')
 REMOVED = "[removed]"
@@ -52,7 +55,18 @@ def _read_text(path: Path) -> str:
 
 
 def _find_entries(text: str) -> set[str]:
-    return {f"{local.lstrip(chr(39) + '.')}@{domain}" for local, domain in _ENTRY_RE.findall(text.lower())}
+    """What _ENTRY_RE.findall would find, without its quadratic time on a long
+    stretch of letters (an upload to the web app can hold megabytes of one)."""
+    found = set()
+    for run in _RUN_RE.findall(text.lower()):
+        parts = run.split("@")
+        used = 0  # of this part, by the domain of the entry before
+        for local, rest in zip(parts, parts[1:]):
+            domain = _DOMAIN_RE.match(rest)
+            if domain:
+                found.add(f"{local[used:].lstrip(chr(39) + '.')}@{domain[0]}")
+            used = domain.end() if domain else 0
+    return found
 
 
 def load_do_not_email() -> set[str] | None:

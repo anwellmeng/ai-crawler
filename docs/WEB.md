@@ -21,8 +21,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.2 Award library tab | merged (#31), live on the test service |
 | 3.3 Adding an award | merged (#33), live on the test service |
 | 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
-| 4.0 The first pilot's leftovers removed | this PR |
-| 4.1 Shared do-not-email list · 4.2 Results views, retry, refresh · 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
+| 4.0 The first pilot's leftovers removed | merged (#35) |
+| 4.1 Shared do-not-email list | this PR |
+| 4.2 Results views, retry, refresh · 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
 | 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -60,9 +61,9 @@ Postgres, schema `app` (`web/migrations/0001_people_and_private.sql`). Privacy i
 
 `web/store.py` is the only way in: `Store(url).as_user(user_id)` is one connection and one transaction as that person. `web/migrate.py` applies the numbered files once each, under a lock, and refuses a changed file or a database newer than the code. Never edit an applied file; add the next one. A new table without protection fails `test_every_table_is_protected`.
 
-Ids are counted across people, so never show a raw one. Blocks and exports get their tables with stage 4.
+Ids are counted across people, so never show a raw one. Exports get their tables with 4.3.
 
-`app.award_versions` is the one table everyone shares: any signed-in person reads all of it, nobody can write it but through `app.save_award`, and a version is never changed or deleted. What a person collected is in private tables like everything else.
+Three tables are shared: any signed-in person reads all of them, and nobody can write them but through one checked function. `app.award_versions` (through `app.save_award`; a version is never changed or deleted) is the award library; `app.blocks` and `app.block_changes` (through `app.change_blocks`) are the do-not-email list and its history. Everything else, what a person collected included, is in private tables.
 
 ```bash
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's connection, never given to the app
@@ -164,6 +165,19 @@ A page written by a script counts only if the browser sees at least 10 links on 
 
 `/fake/newaward/` on the test service is a made-up award to try this with. It always asks.
 
+## The do-not-email list
+
+`web/blocks.py`, `web/block_routes.py`, `migrations/0009_blocks.sql`; routes under `/api/blocks`; the section in Settings is `webui/src/views/Blocks.tsx` and `blocks.ts`. One list for all three people, separate from the desktop's file. An entry is an address or `@domain`, which covers its subdomains, as on the desktop (`suppress.is_listed`, `scrub`).
+
+- **It applies at once to everybody's results and files**: `results.results` and `reviews.websites_csv` evaluate with `blocks.entries(conn)`, the one way to read it. Results read it again after the mail lookups, so a block added meanwhile counts. A blocked person's website is still read; only sending is blocked. `workspace` and `eligibility.evaluate` refuse a missing list (`None`) instead of treating it as empty.
+- **A list that can't be read is an error**, never an empty list: with nobody signed in, row security would show no rows, so `entries()` raises `NobodySignedIn`, and a route fails rather than answer without it.
+- **Changes** go through `app.change_blocks(add, remove)`: it takes the protection lock `blocks.LOCK` (781204), which 4.3's exports take too, writes one history row for each of added and removed that changed something, with exactly those entries, and refuses more than 50,000 entries. Adding or removing again changes nothing and writes no history, so a double press is harmless.
+- **What can't be blocked whole:** `FREE_MAIL_DOMAINS` and a short list of shared two-part endings such as `co.uk` (`blocks._SHARED_ENDINGS`; not the full public suffix list). Typed, they are a 422 with a sentence; in a file they are left out and named in the preview.
+- **Import** has two steps and keeps nothing between them, like an award file: the preview's `stamp` is a hash of the new entries; sent again with it, the file is read again and added only if it would add exactly that (else 409 with the new preview). Files go through `upload.py`'s size checks and its one-file-at-a-time lock.
+- **Hidden until opened:** without `?show=1` every address is masked by the service (`j•••@site.example`), the history too. The page asks for the full list only on **Show entries**, and forgets it on **Hide entries** and when Settings is left.
+- **Names:** `app.block_names()` gives the names, and nothing else, of the people in either table.
+- Entries and file names are never logged.
+
 ## Sharing awards
 
 `web/shelf.py`, `migrations/0008_award_history.sql`; routes under `/api/awards`. The rules for files are `sharing.py`'s, as on the desktop.
@@ -184,7 +198,8 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Starting:** the page sends back the review's `stamp`. If anything the person decides on has changed, nothing starts and they see the new numbers. A review gives one search, however often it is started. Choices that cost money are dropped, not stretched, when more websites fall under them.
 - **`starting`** in a job: its container hasn't reported yet. The page says "Starting…" and how long that takes, at every step.
 - **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
-- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4.
+- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. An address on the do-not-email list is `listed`. Choosing and exporting come with 4.2 and 4.3.
+- **Do-not-email list:** in Settings. Its ticks are its own memory (`session.blocks`), never the award library's. Every change drops the remembered results, so Results shows the new state.
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 - **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
 - **Sharing:** `#/import`, and in an award's Details the file, the history and removing; words in `sharing.ts`, changes in `start.ts`. An award that somebody removed while it was ticked, planned or open is dropped with a sentence (`settle` and `drop` in `awards.ts`).

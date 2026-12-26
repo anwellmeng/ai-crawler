@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from uuid import UUID
 
 from .. import eligibility, mail
-from . import workspace
+from . import blocks, workspace
 from .jobs import NotFound, iso, job_views
 
 MAX_RUN_NAME = 120
@@ -70,15 +70,17 @@ def results(store, user_id: UUID, run_id: UUID) -> dict:
     try:
         with store.as_user(user_id) as conn:
             ws = workspace.open_run(conn, run_id, markdown=False)
+            listed = blocks.entries(conn)
     except LookupError:
         raise NotFound("no such search") from None
     with ws:  # no connection, no transaction: looking domains up can take a while
-        unknown = workspace.unknown_domains(ws, entries=set())
+        unknown = workspace.unknown_domains(ws, entries=listed)  # none only blocked addresses are on
         answers = _look_up(unknown) if unknown else {}
-        if answers:
-            with store.as_user(user_id) as conn:
+        with store.as_user(user_id) as conn:
+            if answers:
                 workspace.store_domain_checks(conn, set(answers), {d: p for d, p in answers.items() if p})
-        found = workspace.evaluate_open(ws, entries=set(), history={}, answers=answers)
+            listed = blocks.entries(conn)  # again: what was blocked during the lookups counts
+        found = workspace.evaluate_open(ws, entries=listed, history={}, answers=answers)
     return {"run": header, "unchecked_domains": len(unknown) - len(answers), **_shown(found)}
 
 

@@ -1,5 +1,25 @@
 // The service's JSON API. Every change carries the header the service asks for.
 
+/** The shared do-not-email list. An entry is an address or `@domain`; unless `shown`, addresses are partly hidden. */
+export interface BlockEntry extends By { entry: string; domain: boolean }
+export interface BlockChange extends By { change: 'added' | 'removed'; count: number; entries: string[] }
+export interface BlockList {
+  addresses: number;
+  domains: number;
+  shown: boolean;
+  entries: BlockEntry[];
+  history: BlockChange[];
+}
+export interface BlocksPreview {
+  file_name: string;
+  addresses: number;
+  domains: number;
+  already: number;
+  shared: string[];
+  examples: string[];
+  stamp: string;
+}
+
 export interface Me { name: string | null; email: string }
 export interface Settings { reuse_days: number; time_zone: string }
 export interface KeyStatus { configured: boolean; state: 'active' | 'rejected' | null; set_at?: string | null }
@@ -284,6 +304,8 @@ const UPLOAD_TIMEOUT_MS = 120_000;
  * as the person has it. The service drops leading dots and may cut a long name. */
 function sentence(text: string, sent?: string): string {
   const name = sent ? decodeURIComponent(sent).replace(/^[.\s]+/, '').slice(0, 40) : '';
+  // Nor when it begins with a web domain or an address.
+  if (/^[^\s,:]*[.@][\w-]/.test(text)) return text;
   return name && text.startsWith(name) ? text : text.charAt(0).toUpperCase() + text.slice(1);
 }
 
@@ -342,6 +364,15 @@ export const api = {
   key: () => request<KeyStatus>('GET', '/api/key'),
   saveKey: (key: string) => request<KeyStatus>('PUT', '/api/key', { json: { key } }),
   removeKey: () => request<KeyStatus>('DELETE', '/api/key'),
+
+  blocks: (show = false) => request<BlockList>('GET', show ? '/api/blocks?show=1' : '/api/blocks'),
+  addBlocks: (text: string) =>
+    request<{ added: string[]; already: number; list: BlockList }>('POST', '/api/blocks', { json: { text } }),
+  removeBlocks: (entries: string[]) =>
+    request<{ removed: string[]; covered: string[]; list: BlockList }>('POST', '/api/blocks/remove', { json: { entries } }),
+  previewBlocks: (file: File) => request<BlocksPreview>('POST', '/api/blocks/import', sending(file)),
+  importBlocks: (file: File, stamp: string) =>
+    request<{ added: number; list: BlockList }>('POST', `/api/blocks/import?${new URLSearchParams({ stamp })}`, sending(file)),
 
   reviews: () => request<{ reviews: ReviewRow[] }>('GET', '/api/reviews'),
   review: (review: string) => request<Review>('GET', `/api/reviews/${id(review)}`),

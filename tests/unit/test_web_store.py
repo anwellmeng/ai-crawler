@@ -25,7 +25,7 @@ REFUSED = (psycopg.errors.InsufficientPrivilege, psycopg.errors.ForeignKeyViolat
 
 
 UNREADABLE = ("sessions", "job_queue")      # nothing granted: reached only through narrow functions
-SHARED = ("award_versions",)               # everyone who is signed in reads the same rows; test_web_collect.py
+SHARED = ("award_versions", "blocks", "block_changes")   # everyone signed in reads the same rows; test_web_collect.py, test_web_blocks.py
 
 
 @unittest.skipUnless(URL, "TEST_DATABASE_URL is not set")

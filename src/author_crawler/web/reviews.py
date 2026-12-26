@@ -22,7 +22,7 @@ from psycopg.types.json import Jsonb
 from .. import planning
 from ..export import WEBSITE_URL_HEADER, website_url_rows
 from ..ingest import ListError, ListPlan, PlannedSite, plan_from_collections
-from . import collecting, library, upload, workspace
+from . import blocks, collecting, library, upload, workspace
 from .jobs import Conflict, Jobs, NotFound, iso
 
 KEEP_DAYS = 30
@@ -141,17 +141,18 @@ def from_collections(store, user_id: UUID, *, chosen: list[dict] | None = None, 
 
 
 def websites_csv(store, user_id: UUID, review_id: UUID) -> tuple[str, str]:
-    """(file name, text) of the review's list, as the desktop saves it. There is
-    no do-not-email list here yet, so nothing is taken out."""
+    """(file name, text) of the review's list, as the desktop saves it, with
+    what is on the do-not-email list taken out."""
     with store.as_user(user_id) as conn:
         plan = _load(_waiting(conn, review_id)["plan"])
+        listed = blocks.entries(conn)
     stem = Path(plan.file_name).stem if Path(plan.file_name).suffix.lower() in (".csv", ".xlsx", ".xlsm") \
         else plan.file_name
     stem = re.sub(r"[^A-Za-z0-9 ._()+,-]+", "-", stem)[:80].strip(" .-") or "list"
     text = io.StringIO()
     writer = csv.writer(text)
     writer.writerow(WEBSITE_URL_HEADER)
-    writer.writerows(website_url_rows(plan, set()))
+    writer.writerows(website_url_rows(plan, listed))
     return f"websites-{stem}.csv", text.getvalue()
 
 
