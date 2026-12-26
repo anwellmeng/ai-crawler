@@ -24,7 +24,7 @@ DENIED = (psycopg.errors.InsufficientPrivilege,)
 REFUSED = (psycopg.errors.InsufficientPrivilege, psycopg.errors.ForeignKeyViolation)
 
 
-UNREADABLE = ("sessions", "job_queue")      # nothing granted: reached only through narrow functions
+UNREADABLE = ("sessions", "job_queue", "export_digests")      # nothing granted: reached only through narrow functions
 SHARED = ("award_versions", "blocks", "block_changes")   # everyone signed in reads the same rows; test_web_collect.py, test_web_blocks.py
 
 
@@ -125,11 +125,28 @@ class TestPrivacy(Base):
                         "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (f"app.{table}",)).fetchone()
                     self.assertTrue(enabled)
                     # Forced: also for the tables' owner. Not where sign-in must look before anyone is signed in.
-                    self.assertEqual(forced, table not in ("users", *UNREADABLE))
+                    self.assertEqual(forced, table not in ("users", "sessions", "job_queue"))
                     policies = conn.execute("SELECT qual, with_check FROM pg_policies WHERE schemaname = 'app' AND tablename = %s", (table,)).fetchall()
                     self.assertTrue(policies)
                     for qual, check in policies:
                         self.assertIn("current_user_id()", qual or check)
+
+    def test_exported_fingerprints_only_through_the_two_functions(self):
+        """Not even the functions' owner reaches them with nobody signed in; the app never reads them."""
+        with self.owner() as conn:
+            conn.execute("SET ROLE crawler_app")
+            for sql in ("SELECT app.known_digests(ARRAY[sha256('x')])", "SELECT app.add_digests(ARRAY[sha256('x')])"):
+                with self.subTest(sql), self.assertRaises(DENIED):
+                    conn.execute(sql)
+        with self.store.as_user(self.a) as conn:
+            conn.execute("SELECT app.add_digests(ARRAY[sha256('x'), sha256('x')])")
+            self.assertEqual(len(conn.execute("SELECT app.known_digests(ARRAY[sha256('x'), sha256('y')]) AS d").fetchall()), 1)
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                conn.execute("SELECT app.add_digests(ARRAY['short'::bytea])")
+        with self.store.as_user(self.b) as conn, self.assertRaises(psycopg.errors.ProgramLimitExceeded):
+            conn.execute("SELECT app.known_digests(array_fill(sha256('x'), ARRAY[50001]))")
+        with self.owner() as conn:
+            conn.execute("DELETE FROM app.export_digests")
 
     def test_nobody_sees_anothers_rows_in_any_table(self):
         with self.store.as_user(self.b) as conn:

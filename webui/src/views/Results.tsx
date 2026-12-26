@@ -7,6 +7,7 @@ import {
 import { go } from '../router';
 import { Heading, Problem } from '../ui';
 import { day, ended, number, plural, runName } from '../words';
+import { ReportButton } from './Export';
 import { Mailing } from './Mailing';
 import { PassAsk, Refused, type Asked } from './ResultsAsk';
 import { Websites } from './Websites';
@@ -93,13 +94,14 @@ function Views({ data, memory, going }: { data: ResultsData; memory: ResultsMemo
       </div>
       {view === 'sites' && (
         <>
-          <p className="small">{ticked} on the Mailing list. Exporting comes with the next version.</p>
+          <p className="small">{ticked} on the Mailing list.</p>
+          <ReportButton run={data.run.id} going={going} />
           <Websites websites={data.websites} memory={memory} change={change} emails={emails} asking={asking}
                     refresh={refresh > 0 ? (site, opener) => ask(site.url, 'refresh', [site.url], opener) : null} />
         </>
       )}
       {view === 'mail' && (
-        <Mailing run={data.run.id} recipients={recipients} memory={memory} change={change}
+        <Mailing run={data.run.id} recipients={recipients} memory={memory} change={change} going={going}
                  website={(r) => { jump(memory, 'sites', r.sites, '', leaving(addressKey(r.address))); change(); }} />
       )}
     </>

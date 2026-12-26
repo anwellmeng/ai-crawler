@@ -11,7 +11,7 @@ from .. import eligibility, mail, planning, runstate
 from ..db import get_conn
 from ..ingest import ListPlan, PlannedSite
 from ..utils import page_key
-from . import blocks, notes, reviews, workspace
+from . import blocks, exports, notes, reviews, workspace
 from .jobs import Conflict, NotFound, iso, job_views, queue_pass, unknown_urls
 
 MAX_RUN_NAME = 120
@@ -82,7 +82,7 @@ def _running(header: dict) -> bool:
     return bool(header["job"]) and header["job"]["state"] not in ("done", "stopped", "failed")
 
 
-def results(store, user_id: UUID, run_id: UUID) -> dict:
+def results(store, user_id: UUID, run_id: UUID, export_key: str | None = None) -> dict:
     header = run(store, user_id, run_id)
     with store.as_user(user_id) as conn:
         ws, listed = _open(conn, run_id)
@@ -94,7 +94,8 @@ def results(store, user_id: UUID, run_id: UUID) -> dict:
                 workspace.store_domain_checks(conn, set(answers), {d: p for d, p in answers.items() if p})
             listed = blocks.entries(conn)  # again: what was blocked during the lookups counts
             unpaid = unknown_urls(conn, run_id)
-        found = workspace.evaluate_open(ws, entries=listed, history={}, answers=answers)
+            before = exports.history(conn, workspace.addresses(ws, entries=listed), export_key)
+        found = workspace.evaluate_open(ws, entries=listed, history=before, answers=answers)
         shown = _shown(found)  # before the bind below, which the screen doesn't show
         # What Retry and Refresh would do, found as prepare finds it. Nothing is saved.
         runstate.bind_results(ws.run_id, final=False)
@@ -144,7 +145,7 @@ def _shown(found: eligibility.Evaluation) -> dict:
     recipients = [{
         "address": p["address"], "type": p["type"], "publisher_possible": p["publisher_possible"],
         "sites": p["sites"], "excluded": bool(p["excluded"]), "selected_by_default": p["selected_by_default"],
-        "free_mail": p["free_mail"], "previously_exported": None} for p in found.recipients]
+        "free_mail": p["free_mail"], "previously_exported": p["previously_exported"]} for p in found.recipients]
     return {"websites": websites, "recipients": recipients,
             "counts": eligibility._counts(found.websites, found.recipients, where)}
 

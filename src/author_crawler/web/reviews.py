@@ -8,9 +8,7 @@ compared inside the transaction that starts the search.
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import io
 import json
 import re
 from dataclasses import asdict
@@ -22,7 +20,7 @@ from psycopg.types.json import Jsonb
 from .. import planning
 from ..export import WEBSITE_URL_HEADER, website_url_rows
 from ..ingest import ListError, ListPlan, PlannedSite, plan_from_collections
-from . import blocks, collecting, library, upload, workspace
+from . import blocks, collecting, library, sheets, upload, workspace
 from .jobs import Conflict, Jobs, NotFound, iso
 
 KEEP_DAYS = 30
@@ -156,11 +154,7 @@ def file_stem(name: str) -> str:
 
 
 def ingest_csv(plan: ListPlan, listed: frozenset[str]) -> str:
-    text = io.StringIO()
-    writer = csv.writer(text)
-    writer.writerow(WEBSITE_URL_HEADER)
-    writer.writerows(website_url_rows(plan, listed))
-    return text.getvalue()
+    return sheets.csv_text(WEBSITE_URL_HEADER, website_url_rows(plan, listed), listed)
 
 
 def listing(store, user_id: UUID) -> list[dict]:

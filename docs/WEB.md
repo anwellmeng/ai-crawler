@@ -23,11 +23,11 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
 | 4.0 The first pilot's leftovers removed | merged (#35) |
 | 4.1 Shared do-not-email list | merged (#36) |
-| 4.2 Results views, retry, refresh | this PR; never live without 4.3 |
-| 4.3 Exports | not started; approved plan and design in `docs/HANDOFF-web-stage-4.md` |
+| 4.2 Results views, retry, refresh | merged (#37); never live without 4.3 |
+| 4.3 Exports | this PR |
 | 5 Pilot and cutover | not started |
 
-Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
+Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money. Nothing from Stage 4 is live yet; see "Putting Stage 4 live" under Deploying.
 
 ## Decisions
 
@@ -62,9 +62,9 @@ Postgres, schema `app` (`web/migrations/0001_people_and_private.sql`). Privacy i
 
 `web/store.py` is the only way in: `Store(url).as_user(user_id)` is one connection and one transaction as that person. `web/migrate.py` applies the numbered files once each, under a lock, and refuses a changed file or a database newer than the code. Never edit an applied file; add the next one. A new table without protection fails `test_every_table_is_protected`.
 
-Ids are counted across people, so never show a raw one. Exports get their tables with 4.3.
+Ids are counted across people, so never show a raw one.
 
-Three tables are shared: any signed-in person reads all of them, and nobody can write them but through one checked function. `app.award_versions` (through `app.save_award`; a version is never changed or deleted) is the award library; `app.blocks` and `app.block_changes` (through `app.change_blocks`) are the do-not-email list and its history. Everything else, what a person collected included, is in private tables.
+Three tables are shared: any signed-in person reads all of them, and nobody can write them but through one checked function. `app.award_versions` (through `app.save_award`; a version is never changed or deleted) is the award library; `app.blocks` and `app.block_changes` (through `app.change_blocks`) are the do-not-email list and its history. Everything else, what a person collected and exported included, is in private tables. One more table is shared but readable by nobody: `app.export_digests` (see Exports).
 
 ```bash
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's connection, never given to the app
@@ -172,7 +172,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 
 - **It applies at once to everybody's results and files**: `results.results` and `reviews.websites_csv` evaluate with `blocks.entries(conn)`, the one way to read it. Results read it again after the mail lookups, so a block added meanwhile counts. A blocked person's website is still read; only sending is blocked. `workspace` and `eligibility.evaluate` refuse a missing list (`None`) instead of treating it as empty.
 - **A list that can't be read is an error**, never an empty list: with nobody signed in, row security would show no rows, so `entries()` raises `NobodySignedIn`, and a route fails rather than answer without it.
-- **Changes** go through `app.change_blocks(add, remove)`: it takes the protection lock `blocks.LOCK` (781204), which 4.3's exports take too, writes one history row for each of added and removed that changed something, with exactly those entries, and refuses more than 50,000 entries. Adding or removing again changes nothing and writes no history, so a double press is harmless.
+- **Changes** go through `app.change_blocks(add, remove)`: it takes the protection lock `blocks.LOCK` (781204), which an export's confirm takes too, writes one history row for each of added and removed that changed something, with exactly those entries, and refuses more than 50,000 entries. Adding or removing again changes nothing and writes no history, so a double press is harmless.
 - **What can't be blocked whole:** `FREE_MAIL_DOMAINS` and a short list of shared two-part endings such as `co.uk` (`blocks._SHARED_ENDINGS`; not the full public suffix list). Typed, they are a 422 with a sentence; in a file they are left out and named in the preview.
 - **Import** has two steps and keeps nothing between them, like an award file: the preview's `stamp` is a hash of the new entries; sent again with it, the file is read again and added only if it would add exactly that (else 409 with the new preview). Files go through `upload.py`'s size checks and its one-file-at-a-time lock.
 - **Hidden until opened:** without `?show=1` every address is masked by the service (`j•••@site.example`), the history too. The page asks for the full list only on **Show entries**, and forgets it on **Hide entries** and when Settings is left.
@@ -184,12 +184,25 @@ A page written by a script counts only if the browser sees at least 10 links on 
 `web/results.py`, `web/notes.py`, `jobs.queue_pass` and `Jobs.retry`/`refresh`; routes in `web/screens.py`; the page is `webui/src/views/Results.tsx`, `Websites.tsx`, `Mailing.tsx`, `ResultsAsk.tsx` and `results.ts`. A search's results come from one evaluation (`eligibility`, as on the desktop): its websites and its recipients, the addresses that passed every protection.
 
 - **Two views:** Websites (one row per site: status, every address with its state and page, contact pages, sources, the note, Checked) and Mailing list (one row per recipient, with a tick). **View emails** and **View website** jump to the other view and point at the related rows, also those the filters hide; **Back** puts the view, filters and highlights back. No jump changes a tick.
-- **Ticks** are the page's memory per search (`session.results`): they last across tabs and reloads while the page is open, an address that comes back keeps its tick and a new one takes `selected_by_default`. Nothing about them is sent before 4.3's export.
+- **Ticks** are the page's memory per search (`session.results`): they last across tabs and reloads while the page is open, an address that comes back keeps its tick and a new one takes `selected_by_default`. They are sent only to preview an export (all of them, also those the filters hide).
 - **Exclude / Include** (`POST /api/runs/{run}/exclusions`, at most 5,000 addresses) write `run_exclusions`: only the search's own recipients, lower case, one search only. Excluding unticks. Blocking from the Mailing list uses `/api/blocks` (an address, or `@domain` after asking; a free-mail domain is refused on the page and by the service).
 - **Notes in plain words:** `notes.plain` turns export's note into sentences for the page only (`blocked: <url>` is "<url> refused our server.", a dead domain says why, "could not be checked" is not called dead). The CSVs keep export's wording.
 - **Refused:** a website whose homepage turned our server away (`refused`, from its `blocked:` note) can be filtered, and `GET /api/runs/{run}/refused.csv` saves them as a list the desktop reads (`refused-<name>.csv`, the same columns and checks as a review's website list). A homepage refused during a refresh of a site that already has a result doesn't count.
 - **Retry and Refresh** of a finished search (`POST /api/runs/{run}/retry` and `/refresh`, `{urls: [...] | null}`, an `Idempotency-Key`) run `runstate.prepare` on the search inside the jobs' lock (`queue_pass`, with `_bound`, so an older stored result can't satisfy a refresh) and start a new job of the run. As on the desktop, Refresh also queues failed sites. A site whose last paid call is `unknown` is left out: only "ask again" queues it. Refused while the search is going; a press counts against the start limits with new searches (`reviews.check_starts`), also one that costs nothing. `actions` in the results gives the counts for the buttons, 0 while a job runs.
 - **Before either starts** the page asks with `POST /api/runs/{run}/pass-preview`, which writes nothing: `websites` to visit or send to Claude, with the cost estimate for those only, and `updated`, sites that only take a newer result already stored (free; such a press still starts a job, which ends at once).
+
+## Exports
+
+`web/exports.py`, `web/export_routes.py`, `web/sheets.py`, `migrations/0010_exports.sql`; the page is `webui/src/views/Export.tsx` and `exports.ts`. The rules are the desktop's (`eligibility.chosen`, `mailing_rows`, `report_rows`); the steps are made safe for three people and a database.
+
+- **Preview** (`POST /api/runs/{run}/export-preview`, the ticked addresses, at most 20,000): the totals, what is left out and why, and `again`, how many were exported before. It is stored (`app.export_previews`: the exact addresses, sorted, and the numbers) and used once. Mail domains come from the stored checks; nothing is looked up. Previews older than a day go at the next one.
+- **Confirm** (`POST /api/exports`, `{preview}`). First, outside any lock and transaction, the chosen addresses' mail domains whose answer is older than the preview are looked up again, 15 seconds at most; if some are left the reply is 202 `{checking: n}` and the page asks again. Then one transaction: the protection lock (781204, as `app.change_blocks`), the search's `app.runs` row `FOR UPDATE` (so no retry or refresh starts meanwhile; never the jobs' lock 781203 after it), and the list, exclusions, domains and earlier exports read again. If the sorted addresses or any number differ, nothing is written: the old preview points at a new one, and the reply is 409 with it. Otherwise the file's text, `app.exports`, `app.export_recipients` and the fingerprints are written together, so there is no half-finished state. The same confirm again answers with the export it made (200). A domain that doesn't answer counts as a problem, so its address drops out and the numbers change.
+- **Download** (`GET /api/exports/{id}/file`) reads the list again and compares `scrub(text)` with the text. If the list now covers anything in the file, the file is withdrawn for good (410), and a new preview is needed. Downloading records nothing. Texts are deleted 7 days after the export, when their owner next looks; Stage 5 adds a schedule. `GET /api/runs/{run}/exports` lists a search's exports.
+- **Previously exported:** a person's own earlier export shows its date (in their time zone); someone else's shows only "Previously exported", from `app.export_digests`, which holds an HMAC-SHA256 of each exported address (lower case) under `EXPORT_DIGEST_KEY` and nothing else. The app's role can't read that table; `app.known_digests` answers which of the given fingerprints exist, and the service asks only about its own search's addresses. Both start unticked and can be ticked again. **Without the key, exporting is refused** (409); the report and results still work. The key must never change, or the old warnings are lost.
+- **Refused while the search is going**, as on the desktop.
+- **The website report** (`GET /api/runs/{run}/report.csv`, `websites-<name>.csv`, export's columns) records nothing.
+- **Every web CSV goes through `sheets.csv_text`**: every cell scrubbed with the list, and a cell starting with `=`, `+`, `-`, `@`, a tab or a line break gets a leading `'` (a spreadsheet would run it), except the mailing list's email column, which HyperMail reads as it is. An address starting with `+`, `-` or `'` is moved to check by hand before evaluating (`workspace._rows`), so it is in no file.
+- Addresses, file texts and the key are never logged.
 
 ## Sharing awards
 
@@ -211,7 +224,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Starting:** the page sends back the review's `stamp`. If anything the person decides on has changed, nothing starts and they see the new numbers. A review gives one search, however often it is started. Choices that cost money are dropped, not stretched, when more websites fall under them.
 - **`starting`** in a job: its container hasn't reported yet. The page says "Starting…" and how long that takes, at every step.
 - **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
-- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. An address on the do-not-email list is `listed`. Views, ticks, retry and refresh: see Results above. Exporting comes with 4.3.
+- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. An address on the do-not-email list is `listed`. Views, ticks, retry and refresh: see Results above; saving files: see Exports.
 - **Do-not-email list:** in Settings. Its ticks are its own memory (`session.blocks`), never the award library's. Every change drops the remembered results, so Results shows the new state.
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 - **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
@@ -293,6 +306,15 @@ deploy/pilot.sh deploy      # the web service and its jobs; prints the service's
 deploy/pilot.sh check       # the isolation check, on Cloud Run
 deploy/pilot.sh teardown    # removes everything above
 ```
+
+### Putting Stage 4 live
+
+Needs a session on the owner's Mac (a cloud session has no Google Cloud or Neon access) and the owner's go-ahead for each step. Never 4.2 without 4.3.
+
+1. 4.0 and 4.1: rehearse migration 0009 on a Neon copy, apply it, build, deploy. The owner tries the list in Settings. After that, and after looking at what they hold, ask before deleting the old pilot's job, two secrets, database login and two tables.
+2. 4.2 and 4.3: `deploy/pilot.sh setup` makes the secret `web-export-digest-key` (random, never shown); rehearse 0010 on a Neon copy, apply it, build, deploy. The owner tries a made-up list from search to download, and imports one small made-up mailing list into HyperMail to see that it reads the columns.
+
+Before real contacts go in: Neon's history window set to 7 days (checked), and the owner's say-so. Made-up data on the test service (a search, the award "Lantern Book Award") is removed before real use, with a go-ahead. Left over: stopping a queued search that can't be prepared answers with an error for about 7 minutes.
 
 With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it. The names still say "pilot"; the pilot's own service, its admin token and its second database login are gone (26 December 2026).
 

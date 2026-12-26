@@ -45,7 +45,7 @@ class Name(BaseModel):
     name: str | None = Field(max_length=1_000)
 
 
-def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotency_key) -> None:
+def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotency_key, export_key=None) -> None:
     """person, known, job_errors and idempotency_key are api.create_app's own."""
 
     @app.post("/api/reviews", status_code=201)
@@ -107,7 +107,7 @@ def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotenc
     @app.get("/api/runs/{run_id}/results")
     def get_results(run_id: str, who: dict = Depends(person)):
         with job_errors(needs_jobs=False):
-            return results.results(store, who["id"], known(run_id))
+            return results.results(store, who["id"], known(run_id), export_key)
 
     @app.get("/api/runs/{run_id}/refused.csv")
     def refused_websites(run_id: str, who: dict = Depends(person)):

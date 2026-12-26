@@ -29,6 +29,10 @@ The do-not-email list (Settings): empty has nobody on it, results has 230 addres
 hostile a stranger's entry. Block gmail.com or co.uk, or type rubbish, for a 422; removing
 jane@sub.blocked.example leaves it covered by @sub.blocked.example. An imported file is really read; with
 "stale" in its name the first add gets 409, with "lost" it is added and the reply is 503.
+
+Exports (results): every new preview's first Save CSV is answered 202 (checking a mail domain); with
+"changed" the first one then gets 409 with new numbers. One earlier export downloads, one answers 410 when
+asked, one is already gone. /__mock/do/going and /__mock/do/ended start and end the search.
 """
 
 from __future__ import annotations
@@ -534,6 +538,15 @@ class State:
         self.lose = self.import_stale = False
         self.stale_done: set[str] = set()
         self.excluded: set[str] = set()
+        # Lower-case address to when it was in a file.
+        self.exported: dict[str, dict] = {"agent0@agency.example.org": {"date": None},
+                                          "author0@freemail.example": {"date": "2026-11-02"}}
+        self.previews: dict[str, dict] = {}
+        self.previews_made = 0
+        self.changed_export = name == "changed"
+        self.exports = [{"id": f"export-{kind}", "file_name": f"mailing-list-{kind}.csv", "written": n,
+                         "created_at": f"2026-12-{d}T09:00:00+00:00", "available": kind != "old"}
+                        for kind, n, d in (("first", 12, 24), ("blocked", 7, 23), ("old", 30, 10))] if name == "results" else []
         self.passes: dict[str, dict] = {}
         self.blocks = made_blocks(name)
         self.block_history = [{"change": "added", "entries": [b["entry"] for b in self.blocks], **by("Ann")}] if self.blocks else []
@@ -659,6 +672,7 @@ class State:
 
     def recipients(self, sites: list[dict]) -> list[dict]:
         entries = {b["entry"] for b in self.blocks}
+        before = self.exported
         found: dict[str, dict] = {}
         for site in sites:
             for a in site["addresses"]:
@@ -668,10 +682,51 @@ class State:
                 kept = found.setdefault(address, {
                     "address": address, "type": "rep" if a["type"] == "rep" else "author",
                     "publisher_possible": a["type"] == "rep", "sites": [], "excluded": address.lower() in self.excluded,
-                    "selected_by_default": address.lower() not in self.excluded,
-                    "free_mail": address.endswith("@freemail.example"), "previously_exported": None})
+                    "selected_by_default": address.lower() not in self.excluded and address.lower() not in before,
+                    "free_mail": address.endswith("@freemail.example"), "previously_exported": before.get(address.lower())})
                 kept["sites"].append(site["url"])
         return list(found.values())
+
+    def preview_export(self, selection: list[str]) -> dict:
+        wanted = {a.lower() for a in selection}
+        people = self.recipients(self.sites())
+        chosen = [r for r in people if r["address"].lower() in wanted and not r["excluded"]]
+        keys = [r["address"].lower() for r in chosen]
+        left = {"excluded": 0, "exported_before": 0, "unticked": 0}
+        for r in people:
+            if r["address"].lower() not in keys:
+                left["excluded" if r["excluded"] else "exported_before" if r["previously_exported"] else "unticked"] += 1
+        self.previews_made += 1
+        preview = {"id": f"preview-{self.previews_made}", "file_name": "mailing-list-Last autumn.csv", "total": len(chosen),
+                   "authors": sum(r["type"] == "author" for r in chosen), "reps": sum(r["type"] == "rep" for r in chosen),
+                   "publisher_possible": sum(r["publisher_possible"] for r in chosen),
+                   "again": sum(bool(r["previously_exported"]) for r in chosen), "not_included": left,
+                   "blocked": {"listed": 3, "dead": 0, "unverified": 2, "repeat": 0}}
+        self.previews[preview["id"]] = {"view": preview, "selection": selection, "addresses": keys}
+        return preview
+
+    def confirm_export(self, pid: str) -> tuple[int, dict]:
+        item = self.previews.get(pid)
+        if not item:
+            return 404, {"detail": "not found"}
+        if "export" in item:
+            return 200, item["export"]
+        if not item.get("checked"):
+            item["checked"] = True
+            return 202, {"checking": 1}
+        if self.changed_export:
+            self.changed_export = False
+            newer = self.preview_export(item["selection"])
+            newer.update(total=max(0, newer["total"] - 1), authors=max(0, newer["authors"] - 1))
+            self.previews[newer["id"]]["checked"] = True
+            return 409, {"detail": "Something changed since the preview. Check the new numbers.", "preview": newer}
+        view = {"id": f"export-{pid}", "file_name": item["view"]["file_name"], "written": item["view"]["total"],
+                "created_at": NOW, "available": True}
+        item["export"] = view
+        self.exports.insert(0, view)
+        for address in item["addresses"]:
+            self.exported[address] = {"date": "2026-12-25"}
+        return 201, view
 
     def queued(self, action: str, urls: list[str] | None) -> list[dict]:
         return [w for w in self.sites() if (urls is None or w["url"] in urls)
@@ -729,6 +784,10 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.remove(aid, by("Ann"))
             elif what == "change":
                 STATE.save(dict(next(a for a in STATE.awards if a["id"] == aid)), "edited", by("Ann"))
+            elif what in ("going", "ended"):
+                STATE.runs[0].update(state="running" if what == "going" else "finished")
+                STATE.jobs = [job(1, run_id=STATE.runs[0]["id"])] if what == "going" else []
+                STATE.runs[0]["job"] = STATE.jobs[0] if STATE.jobs else None
             elif what == "lose":
                 STATE.lose = True
             return self.reply(204)
@@ -993,6 +1052,30 @@ class Handler(BaseHTTPRequestHandler):
                 changed = wanted - s.excluded if sent["excluded"] else wanted & s.excluded
                 s.excluded = s.excluded | changed if sent["excluded"] else s.excluded - changed
                 return self.reply(200, {"changed": len(changed)})
+            case "POST", ["runs", rid, "export-preview"]:
+                return self.reply(200, s.preview_export(sent["selection"]))
+            case "POST", ["exports"]:
+                status, body = s.confirm_export(sent.get("preview", ""))
+                return self.reply(status, body)
+            case "GET", ["exports", fid, "file"]:
+                found = next((e for e in s.exports if e["id"] == fid), None)
+                if not found:
+                    return self.refuse(404, "not found")
+                if not found["available"] or fid == "export-blocked":
+                    found["available"] = False
+                    return self.refuse(410, "An address in this file is now on the do-not-email list, so the file was "
+                                            "withdrawn. Preview the mailing list again.")
+                return self.reply(200, b"email,type\r\njane@author-00000.example.com,author\r\n", "text/csv; charset=utf-8",
+                                  {"Content-Disposition": f'attachment; filename="{found["file_name"]}"'})
+            case "GET", ["runs", rid, "exports"]:
+                return self.reply(200, {"exports": s.exports})
+            case "GET", ["runs", rid, "report.csv"]:
+                found = next((r for r in s.runs if r["id"] == rid), None)
+                if found and found["state"] == "running":
+                    return self.refuse(409, "This search is still going. Export when it ends.")
+                rows = "".join(f"{w['url']},{w['status']}\r\n" for w in s.sites())
+                return self.reply(200, f"url,status\r\n{rows}".encode(), "text/csv; charset=utf-8",
+                                  {"Content-Disposition": 'attachment; filename="websites-Last autumn.csv"'})
             case "POST", ["runs", rid, "pass-preview"]:
                 n = len(s.queued(sent["action"], sent["urls"]))
                 few = s.name == "nokey"

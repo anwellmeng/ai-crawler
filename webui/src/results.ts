@@ -1,6 +1,6 @@
 // What Results remembers and does: two views of one search, ticks, jumps between
 // the views, and the actions on addresses and websites. No React here.
-import { api, ApiError, newKey, type Address, type PassAction, type PassPreview, type Recipient, type Results, type Website } from './api';
+import { api, ApiError, newKey, type Address, type Download, type ExportPreview, type PassAction, type PassPreview, type Recipient, type Results, type Website } from './api';
 import type { Session } from './context';
 import { go } from './router';
 import { ended, money, number, plural, statusWords } from './words';
@@ -41,6 +41,24 @@ export interface ResultsMemory {
   said?: { bad: boolean; text: string };
   /** The last retry or refresh sent, so a lost reply is asked for with the same key. */
   passKey?: { body: string; key: string };
+  /** The export being previewed or saved. */
+  export?: Exporting;
+}
+
+export interface Exporting {
+  /** The ticked addresses it was asked for. */
+  selection: string[];
+  preview?: ExportPreview;
+  /** A request, or the wait for the next one, is under way. */
+  busy: boolean;
+  /** The confirm has been sent and not answered. */
+  sent: boolean;
+  /** The ticks changed while the confirm was out: don't ask again. */
+  stale?: boolean;
+  changed?: boolean;
+  /** Mail domains still being checked. */
+  checking?: number;
+  error?: string;
 }
 
 export const newResultsMemory = (): ResultsMemory => ({
@@ -100,6 +118,7 @@ export const mailMatches = (filters: MailFilters, ticks: Map<string, boolean>) =
   if (filters.warning === 'publisher' && !r.publisher_possible) return false;
   if (filters.warning === 'free' && !r.free_mail) return false;
   if (filters.warning === 'excluded' && !r.excluded) return false;
+  if (filters.warning === 'exported' && !r.previously_exported) return false;
   const sought = filters.query.trim().toLowerCase();
   return !sought || [r.address, ...r.sites].join('\n').toLowerCase().includes(sought);
 };
@@ -191,7 +210,7 @@ export function forgetResults(session: Session): void {
 }
 
 /** A blocked address is gone from every search: if it comes back, it takes its default. */
-function forgetTicks(session: Session, entries: string[]): void {
+export function forgetTicks(session: Session, entries: string[]): void {
   for (const memory of session.results.values()) {
     for (const key of [...memory.ticks.keys()]) {
       const domain = `@${domainOf(key)}`;
@@ -221,7 +240,7 @@ async function act(session: Session, run: string, memory: ResultsMemory,
 }
 
 /** Fetch the results again, and stay where the page is. */
-function refetch(memory: ResultsMemory): void {
+export function refetch(memory: ResultsMemory): void {
   memory.keepScroll = window.scrollY;
   memory.round += 1;
 }
@@ -351,7 +370,11 @@ export async function startPass(session: Session, run: string, memory: ResultsMe
 }
 
 export async function saveRefused(run: string): Promise<void> {
-  const { blob, name } = await api.refusedFile(run);
+  saveFile(await api.refusedFile(run));
+}
+
+/** Hand a fetched file to the browser to save. */
+export function saveFile({ blob, name }: Download): void {
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
   link.download = name;

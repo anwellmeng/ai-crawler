@@ -290,7 +290,8 @@ export interface Recipient {
   excluded: boolean;
   selected_by_default: boolean;
   free_mail: boolean;
-  previously_exported: null;
+  /** In a file before; no date when it wasn't one of yours. */
+  previously_exported: { date: string | null } | null;
 }
 export interface Results {
   run: Run;
@@ -310,6 +311,28 @@ export interface PassPreview {
   estimate: { per_site: number | null; low: number | null; high: number | null; low_each: number | null; high_each: number | null };
 }
 export interface Download { blob: Blob; name: string }
+
+/** What saving the mailing list would write. */
+export interface ExportPreview {
+  id: string;
+  file_name: string;
+  total: number;
+  authors: number;
+  reps: number;
+  publisher_possible: number;
+  /** How many of them were exported before. */
+  again: number;
+  not_included: { excluded: number; exported_before: number; unticked: number };
+  blocked: { listed?: number; dead?: number; unverified?: number; repeat?: number };
+}
+/** A mailing list that was made; `available` while its file can still be downloaded. */
+export interface ExportFile {
+  id: string;
+  file_name: string;
+  written: number;
+  created_at: string;
+  available: boolean;
+}
 
 export interface StartBody { seen: string; refresh: 'none' | 'all' | string[]; ask_again: boolean | null }
 
@@ -464,6 +487,16 @@ export const api = {
     request<SearchJob>('POST', `/api/runs/${id(run)}/${action}`, { json: { urls }, headers: keyed(key), timeout: UPLOAD_TIMEOUT_MS }),
   refusedFile: (run: string) =>
     request<Download>('GET', `/api/runs/${id(run)}/refused.csv`, { file: true, timeout: UPLOAD_TIMEOUT_MS }),
+  previewExport: (run: string, selection: string[]) =>
+    request<ExportPreview>('POST', `/api/runs/${id(run)}/export-preview`, { json: { selection }, timeout: UPLOAD_TIMEOUT_MS }),
+  /** `checking`: mail domains are still being looked up; ask again with the same preview. */
+  confirmExport: (preview: string) =>
+    request<ExportFile | { checking: number }>('POST', '/api/exports', { json: { preview }, timeout: UPLOAD_TIMEOUT_MS }),
+  exportFile: (file: string) =>
+    request<Download>('GET', `/api/exports/${id(file)}/file`, { file: true, timeout: UPLOAD_TIMEOUT_MS }),
+  exports: (run: string) => request<{ exports: ExportFile[] }>('GET', `/api/runs/${id(run)}/exports`),
+  reportFile: (run: string) =>
+    request<Download>('GET', `/api/runs/${id(run)}/report.csv`, { file: true, timeout: UPLOAD_TIMEOUT_MS }),
   jobs: () => request<{ jobs: Job[] }>('GET', '/api/jobs?active=1'),
   stop: (job: string) => request<Job>('POST', `/api/jobs/${id(job)}/stop`),
   resume: (run: string, key: string) => request<SearchJob>('POST', `/api/runs/${id(run)}/resume`, { headers: keyed(key) }),

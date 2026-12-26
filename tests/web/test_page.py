@@ -53,13 +53,16 @@ class PageBase(ScreensBase):
                 raise unittest.SkipTest(f"{cls.engine} isn't installed or doesn't open here") from None
         cls.addClassCleanup(cls.browser.close)
 
+    export_key = None
+
     def setUp(self):
         super().setUp()
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.address = f"http://127.0.0.1:{port}"
-        app = api.create_app(store=self.store, google=None, keys=None, cookie_secret=SECRET, base_url=self.address, jobs=self.jobs)
+        app = api.create_app(store=self.store, google=None, keys=None, cookie_secret=SECRET, base_url=self.address, jobs=self.jobs,
+                             export_key=self.export_key)
         server = uvicorn.Server(uvicorn.Config(under_its_real_name(app), host="127.0.0.1", port=port, log_level="critical", access_log=False))
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
