@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { api } from '../api';
+import { api, type SearchJob } from '../api';
 import { useJobs, useLoad, useRestoreScroll, useSession } from '../context';
 import { Bar, Confirm, Heading, Problem, Tag } from '../ui';
 import { costSoFar, describeJob, ended, money, plural, runName, stepOf, STEPS } from '../words';
@@ -10,7 +10,7 @@ export function Run({ id }: { id: string }) {
   const loaded = useLoad(`run:${id}`, () => api.run(id), state.version);
   const [asking, setAsking] = useState(false);
   const run = loaded.data;
-  const live = state.jobs.find((j) => j.run_id === id);
+  const live = state.jobs.find((j): j is SearchJob => j.kind !== 'collect' && j.run_id === id);
   const job = live && (!run?.job || live.created_at >= run.job.created_at) ? live : run?.job ?? live;
   useRestoreScroll(!!run);
 

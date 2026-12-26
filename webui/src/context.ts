@@ -2,6 +2,7 @@
 // and it is thrown away when the person signs out.
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { ApiError, type Me, type Review } from './api';
+import { newAwardsMemory, type AwardsMemory } from './awards';
 import { JobStore } from './jobs';
 import type { Choices } from './review';
 
@@ -21,6 +22,20 @@ export class Session {
   /** Reviews being started right now; checked at once, so a double click does nothing. */
   starting = new Set<string>();
   settingsDraft: { reuse?: string; zone?: string } = {};
+  awards: AwardsMemory = newAwardsMemory();
+  /** Goes up when something remembered changes after a reply, so that whichever
+   * page is showing draws it, also one opened since the request was made. */
+  private revision = 0;
+  private watchers = new Set<() => void>();
+  subscribe = (watcher: () => void) => {
+    this.watchers.add(watcher);
+    return () => { this.watchers.delete(watcher); };
+  };
+  getRevision = () => this.revision;
+  changed = () => {
+    this.revision += 1;
+    this.watchers.forEach((watcher) => watcher());
+  };
   constructor(readonly me: Me, readonly signOut: () => void) {}
 }
 
@@ -30,6 +45,12 @@ export function useSession(): Session {
   const session = useContext(SessionContext);
   if (!session) throw new Error('no session');
   return session;
+}
+
+/** Redraw when `session.changed()` is called. */
+export function useMemoryChanges(): number {
+  const session = useSession();
+  return useSyncExternalStore(session.subscribe, session.getRevision);
 }
 
 export function useJobs() {

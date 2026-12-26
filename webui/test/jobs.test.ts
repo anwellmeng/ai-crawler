@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { Job } from '../src/api';
+import type { SearchJob } from '../src/api';
 import { delayAfter, JobStore, mergeJobs } from '../src/jobs';
 import { job, run, service } from './fixtures';
 
@@ -142,7 +142,7 @@ it('resumes once when the reply is lost and it is pressed again', async () => {
 
 it('can resume again after a lost reply whose search has since stopped too', async () => {
   const second = job({ id: 'j2', created_at: '2026-12-25T11:00:00Z' });
-  let now: Job = ended;
+  let now: SearchJob = ended;
   const s = service({
     [LIST]: () => ({ body: { jobs: [now] } }), 'GET /api/runs/run1': () => ({ body: run({ job: now }) }),
     [RESUME]: (_, n) => {

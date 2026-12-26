@@ -17,8 +17,9 @@ Three approved people open a URL, start a collection or a contact search and can
 | 2.1 Jobs, slots, claims, leases, watchdog | merged (#27) |
 | 2.2 Worker phases, paid-call records | merged (#28), live on the test service; one search of 10 made-up sites ran there on 25 December 2026 |
 | 2.3 React shell, upload, review, progress, results | merged (#29), live on the test service |
-| 3.1 Shared award library and collecting, the service's half | this PR; not deployed before 3.2, the page doesn't know these jobs yet |
-| 3.2 Award library tab · 3.3 Adding an award · 3.4 Import, share, history | next |
+| 3.1 Shared award library and collecting, the service's half | merged (#30); goes live together with 3.2 |
+| 3.2 Award library tab | this PR |
+| 3.3 Adding an award · 3.4 Import, share, history | next |
 | 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -138,13 +139,14 @@ One visit to about three pages of each built-in award from Google Cloud, 25 Dece
 
 ## The page
 
-`webui/`: React and TypeScript, built by Vite into `src/author_crawler/web/static/app/` (not in git; `deploy/web.Dockerfile` builds it). Without it the service shows the plain page in `web/static/`. Its routes are in `web/screens.py`. The words for each state are in `webui/src/words.ts`, the choices before a search in `review.ts`, polling in `jobs.ts`.
+`webui/`: React and TypeScript, built by Vite into `src/author_crawler/web/static/app/` (not in git; `deploy/web.Dockerfile` builds it). Without it the service shows the plain page in `web/static/`. Its routes are in `web/screens.py`. The words for each state are in `webui/src/words.ts`, the choices before a search in `review.ts` and before a collection in `awards.ts`, starting one in `start.ts`, polling in `jobs.ts`.
 
 - **Lists:** an upload is read by `ingest.read_list`, kept as a review (`migrations/0005_reviews.sql`) and thrown away. `web/upload.py` bounds what a file can cost: 5 MB, 5,000 websites, and limits on what a workbook unpacks to. 20 unstarted lists, 10 starts an hour and 30 a day; lists go after 30 days.
 - **Starting:** the page sends back the review's `stamp`. If anything the person decides on has changed, nothing starts and they see the new numbers. A review gives one search, however often it is started. Choices that cost money are dropped, not stretched, when more websites fall under them.
 - **`starting`** in a job: its container hasn't reported yet. The page says "Starting…" and how long that takes, at every step.
 - **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
-- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4, the Award library in stage 3.
+- **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4.
+- **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 
 ```bash
 cd webui && npm ci --ignore-scripts

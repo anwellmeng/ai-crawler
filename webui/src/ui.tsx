@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
-import { useSession } from './context';
+import { useMemoryChanges, useSession } from './context';
 import type { ApiError } from './api';
 
 export function Heading({ children, note }: { children: ReactNode; note?: ReactNode }) {
@@ -57,5 +57,25 @@ export function Confirm({ question, yes, no = 'Cancel', onYes, onNo }: {
         <button type="button" className="primary" onClick={onYes}>{yes}</button>
       </div>
     </div>
+  );
+}
+
+/** A group that opens and closes, and stays as the person left it. */
+export function Group({ id, initial, summary, children }: {
+  id: string; initial: boolean; summary: ReactNode; children: ReactNode;
+}) {
+  const session = useSession();
+  useMemoryChanges();
+  const open = session.awards.groups.get(id) ?? initial;
+  return (
+    <details className="box group" open={open} onToggle={(event) => {
+      const next = event.currentTarget.open;
+      if (next === open) return;
+      session.awards.groups.set(id, next);
+      session.changed();
+    }}>
+      <summary>{summary}</summary>
+      {children}
+    </details>
   );
 }
