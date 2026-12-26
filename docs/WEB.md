@@ -16,8 +16,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 1.3 Workspace and parity | merged (#26) |
 | 2.1 Jobs, slots, claims, leases, watchdog | merged (#27) |
 | 2.2 Worker phases, paid-call records | merged (#28), live on the test service; one search of 10 made-up sites ran there on 25 December 2026 |
-| 2.3 React shell, upload, review, progress, results | this PR |
-| 2 Working slice · 3 Awards · 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
+| 2.3 React shell, upload, review, progress, results | merged (#29), live on the test service |
+| 3.1 Shared award library and collecting, the service's half | this PR; not deployed before 3.2, the page doesn't know these jobs yet |
+| 3.2 Award library tab · 3.3 Adding an award · 3.4 Import, share, history | next |
+| 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
 
@@ -54,7 +56,9 @@ Postgres, schema `app` (`web/migrations/0001_people_and_private.sql`). Privacy i
 
 `web/store.py` is the only way in: `Store(url).as_user(user_id)` is one connection and one transaction as that person. `web/migrate.py` applies the numbered files once each, under a lock, and refuses a changed file or a database newer than the code. Never edit an applied file; add the next one. A new table without protection fails `test_every_table_is_protected`.
 
-Ids are counted across people, so never show a raw one. Awards, blocks, jobs and exports get their tables with their stages.
+Ids are counted across people, so never show a raw one. Blocks and exports get their tables with stage 4.
+
+`app.award_versions` is the one table everyone shares: any signed-in person reads all of it, nobody can write it but through `app.save_award`, and a version is never changed or deleted. What a person collected is in private tables like everything else.
 
 ```bash
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate     # the owner's connection, never given to the app
@@ -75,7 +79,7 @@ For Stage 2: two jobs must not work on the same site at once (the claims see to 
 
 ## Jobs
 
-A job is one search over one run; an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks.
+A job is one search over one run, or one collection of award editions (below); an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks.
 
 - **Every job transaction takes one lock first** (advisory lock 781203), so the rules hold with several web instances. Anything that changes a `users` row takes it before that row (`web/people.py`), or the two can deadlock.
 - **Two places** for everyone together, oldest ready job first. `app.job_queue` holds what must be compared between people. Like `sessions` it isn't forced and has no grants: the service reaches it only through narrow functions, and a person learns only their position.
@@ -107,6 +111,30 @@ All calls are `POST /internal/work/{attempt}/…` (`web/internal.py`), with the 
 A new search that includes such a site asks first (`ask_again`, below).
 
 First live search, 10 made-up sites: 199 seconds, of which 103 and 65 were spent waiting for the two containers to start and 26 working; $0.004 of Claude. The attempt's token is readable in the project's activity log, and is refused once the attempt has ended.
+
+## The award library and collecting
+
+`web/library.py` (what is shared), `web/collecting.py` (a person's collections and the rules of a collect job), `web/collect_worker.py` (the container), `web/award_routes.py`, `migrations/0006_awards.sql`.
+
+- **The rules are the desktop's.** The shared definitions go into a throwaway folder (`awards.using`, like `db.using`), the person's collections into a throwaway database (`workspace.open_collections`), and `awards`, `collect`, `sharing` and `ingest.plan_from_collections` run on them. `tests/unit/test_web_collect.py` collects random awards both ways and compares.
+- **Sharing:** the six built-in awards are in the image; the table holds what people add or change. Saving names the version it was made from, so nobody overwrites a change they haven't seen (409 with the award as it is now). A definition with private text in it isn't saved.
+- **A collect job** keeps the definitions it started with. One row of `app.collections` per edition holds the progress, so a container that dies costs only the edition it was reading. After three containers on one edition, that edition fails and the rest goes on. No Claude key is needed. It shares the two places with searches.
+- **The container** is the crawl image, and as little trusted. For an edition it was given and has begun, it may report pairs of (author's website, page it was on). The service keeps those whose page is on the award's site and whose website isn't, and decides the state itself.
+
+| Call | Does |
+|---|---|
+| `editions` | The editions still waiting, each with its recipe and start pages. |
+| `begin` | Says which one is being read; counts the try. |
+| `collected` | What was found, once per edition. |
+
+- **Limits:** 20 awards and 500 editions a job, 20 starts an hour, 4 pages at a time, 3,000 pages, an hour and 20,000 links an edition, 2 GB a container. Past a limit every further page fails, so the edition ends as `partial` with what it found.
+- **Refusals:** a bot wall or a 401, 403, 429 or 503 counts as a page that refused us, and the edition says so.
+- **A review** made from collections is a review like any other, plus `source`: its awards and editions. Changing the reuse age keeps it.
+- Raw ids of `app.collections` never leave the service.
+
+One visit to about three pages of each built-in award from Google Cloud, 25 December 2026: five opened (The BookFest, IBPA, Mom's Choice, NAIWE, Page Turner), National Indie Excellence showed a robot check. For that one: collect in the desktop app, save the website list, upload it.
+
+`/fake/award/` is a made-up award on the test service. Its author links lead to the made-up author sites only if `FAKE_AUTHORS_URL` in `deploy/pilot.env` is another address of the same service.
 
 ## The page
 
@@ -187,6 +215,8 @@ To settle in Stage 2: the attempt token is readable in the job's settings by peo
 # Tests that need Postgres are skipped without TEST_DATABASE_URL
 docker run -d --rm --name crawler-test-pg -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:18
 pip install -e ".[dev,web]"
+# Thousands of short connections: with several of these at once macOS runs out of ports and
+# "server closed the connection unexpectedly" appears. Run fewer, or wait half a minute.
 TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m pytest tests -q -rs
 ```
 

@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 _COLUMNS = ["url", "status", "author_emails", "rep_emails", "check_emails", "contact_links", "note",
             "source_award", "source_url"]
 _STATUSES = ["ok", "form only", "check by hand", "nothing found", "repeat", "do not email"]
+WEBSITE_URL_HEADER = ["author_website_url", "source_url", "source_award"]
 _MAIL_COLUMNS = ["email", "type", "publisher_possible", "website", "award", "award_page", "exported_before"]
 
 
@@ -153,6 +154,17 @@ def _remove_listed(row, entries: set[str]) -> tuple[dict, list[str]]:
                 kept.append(item)
         row[column] = "; ".join(kept)
     return row, list(dict.fromkeys(listed))
+
+
+def website_url_rows(plan, entries: set[str]) -> list[list[str]]:
+    """A previewed list as an ingest CSV: the cells of WEBSITE_URL_HEADER, one row per
+    site and page it came from, listed addresses taken out. plan: ingest.ListPlan."""
+    cells = []
+    for planned in plan.sites:
+        pairs = [(src, award) for src, award in planned.sources if src] or [("", "")]
+        for src, award in pairs:
+            cells.append([scrub(c, entries) for c in (planned.url, src, award)])
+    return cells
 
 
 def removed_note(count: int) -> str:

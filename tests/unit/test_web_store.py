@@ -25,6 +25,7 @@ REFUSED = (psycopg.errors.InsufficientPrivilege, psycopg.errors.ForeignKeyViolat
 
 
 UNREADABLE = ("sessions", "job_queue")      # nothing granted: reached only through narrow functions
+SHARED = ("award_versions",)               # everyone who is signed in reads the same rows; test_web_collect.py
 
 
 @unittest.skipUnless(URL, "TEST_DATABASE_URL is not set")
@@ -133,6 +134,8 @@ class TestPrivacy(Base):
     def test_nobody_sees_anothers_rows_in_any_table(self):
         with self.store.as_user(self.b) as conn:
             for table in self.readable():
+                if table in SHARED:
+                    continue
                 column = "id" if table == "users" else "owner_id"
                 with self.subTest(table):
                     self.assertEqual(conn.execute(f"SELECT count(*) AS n FROM app.{table} WHERE {column} <> %s", (self.b,)).fetchone()["n"], 0)

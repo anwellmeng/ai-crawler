@@ -444,6 +444,43 @@ def _scratch() -> Iterator[None]:
         yield
 
 
+@contextmanager
+def open_collections(conn, *, awards: list[str] | None = None, ids: list[int] | None = None,
+                     pairs: bool = False) -> Iterator[None]:
+    """The person's collections as the desktop's database holds them, for
+    awards.history, attempts and review_ids and ingest.plan_from_collections.
+    awards, ids: only these. pairs: with the sites found, needed for a plan.
+
+    Waiting editions aren't in it, nor stopped ones that never started: the
+    desktop has no row for those, so they aren't an attempt at the edition."""
+    rows = conn.execute(
+        "SELECT id, award_id, edition_key, job, started_at, finished_at, state, sample, sites, error "
+        "FROM app.collections WHERE state != 'waiting' AND NOT (state = 'stopped' AND started_at IS NULL) "
+        "AND (%s::text[] IS NULL OR award_id = ANY(%s::text[])) "
+        "AND (%s::bigint[] IS NULL OR id = ANY(%s::bigint[])) ORDER BY id",
+        (awards, awards, ids, ids)).fetchall()
+    found = conn.execute(
+        "SELECT collection_id, url, source_url, position FROM app.collection_sites "
+        "WHERE collection_id = ANY(%s::bigint[]) ORDER BY collection_id, position",
+        ([r["id"] for r in rows],)).fetchall() if pairs else []
+
+    def when(moment: datetime | None) -> str | None:  # as collect._now writes it
+        return None if moment is None else moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    with _scratch():
+        with db.get_conn() as local:
+            local.executemany(
+                "INSERT INTO collections (id, award_id, edition_key, job, started_at, finished_at, state, sample, "
+                "sites, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [(r["id"], r["award_id"], r["edition_key"], str(r["job"]), when(r["started_at"]),
+                  when(r["finished_at"]), r["state"], int(r["sample"]), r["sites"], r["error"]) for r in rows])
+            local.executemany(
+                "INSERT OR IGNORE INTO collection_sites (collection_id, url, source_url, position) "
+                "VALUES (?, ?, ?, ?)",
+                [(s["collection_id"], s["url"], s["source_url"], s["position"]) for s in found])
+        yield
+
+
 def estimate(conn, review: planning.Review, refresh) -> dict:
     """planning.estimate from the person's own latest analyses."""
     rows = conn.execute(

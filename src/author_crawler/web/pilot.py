@@ -3,8 +3,9 @@
 This is the throwaway pilot version, for trying the worker on Cloud Run with a
 handful of attempts. Stages 1 and 2 (docs/WEB.md) replace its storage and add
 sign-in; the /internal contract with the worker stays. It also serves made-up
-author websites under /fake/, so load tests need no real ones. It must not
-import the crawler: its image has no browser.
+author websites under /fake/, and a made-up book award under /fake/award/, so
+load tests need no real ones. It must not import the crawler: its image has no
+browser.
 
     DATABASE_URL=... PILOT_ADMIN_TOKEN=... uvicorn --factory author_crawler.web.pilot:from_env
 """
@@ -18,6 +19,7 @@ import os
 import secrets
 import uuid
 from contextlib import contextmanager
+from html import escape
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -360,8 +362,68 @@ async def _site(n: int, title: str, body: str) -> HTMLResponse:
 <title>{title} | Writer {n}, author</title><link rel="stylesheet" href="{base}/style.css"></head>
 <body><nav><a href="{base}/">Home</a> <a href="{base}/contact">Contact</a></nav>
 <main><h1>{title}</h1>{body}</main>
-<footer>All names and addresses on this site are made up.</footer>
+<footer>Writer {n} &middot; Books and readings</footer>
 <script src="{base}/app.js"></script></body></html>""")
+
+
+# ── A fake award site ─────────────────────────────────────────────────────────
+# For trying a collection. 2024: two list pages of four books, all complete.
+# 2023: one book's page is missing (partial). 2022: no author links (failed).
+# Registered before /{n}/, which would otherwise take "award" for a number.
+
+_BOOKS = {2024: (tuple(range(1, 5)), tuple(range(5, 9))), 2023: ((11, 12, 13, 14),), 2022: ((21, 22, 23),)}
+_MISSING_BOOK = 13
+_NO_LINK_YEAR = 2022
+
+
+def _award_page(title: str, body: str, status: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title} | Lantern Book Award</title>
+</head><body><nav><a href="/fake/award/">Winners</a></nav><main><h1>{title}</h1>{body}</main>
+<footer>The Lantern Book Award reads independent books every year.</footer></body></html>""", status)
+
+
+def _author_link(number: int) -> str:
+    """FAKE_AUTHORS_URL: another address of this service, so the links leave the award's site."""
+    base = os.environ.get("FAKE_AUTHORS_URL", "").strip().rstrip("/")
+    return f"{base}/fake/{number}/" if base else f"https://writer{number}.example/"
+
+
+@_fake.get("/award/")
+def award_home():
+    links = "".join(f'<li><a href="/fake/award/{year}/">Winners of {year}</a></li>' for year in _BOOKS)
+    return _award_page("Winners by year", f"<ul>{links}</ul>")
+
+
+def _award_list(year: int, page: int) -> HTMLResponse:
+    pages = _BOOKS.get(year, ())
+    if not 1 <= page <= len(pages):
+        return _award_page("Not found", "<p>There is no such page.</p>", 404)
+    books = "".join(f'<li><a class="book" href="/fake/award/book/{b}/">Book number {b}</a></li>'
+                    for b in pages[page - 1])
+    more = (f'<a class="next" href="/fake/award/{year}/page/{page + 1}/">Next page</a>'
+            if page < len(pages) else "")
+    return _award_page(f"Winners of {year}", f"<p>This year's winning books.</p><ul>{books}</ul>{more}")
+
+
+@_fake.get("/award/{year}/")
+def award_year(year: int = Path(ge=0, le=9999)):
+    return _award_list(year, 1)
+
+
+@_fake.get("/award/{year}/page/{page}/")
+def award_year_page(year: int = Path(ge=0, le=9999), page: int = Path(ge=1, le=99)):
+    return _award_list(year, page)
+
+
+@_fake.get("/award/book/{number}/")
+def award_book(number: int = Path(ge=0, le=999)):
+    year = next((y for y, pages in _BOOKS.items() if any(number in p for p in pages)), None)
+    if year is None or number == _MISSING_BOOK:
+        return _award_page("Not found", "<p>There is no such book.</p>", 404)
+    link = "" if year == _NO_LINK_YEAR else f'<p><a href="{escape(_author_link(number))}">Author Website</a></p>'
+    return _award_page(f"Book number {number}",
+                       f"<p>A winner of {year}: a patient novel about a garden, a kitchen and two sisters.</p>{link}")
 
 
 @_fake.get("/{n}/")

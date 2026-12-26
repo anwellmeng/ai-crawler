@@ -26,6 +26,7 @@ from . import awards, collect, db, discovering, sharing, eligibility, history, k
 from .app import install_browser
 from .awake import keep_awake
 from .diagnostics import DETAILS_LENGTH, redact
+from .export import WEBSITE_URL_HEADER, website_url_rows
 from .ingest import ListError, plan_from_collections, read_list
 from . import config
 from .config import FREE_MAIL_DOMAINS, OUTPUTS_DIR
@@ -1205,12 +1206,8 @@ class Api:
             dest = dest.with_name(dest.name + ".csv")
         if dest.parent.resolve() == (OUTPUTS_DIR / "runs").resolve():
             raise _Refused("Choose a folder outside the app's own data.")
-        cells = []
-        for planned in plan.sites:
-            pairs = [(src, award) for src, award in planned.sources if src] or [("", "")]
-            for src, award in pairs:
-                cells.append([scrub(c, entries) for c in (planned.url, src, award)])
-        self._write_recorded(0, dest, ["author_website_url", "source_url", "source_award"], cells, None)
+        cells = website_url_rows(plan, entries)
+        self._write_recorded(0, dest, WEBSITE_URL_HEADER, cells, None)
         return {"saved": True, "path": str(dest), "written": len(cells)}
 
     @staticmethod

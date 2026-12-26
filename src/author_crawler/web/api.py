@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
-from . import auth, internal, screens, upload
+from . import auth, award_routes, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -413,6 +413,8 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
 
     screens.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
                      idempotency_key=idempotency_key)
+    award_routes.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
+                          idempotency_key=idempotency_key)
 
     # ── The page ──────────────────────────────────────────────────────────────
 

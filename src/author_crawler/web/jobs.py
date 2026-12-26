@@ -1,6 +1,7 @@
 """Jobs: working through a run's phases in containers, at most two jobs at once.
 
-A job is one search over one run. It goes
+A job is one search over one run, or one collection of award editions
+(web/collecting.py). Both go
 
     queued   -> running   it is the oldest ready job and one of the two places is free
     running  -> running   an attempt ends, or dies, and the next one is made
@@ -24,7 +25,8 @@ as failed after MAX_FAILURES tries, so nothing keeps the database awake for ever
 
 Why two jobs can't wait for each other: a job waits only when it could claim
 nothing, and it gives up every claim and its place as it does. So whoever holds
-a claim holds a place or wants one, and never waits for another claim.
+a claim holds a place or wants one, and never waits for another claim. A
+collect job claims no sites and never waits.
 """
 
 from __future__ import annotations
@@ -35,7 +37,6 @@ import logging
 import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from typing import Iterator, Protocol
 from uuid import UUID, uuid4
 
@@ -44,7 +45,8 @@ import psycopg
 from .. import db, runstate
 from ..config import LLM_PRICE_INPUT, LLM_PRICE_OUTPUT
 from ..diagnostics import redact
-from . import phases, workspace
+from . import collecting, phases, workspace
+from .common import Conflict, NotFound, iso
 from .store import Store
 from .workspace import Workspace
 
@@ -93,14 +95,6 @@ _FATAL = {  # outcomes that another attempt would only repeat
 }
 
 
-class NotFound(Exception):
-    """No such run or job of this person's."""
-
-
-class Conflict(Exception):
-    """Can't be done as things are. The message is for the person."""
-
-
 class Refused(Exception):
     """A worker's call from an attempt that is over, replaced or not the one it says."""
 
@@ -137,13 +131,23 @@ def _unavailable(exc: Exception) -> bool:
     return isinstance(exc, psycopg.OperationalError) and not isinstance(exc, psycopg.errors.QueryCanceled)
 
 
+# The same, for a collect job: it isn't resumed, the editions left are collected again.
+_AGAIN = "Collect the editions that are left to "
+_FOR_COLLECT = {
+    _TOO_LONG: f"Stopped at the 2-hour limit. {_AGAIN}carry on.",
+    _GAVE_UP: f"Stopped after three tries in a row that finished no edition. {_AGAIN}try again.",
+    _BROKEN: f"Something went wrong preparing this collection, so it was stopped. {_AGAIN}try again.",
+    _FATAL["cannot_start"]: f"The program that does this step couldn't start. {_AGAIN}try again.",
+}
+
+
+def _says(job: dict, text: str | None) -> str | None:
+    """A job's message in the words that fit its kind."""
+    return _FOR_COLLECT.get(text, text) if job["kind"] == "collect" else text
+
+
 def _clean(error: str | None) -> str | None:
     return redact(str(error))[:_ERROR_LENGTH] if error else None
-
-
-def iso(moment: datetime | None) -> str | None:
-    """ISO 8601 in UTC, whatever zone the database's connection is in."""
-    return moment.astimezone(timezone.utc).isoformat() if moment else None
 
 
 # Unfinished, or ended so lately that the page may not have seen it end.
@@ -153,6 +157,11 @@ _STEPS = {"crawl": 1, "analyze": 2, "rescan": 3}
 
 def job_views(conn, where: str, params: list, limit: int) -> list[dict]:
     """Jobs as the page shows them, newest first. `where` is on app.jobs as j."""
+    found = _search_views(conn, where, params, limit) + collecting.views(conn, where, params, limit)
+    return sorted(found, key=lambda job: job["created_at"], reverse=True)[:limit]
+
+
+def _search_views(conn, where: str, params: list, limit: int) -> list[dict]:
     rows = conn.execute(
         """SELECT j.id, j.run_id, j.kind, j.state, j.phase, j.error, j.stop_requested,
                   j.created_at, j.started_at, j.ended_at, a.done, a.total, a.state AS attempt,
@@ -175,7 +184,8 @@ def job_views(conn, where: str, params: list, limit: int) -> list[dict]:
            CROSS JOIN LATERAL (
                SELECT coalesce(sum(c.input_tokens), 0) AS input, coalesce(sum(c.output_tokens), 0) AS output
                FROM app.paid_calls c WHERE c.owner_id = j.owner_id AND c.run_id = j.run_id AND c.job_id = j.id) p
-           WHERE """ + where + " ORDER BY j.created_at DESC LIMIT %s", (*params, limit)).fetchall()
+           WHERE j.kind = 'search' AND (""" + where + ") ORDER BY j.created_at DESC LIMIT %s",
+        (*params, limit)).fetchall()
     return [{"id": str(r["id"]), "run_id": str(r["run_id"]), "kind": r["kind"], "state": r["state"],
              "phase": r["phase"], "position": r["position"], "stopping": r["stop_requested"],
              "sites": {"done": r["finished"], "total": r["sites"]},
@@ -457,6 +467,8 @@ class Jobs:
             generation = conn.execute("UPDATE app.jobs SET generation = generation + 1 WHERE id = %s "
                                       "RETURNING generation", (job_id,)).fetchone()["generation"]
             conn.execute("SELECT app.lose_calls(%s)", (attempt_id,))  # of whoever claimed before
+            if attempt["phase"] == "collect":
+                collecting.release_running(conn, job_id)
             key = conn.execute("SELECT version FROM app.key_refs").fetchone() if attempt["phase"] == "analyze" else None
             due = conn.execute(
                 "UPDATE app.attempts SET state = 'claimed', generation = %s, claimed_at = clock_timestamp(), "
@@ -548,7 +560,7 @@ class Jobs:
         the worker has what is left of the lease to save and finish."""
         with self.as_attempt(attempt_id, token, generation) as conn:
             job = conn.execute(
-                "SELECT j.id, j.stop_requested, j.seconds_worked + extract(epoch FROM clock_timestamp() - "
+                "SELECT j.id, j.kind, j.stop_requested, j.seconds_worked + extract(epoch FROM clock_timestamp() - "
                 "coalesce(a.launched_at, a.claimed_at)) AS worked FROM app.attempts a JOIN app.jobs j "
                 "ON j.owner_id = a.owner_id AND j.id = a.job_id WHERE a.id = %s", (attempt_id,)).fetchone()
             conn.execute("UPDATE app.attempts SET done = coalesce(%s, done), total = coalesce(%s, total) WHERE id = %s",
@@ -557,7 +569,7 @@ class Jobs:
             if not stop and job["worked"] >= self.limit:
                 stop = True
                 conn.execute("UPDATE app.jobs SET state = 'stopping', stop_requested = true, error = %s WHERE id = %s",
-                             (_TOO_LONG, job["id"]))
+                             (_says(job, _TOO_LONG), job["id"]))
             if not stop:
                 due = conn.execute("UPDATE app.attempts SET lease_until = clock_timestamp() + make_interval(secs => %s) "
                                    "WHERE id = %s RETURNING lease_until", (self.lease, attempt_id)).fetchone()
@@ -588,7 +600,7 @@ class Jobs:
                 self._end(conn, job, "failed", _NO_KEY, effects)
             elif outcome in _FATAL:
                 self._end(conn, job, "failed", _FATAL[outcome], effects)
-            elif job["failures"] >= MAX_FAILURES:
+            elif self._gave_up(conn, job):
                 self._end(conn, job, "failed", _GAVE_UP, effects)
             else:
                 self._advance(conn, job, effects)
@@ -621,7 +633,7 @@ class Jobs:
                                       else "did not start")
                     if job["stop_requested"]:
                         self._end(conn, job, "stopped", job["error"], one)
-                    elif job["failures"] >= MAX_FAILURES:
+                    elif self._gave_up(conn, job):
                         self._end(conn, job, "failed", _GAVE_UP, one)
                     else:
                         self._advance(conn, job, one)
@@ -665,6 +677,14 @@ class Jobs:
             "failures = CASE WHEN a.finished_sites > 0 THEN 0 ELSE failures + 1 END "
             "FROM app.attempts a WHERE a.id = %s AND j.id = a.job_id RETURNING j.id", (attempt["id"],)).fetchone()
         return self._job(conn, job["id"])
+
+    def _gave_up(self, conn, job: dict) -> bool:
+        """Whether attempts have stopped getting anywhere. A collect job first
+        drops an edition that keeps stopping them, and goes on with the others."""
+        if job["kind"] == "collect" and collecting.drop_worn(conn, job["id"]):
+            conn.execute("UPDATE app.jobs SET failures = 0 WHERE id = %s", (job["id"],))
+            return False
+        return job["failures"] >= MAX_FAILURES
 
     @staticmethod
     def _urls(ws: Workspace, condition: str) -> list[str]:
@@ -711,12 +731,21 @@ class Jobs:
                               [(status, url) for url, status in before.items() if url not in held])
 
     def _advance(self, conn, job: dict, effects: _Effects) -> None:
-        """For a job that holds a place and has no live attempt: claim what it
-        still needs and make the next attempt, or wait, or finish."""
+        """For a job that holds a place and has no live attempt: make the next
+        attempt, or wait, or finish."""
         if job["stop_requested"]:
             return self._end(conn, job, "stopped", job["error"], effects)
         if job["seconds_worked"] >= self.limit:
             return self._end(conn, job, "stopped", _TOO_LONG, effects)
+        if job["kind"] == "collect":
+            todo = collecting.next_todo(conn, job["id"])
+            if not todo:
+                return self._end(conn, job, "done", None, effects)
+            return self._attempt(conn, job, "collect", todo, None, effects)
+        self._search_step(conn, job, effects)
+
+    def _search_step(self, conn, job: dict, effects: _Effects) -> None:
+        """A search's next attempt: claim what it still needs, for one phase."""
         with self._bound(conn, job["run_id"]) as (ws, before):
             ids = ws.site_ids
             needed = self._urls(ws, _NEEDS)
@@ -752,6 +781,11 @@ class Jobs:
             if saved is None or saved["state"] != "active":
                 return self._end(conn, job, "failed", _NO_KEY, effects)
             key_slot = conn.execute("SELECT key_slot FROM app.users WHERE id = app.current_user_id()").fetchone()["key_slot"]
+        self._attempt(conn, job, phase, todo, key_slot, effects)
+
+    def _attempt(self, conn, job: dict, phase: str, todo: list[int], key_slot: int | None,
+                 effects: _Effects) -> None:
+        """One container's work, saved; it is started once the transaction is."""
         attempt_id = uuid4()
         token = self._token(attempt_id)
         generation = conn.execute(
@@ -774,7 +808,10 @@ class Jobs:
             if attempt["launch_ref"]:
                 effects.cancels.append(attempt["launch_ref"])
             self._close(conn, attempt, "dead", None)
-        if settle:  # keep what is finished, and leave unpinned what another pass should try
+        error = _says(job, error)
+        if job["kind"] == "collect":
+            collecting.end(conn, job["id"])
+        elif settle:  # keep what is finished, and leave unpinned what another pass should try
             with self._bound(conn, job["run_id"]) as (ws, before):
                 self._put_back(before, set())
                 ws.save(conn)

@@ -42,7 +42,7 @@ class PageBase(ScreensBase):
         playwright = sync_playwright().start()
         cls.addClassCleanup(playwright.stop)
         try:
-            cls.browser = getattr(playwright, cls.engine).launch()
+            cls.browser = getattr(playwright, cls.engine).launch(timeout=20_000)
         except Error:
             raise unittest.SkipTest(f"{cls.engine} isn't installed or doesn't open here") from None
         cls.addClassCleanup(cls.browser.close)
