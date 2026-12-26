@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from datetime import datetime, timezone
 
 from . import awards, config, db
-from .utils import page_key, site
+from .utils import derive_name, page_key, site
 
 logger = logging.getLogger(__name__)
 
@@ -74,13 +74,30 @@ def price(tokens_in: int, tokens_out: int) -> float:
 
 def new_award_id(url: str, taken) -> str:
     """The id for an award found at `url`: discover's name for it, unique among `taken`, never 'library'."""
-    from .scrapers.discover import derive_name
-    base = re.sub(r"[^a-z0-9_]+", "_", derive_name(url).lower()).strip("_") or "site"
+    return free_id(re.sub(r"[^a-z0-9_]+", "_", derive_name(url).lower()).strip("_") or "site", taken)
+
+
+def free_id(base: str, taken) -> str:
+    """`base`, or the first of `base_2`, `base_3`... that is neither taken nor reserved."""
     taken = set(taken) | RESERVED_IDS
     candidate, n = base, 2
     while candidate in taken:
         candidate, n = f"{base}_{n}", n + 1
     return candidate
+
+
+def check_request(url: str, name: str) -> str:
+    """The award's name, tidied; DiscoverError if the address or the name can't be used."""
+    if not re.match(r"https?://[^/\s]+", url or "", re.IGNORECASE) or any(c.isspace() for c in url):
+        raise DiscoverError("Give the web address of the winners, finalists or books page (http:// or https://).")
+    title = " ".join(str(name or "").split())
+    if not title or len(title) > NAME_MAX:
+        raise DiscoverError(f"Give the award a name of 1 to {NAME_MAX} characters.")
+    try:
+        site(url)
+    except ValueError:
+        raise DiscoverError("That is not a usable web address.") from None
+    return title
 
 
 def _taken_ids() -> set[str]:
@@ -243,15 +260,7 @@ class Discoverer:
     def start(self, url: str, name: str, use_claude: bool, *, claude_factory=None) -> str:
         """Begin discovery for the page at `url`. `claude_factory()` makes the Claude asker (in the job's
         thread) and is only called when `use_claude`. Returns the new award's id."""
-        if not re.match(r"https?://[^/\s]+", url or "", re.IGNORECASE) or any(c.isspace() for c in url):
-            raise DiscoverError("Give the web address of the winners, finalists or books page (http:// or https://).")
-        title = " ".join(str(name or "").split())
-        if not title or len(title) > NAME_MAX:
-            raise DiscoverError(f"Give the award a name of 1 to {NAME_MAX} characters.")
-        try:
-            site(url)
-        except ValueError:
-            raise DiscoverError("That is not a usable web address.") from None
+        title = check_request(url, name)
         award_id = new_award_id(url, _taken_ids())
         with self._lock:
             if self._thread and self._thread.is_alive():
@@ -494,12 +503,7 @@ class Discoverer:
                      "labels_used": len(self._labels)}
             self._set(state="finished", check=check, problem=None)
             return
-        from .scrapers.discover import Finding
-        found = Finding("correction", f"the author link is selected by {relabel.rule}",
-                        f"checked on {relabel.positives + relabel.negatives} labelled pages "
-                        f"({relabel.positives} with the author's website, {relabel.negatives} with none)",
-                        relabel.confidence)
-        findings = list(pending["findings"]) + [found]
+        findings = list(pending["findings"]) + [correction_finding(relabel)]
         many = pending.get("per_page") == "many"
         pairs = list(relabel.sample.pairs or relabel.sample.rows)
         view = SimpleNamespace(findings=findings, sample=relabel.sample, unsettled=[], llm=[], llm_error="",
@@ -508,13 +512,28 @@ class Discoverer:
             "recipe_ready": relabel.ready, "rule": relabel.rule, "confidence": relabel.confidence,
             "changes": compute_changes(pending["pairs"], pairs, many), "conflicts": relabel.conflicts,
             "unchecked": relabel.unchecked, "warnings": relabel.warnings, "labels_used": len(self._labels),
-            "reason": "" if relabel.ready else (
-                "The revised sample does not agree with your choices." if relabel.conflicts
-                else "The revised sample found no author websites.")})
+            "reason": check_reason(relabel)})
         token = uuid.uuid4().hex     # the old token is refused from now on
         self._pending = dict(pending, token=token, recipe=relabel.recipe, ready=relabel.ready, pages=relabel.pages,
                              findings=findings, pairs=pairs)
         self._set(state="finished", result=result, token=token, check=None, problem=None)
+
+
+def correction_finding(relabel):
+    """The finding a successful correction check adds."""
+    from .scrapers.discover import Finding
+    return Finding("correction", f"the author link is selected by {relabel.rule}",
+                   f"checked on {relabel.positives + relabel.negatives} labelled pages "
+                   f"({relabel.positives} with the author's website, {relabel.negatives} with none)",
+                   relabel.confidence)
+
+
+def check_reason(relabel) -> str:
+    """Why a revised recipe isn't ready; "" when it is."""
+    if relabel.ready:
+        return ""
+    return ("The revised sample does not agree with your choices." if relabel.conflicts
+            else "The revised sample found no author websites.")
 
 
 def compute_changes(before: list, after: list, many: bool) -> list[dict]:

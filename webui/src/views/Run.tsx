@@ -10,7 +10,7 @@ export function Run({ id }: { id: string }) {
   const loaded = useLoad(`run:${id}`, () => api.run(id), state.version);
   const [asking, setAsking] = useState(false);
   const run = loaded.data;
-  const live = state.jobs.find((j): j is SearchJob => j.kind !== 'collect' && j.run_id === id);
+  const live = state.jobs.find((j): j is SearchJob => j.kind === 'search' && j.run_id === id);
   const job = live && (!run?.job || live.created_at >= run.job.created_at) ? live : run?.job ?? live;
   useRestoreScroll(!!run);
 

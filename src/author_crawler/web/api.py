@@ -34,7 +34,9 @@ STATIC = Path(__file__).resolve().parent / "static"
 APP = STATIC / "app"          # the built page (npm run build in webui/); not in git
 MAX_BODY = 64 * 1024
 MAX_START_BODY = 4 * 1024 * 1024   # a start can name thousands of websites
+MAX_LABELS_BODY = 2 * 1024 * 1024  # corrections name every link of every sampled page
 _UPLOAD_PATH = "/api/reviews"
+_DISCOVERY_PATH = "/api/discoveries/"  # one discovery: its answers and corrections
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
@@ -112,7 +114,7 @@ class _Guard:
         # The watchdog is a machine with a token of its own, and uses no cookie.
         elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
-        elif scope["method"] == "POST" and scope["path"].startswith(_UPLOAD_PATH):
+        elif scope["method"] == "POST" and scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH)):
             try:
                 known = await asyncio.to_thread(self.signed_in, scope)
             except psycopg.Error:
@@ -121,8 +123,10 @@ class _Guard:
                 return await refuse(401, "not signed in")
             if scope["path"] == _UPLOAD_PATH:
                 limit, too_large = upload.MAX_UPLOAD, "That file is larger than 5 MB."
-            else:
+            elif scope["path"].startswith(_UPLOAD_PATH):
                 limit = MAX_START_BODY
+            else:
+                limit = MAX_LABELS_BODY
         length = headers.get(b"content-length", b"")
         if length.isdigit() and int(length) > limit:
             return await refuse(413, too_large)

@@ -167,6 +167,20 @@ main > .sources > * { margin: 0; }
 .box.footer { position: sticky; bottom: 0; z-index: 2; padding-block: 12px; box-shadow: 0 -2px 8px rgb(0 0 0 / .08); }
 .box.footer > * + * { margin-top: 8px; }
 
+/* Adding an award. */
+.titled { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
+.titled .intro { flex: 1 1 240px; min-width: 0; }
+section > h2 { margin-bottom: 8px; }
+.asking > * + * { margin-top: 18px; }
+.asking fieldset > p { margin-top: 0; }
+.asking :is(input, button) { scroll-margin-bottom: 190px; }
+.choice { margin-top: 10px; padding: 8px 10px; border-radius: 9px; }
+.choice > * + * { margin-top: 2px; }
+.found .item b, .found .item small { display: block; }
+.found .item p b, .found .tag { display: inline-block; }
+.lines { flex-basis: 100%; list-style: disc; padding-left: 20px; }
+.lines li + li { margin-top: 4px; }
+
 .signed-out { max-width: 30rem; padding-top: 12vh; }
 .toast { position: fixed; inset: auto 16px 16px auto; z-index: 10; }
 

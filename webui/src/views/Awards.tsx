@@ -3,6 +3,7 @@ import { api, ApiError, type Award, type AwardEdition, type Awards as Listing } 
 import { lastTry, MAX_AWARDS, reviewable, shortSite, withAward } from '../awards';
 import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
 import { go } from '../router';
+import { Adding } from './AddAward';
 import { openReview, REVIEWING } from '../start';
 import { Heading, Problem, Tag } from '../ui';
 import { day, EDITION_WORDS, ORIGIN_WORDS, plural, unread } from '../words';
@@ -234,8 +235,12 @@ export function Awards() {
 
   return (
     <>
-      <Heading note="Collect author websites for free. You review them before anything is sent to Claude.">Award library</Heading>
+      <div className="titled">
+        <Heading note="Collect author websites for free. You review them before anything is sent to Claude.">Award library</Heading>
+        <button type="button" className="primary" onClick={() => go('#/add')}>Add award</button>
+      </div>
       {memory.notice && <div className="note" role="status">{memory.notice}</div>}
+      <Adding />
       <Problem error={loaded.error} retry={loaded.reload} />
       {!loaded.data && !loaded.error && <p>Loading…</p>}
       {loaded.data && (

@@ -3,7 +3,7 @@ import { api, type Award, type AwardEdition } from '../api';
 import { collectBody, tickedKeys, titleOf, withoutComplete } from '../awards';
 import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
 import { COLLECTING, startCollection } from '../start';
-import { Group, Heading, Problem } from '../ui';
+import { BackToLibrary, Group, Heading, Problem } from '../ui';
 import { day, EDITION_WORDS, plural } from '../words';
 
 function known(edition: AwardEdition): string {
@@ -107,7 +107,7 @@ export function Choose() {
   return (
     <>
       <Heading>Choose editions</Heading>
-      <p><a href="#/awards">Back to the Award library</a></p>
+      <BackToLibrary />
       <Problem error={loaded.error} retry={loaded.reload} />
       {!loaded.data && !loaded.error && <p>Loading…</p>}
       {awards.length > 0 && (

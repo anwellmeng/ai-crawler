@@ -3,10 +3,12 @@ import { api, onUnauthorized, type Me } from './api';
 import { Activity } from './Activity';
 import icon from './icon.svg';
 import { Session, SessionContext, useJobs, useSession } from './context';
-import { parse, TABS } from './router';
+import { parse, subscribeHash, TABS } from './router';
+import { AddAward } from './views/AddAward';
 import { Awards } from './views/Awards';
 import { Choose } from './views/Choose';
 import { Collection } from './views/Collection';
+import { Discovery } from './views/Discovery';
 import { Find } from './views/Find';
 import { Results } from './views/Results';
 import { Review } from './views/Review';
@@ -26,11 +28,6 @@ function takeReturn() {
     if (hash?.startsWith('#/') && !location.hash) history.replaceState(null, '', hash);
   } catch { /* nothing remembered */ }
 }
-
-const subscribeHash = (changed: () => void) => {
-  window.addEventListener('hashchange', changed);
-  return () => window.removeEventListener('hashchange', changed);
-};
 
 function Shell() {
   const session = useSession();
@@ -122,6 +119,7 @@ function Shell() {
         {route.view === 'run' && route.id && <Run id={route.id} />}
         {route.view === 'awards' && <Awards />}
         {route.view === 'choose' && <Choose />}
+        {route.view === 'add' && (route.id ? <Discovery id={route.id} /> : <AddAward />)}
         {route.view === 'collection' && route.id && <Collection id={route.id} />}
         {route.view === 'results' && <Results id={route.id} />}
         {route.view === 'settings' && <Settings />}

@@ -9,10 +9,11 @@ const DISMISSED = 'ac.dismissed';
 
 export const delayAfter = (failures: number) => Math.min(MAX_DELAY_MS, POLL_MS * 2 ** Math.max(0, failures - 1));
 
-/** What a job is about: the run for a search, the job itself for a collection. */
-export const subject = (job: Job): string => (job.kind === 'collect' ? job.id : job.run_id);
+/** What a job is about: the run for a search, the award being added for a discovery, the job itself for a collection. */
+export const subject = (job: Job): string =>
+  (job.kind === 'search' ? job.run_id : job.kind === 'discover' ? job.discovery_id : job.id);
 
-/** Keep the latest job of each run, and every collection. An ended one stays until dismissed, even when
+/** Keep the latest job of each run and of each discovery, and every collection. An ended one stays until dismissed, even when
  * the service stops listing it; an unfinished one that vanished must be looked up. */
 export function mergeJobs(previous: Job[], incoming: Job[]): { jobs: Job[]; vanished: Job[] } {
   const latest = new Map<string, Job>();
@@ -132,7 +133,8 @@ export class JobStore {
 
   private async lookUp(job: Job, epoch: number): Promise<void> {
     try {
-      const found = job.kind === 'collect' ? (await api.collection(job.id)).job : (await api.run(job.run_id)).job;
+      const found = job.kind === 'collect' ? (await api.collection(job.id)).job
+        : job.kind === 'discover' ? (await api.discovery(job.discovery_id)).job : (await api.run(job.run_id)).job;
       if (epoch === this.epoch && found) this.apply(mergeJobs(this.state.jobs, [found]).jobs);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -183,8 +185,8 @@ export class JobStore {
   adopt(job: Job): void {
     this.epoch += 1;
     let full = job;
-    if (job.kind !== 'collect') {
-      const old = this.state.jobs.find((j): j is SearchJob => j.kind !== 'collect' && j.run_id === job.run_id);
+    if (job.kind === 'search') {
+      const old = this.state.jobs.find((j): j is SearchJob => j.kind === 'search' && j.run_id === job.run_id);
       full = {
         ...job, file_name: job.file_name ?? old?.file_name ?? '', name: job.name ?? old?.name ?? null,
         cost: job.cost ?? old?.cost ?? 0,
@@ -192,6 +194,14 @@ export class JobStore {
       };
     }
     this.apply(mergeJobs(this.state.jobs, [full]).jobs);
+    this.poke();
+  }
+
+  /** An award that was saved or discarded: nothing more to say about it. */
+  forget(discoveryId: string): void {
+    this.epoch += 1;
+    this.clearError(discoveryId);
+    this.set({ jobs: this.state.jobs.filter((j) => subject(j) !== discoveryId) });
     this.poke();
   }
 

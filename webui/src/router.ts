@@ -2,7 +2,7 @@
 export type Tab = 'find' | 'awards' | 'results' | 'settings';
 export interface Route {
   tab: Tab;
-  view: 'find' | 'review' | 'run' | 'awards' | 'choose' | 'collection' | 'results' | 'settings';
+  view: 'find' | 'review' | 'run' | 'awards' | 'choose' | 'collection' | 'add' | 'results' | 'settings';
   id: string | null }
 
 export const TABS: { tab: Tab; label: string }[] = [
@@ -19,10 +19,16 @@ export function parse(hash: string): Route {
   if (view === 'run' && clean) return { tab: 'find', view, id: clean };
   if (view === 'awards') return { tab: 'awards', view, id: null };
   if (view === 'choose') return { tab: 'awards', view, id: null };
+  if (view === 'add') return { tab: 'awards', view, id: clean };
   if (view === 'collection') return { tab: 'awards', view: clean ? view : 'awards', id: clean };
   if (view === 'results') return { tab: 'results', view, id: clean };
   if (view === 'settings') return { tab: 'settings', view, id: null };
   return { tab: 'find', view: 'find', id: null };
 }
+
+export const subscribeHash = (changed: () => void) => {
+  window.addEventListener('hashchange', changed);
+  return () => window.removeEventListener('hashchange', changed);
+};
 
 export const go = (hash: string) => { location.hash = hash; };

@@ -1,5 +1,5 @@
 // Plain words for numbers, dates and job states. No React here.
-import type { Award, CollectJob, EditionState, Job } from './api';
+import type { Award, CollectJob, DiscoverJob, DiscoveryState, EditionState, Job } from './api';
 
 export const number = (n: number) => n.toLocaleString('en-US');
 export const plural = (n: number, one: string, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
@@ -18,7 +18,7 @@ export function day(iso: string): string {
 export const runName = (item: { name?: string | null; file_name?: string | null }) =>
   item.name || item.file_name || 'Your search';
 
-export const jobName = (job: Job) => (job.kind === 'collect' ? job.title : runName(job));
+export const jobName = (job: Job) => (job.kind === 'search' ? runName(job) : job.title);
 
 export const ended = (job: Job) => job.state === 'done' || job.state === 'stopped' || job.state === 'failed';
 
@@ -88,15 +88,51 @@ function describeCollection(job: CollectJob, stopPressed: boolean): JobWords {
   if (job.sample) return { ...words, headline: 'Trying a sample', detail: current, bar: 'busy' };
   const { done, total } = job.editions;
   const checked = total > 0 ? `${number(done)} of ${plural(total, 'edition')} checked` : '';
-  return { ...words, headline: 'Collecting websites', detail: [current, checked].filter(Boolean).join(' · '),
-           bar: total > 0 ? { done: Math.min(done, total), total } : 'busy' };
+  // One edition takes minutes: the pages read show that it isn't stuck.
+  const read = job.current?.pages ? `${plural(job.current.pages, 'page')} read` : '';
+  return { ...words, headline: 'Collecting websites', detail: [current, read, checked].filter(Boolean).join(' · '),
+           bar: total > 1 ? { done: Math.min(done, total), total } : 'busy' };
 }
 
 const queuedWords = (position: number | null) =>
   `Waiting for a free place${position ? ` · ${ordinal(position)} in line` : ''}`;
 
-export function describeJob(job: Job, stopPressed = false): JobWords {
+/** What the job now reading is doing for the person, when this page asked for it. */
+export type Doing = 'answer' | 'check' | undefined;
+
+function describeDiscovery(job: DiscoverJob, stopPressed: boolean, doing: Doing): JobWords {
+  const words: JobWords = { headline: '', detail: '', bar: null, canStop: true, stopping: false };
+  if (ended(job)) {
+    words.canStop = false;
+    words.detail = job.error ?? '';
+    words.headline = job.state === 'stopped' ? DISCOVERY_WORDS.stopped
+      : job.state === 'failed' ? DISCOVERY_WORDS.failed
+      : job.outcome === 'question' ? DISCOVERY_WORDS.question
+      : job.outcome === 'result' ? DISCOVERY_WORDS.result
+      : job.outcome === 'nothing' ? NOTHING_WORDS : 'Finished';
+    return words;
+  }
+  if (stopPressed || job.stopping || job.state === 'stopping') {
+    return { ...words, headline: 'Stopping…', detail: 'Keeping the pages already read.', bar: 'busy', stopping: true };
+  }
+  if (job.state === 'queued') return { ...words, headline: queuedWords(job.position) };
+  if (job.starting) {
+    return { ...words, headline: 'Starting…', detail: 'This usually takes one to two minutes.', bar: 'busy' };
+  }
+  const headline = doing === 'answer' ? 'Using your answers'
+    : doing === 'check' ? 'Checking your corrections' : 'Reading the award’s site';
+  return { ...words, headline, detail: job.pages ? `${plural(job.pages, 'page')} read` : '', bar: 'busy' };
+}
+
+export const DISCOVERY_WORDS: Record<DiscoveryState, string> = {
+  working: 'Reading the site…', question: 'Your answer is needed', result: 'Ready to check',
+  failed: 'Couldn’t finish', stopped: 'Stopped',
+};
+export const NOTHING_WORDS = 'Couldn’t work out this site';
+
+export function describeJob(job: Job, stopPressed = false, doing?: Doing): JobWords {
   if (job.kind === 'collect') return describeCollection(job, stopPressed);
+  if (job.kind === 'discover') return describeDiscovery(job, stopPressed, doing);
   const words: JobWords = { headline: '', detail: '', bar: null, canStop: true, stopping: false };
   if (ended(job)) {
     words.canStop = false;
@@ -128,7 +164,7 @@ export function describeJob(job: Job, stopPressed = false): JobWords {
 }
 
 export function costSoFar(job: Job): string {
-  if (job.kind === 'collect') return 'No Claude charge';
+  if (job.kind !== 'search') return 'No Claude charge';
   const unclear = job.charge_unknown ? ', not counting unclear charges' : '';
   if (ended(job)) return job.cost ? `Claude cost ${money(job.cost)}${unclear}` : `No Claude cost recorded${unclear}`;
   return job.cost ? `Claude cost so far ${money(job.cost)}${unclear}` : `No Claude cost yet${unclear}`;

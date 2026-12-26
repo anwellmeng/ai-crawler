@@ -18,6 +18,10 @@ export function Heading({ children, note }: { children: ReactNode; note?: ReactN
   );
 }
 
+export function BackToLibrary() {
+  return <p><a className="button" href="#/awards" aria-label="Back to the Award library">← Award library</a></p>;
+}
+
 export function Tag({ kind = '', children }: { kind?: '' | 'good' | 'caution' | 'bad'; children: ReactNode }) {
   return <span className={`tag ${kind}`}>{children}</span>;
 }

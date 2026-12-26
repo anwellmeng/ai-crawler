@@ -1,7 +1,7 @@
 """Jobs: working through a run's phases in containers, at most two jobs at once.
 
-A job is one search over one run, or one collection of award editions
-(web/collecting.py). Both go
+A job is one search over one run, one collection of award editions
+(web/collecting.py) or one step of adding an award (web/adding.py). All go
 
     queued   -> running   it is the oldest ready job and one of the two places is free
     running  -> running   an attempt ends, or dies, and the next one is made
@@ -26,7 +26,7 @@ as failed after MAX_FAILURES tries, so nothing keeps the database awake for ever
 Why two jobs can't wait for each other: a job waits only when it could claim
 nothing, and it gives up every claim and its place as it does. So whoever holds
 a claim holds a place or wants one, and never waits for another claim. A
-collect job claims no sites and never waits.
+collect job claims no sites and never waits, and neither does a discover job.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ import psycopg
 from .. import db, runstate
 from ..config import LLM_PRICE_INPUT, LLM_PRICE_OUTPUT
 from ..diagnostics import redact
-from . import collecting, phases, workspace
+from . import adding, collecting, phases, workspace
 from .common import Conflict, NotFound, iso
 from .store import Store
 from .workspace import Workspace
@@ -141,9 +141,18 @@ _FOR_COLLECT = {
 }
 
 
+# And for a discover job, which starts again from the pages it has saved.
+_FOR_DISCOVER = {
+    _TOO_LONG: "Reading the site took too long, so it was stopped. Try again: the pages already read are kept.",
+    _GAVE_UP: "Stopped after three tries in a row that read no new page. Try again.",
+    _BROKEN: "Something went wrong preparing this, so it was stopped. Try again.",
+    _FATAL["cannot_start"]: "The program that does this step couldn't start. Try again.",
+}
+
+
 def _says(job: dict, text: str | None) -> str | None:
     """A job's message in the words that fit its kind."""
-    return _FOR_COLLECT.get(text, text) if job["kind"] == "collect" else text
+    return {"collect": _FOR_COLLECT, "discover": _FOR_DISCOVER}.get(job["kind"], {}).get(text, text)
 
 
 def _clean(error: str | None) -> str | None:
@@ -155,9 +164,11 @@ _ACTIVE = "j.state NOT IN ('done', 'stopped', 'failed') OR j.ended_at > now() - 
 _STEPS = {"crawl": 1, "analyze": 2, "rescan": 3}
 
 
-def job_views(conn, where: str, params: list, limit: int) -> list[dict]:
-    """Jobs as the page shows them, newest first. `where` is on app.jobs as j."""
-    found = _search_views(conn, where, params, limit) + collecting.views(conn, where, params, limit)
+def job_views(conn, where: str, params: list, limit: int, *, latest: bool = True) -> list[dict]:
+    """Jobs as the page shows them, newest first. `where` is on app.jobs as j.
+    latest: of the jobs adding one award, only the newest."""
+    found = (_search_views(conn, where, params, limit) + collecting.views(conn, where, params, limit)
+             + adding.job_views(conn, where, params, limit, latest=latest))
     return sorted(found, key=lambda job: job["created_at"], reverse=True)[:limit]
 
 
@@ -410,7 +421,7 @@ class Jobs:
 
     def status(self, user_id: UUID, job_id: UUID) -> dict:
         with self.store.as_user(user_id) as conn:
-            found = job_views(conn, "j.id = %s", [job_id], 1)
+            found = job_views(conn, "j.id = %s", [job_id], 1, latest=False)
         if not found:
             raise NotFound("no such job")
         return found[0]
@@ -742,6 +753,10 @@ class Jobs:
             if not todo:
                 return self._end(conn, job, "done", None, effects)
             return self._attempt(conn, job, "collect", todo, None, effects)
+        if job["kind"] == "discover":
+            if not adding.wants_attempt(conn, job):
+                return self._end(conn, job, "done", None, effects)
+            return self._attempt(conn, job, "discover", [], None, effects)
         self._search_step(conn, job, effects)
 
     def _search_step(self, conn, job: dict, effects: _Effects) -> None:
@@ -811,6 +826,8 @@ class Jobs:
         error = _says(job, error)
         if job["kind"] == "collect":
             collecting.end(conn, job["id"])
+        elif job["kind"] == "discover":
+            adding.end(conn, job, state, _clean(error))
         elif settle:  # keep what is finished, and leave unpinned what another pass should try
             with self._bound(conn, job["run_id"]) as (ws, before):
                 self._put_back(before, set())
