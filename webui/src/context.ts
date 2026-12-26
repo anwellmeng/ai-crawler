@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { ApiError, type Me, type Review } from './api';
 import { newAddingMemory, type AddingMemory } from './adding';
 import { newAwardsMemory, type AwardsMemory } from './awards';
+import { newBlocksMemory, type BlocksMemory } from './blocks';
 import { JobStore } from './jobs';
 import { newImportMemory, type ImportMemory } from './sharing';
 import type { Choices } from './review';
@@ -27,6 +28,8 @@ export class Session {
   awards: AwardsMemory = newAwardsMemory();
   adding: AddingMemory = newAddingMemory();
   importing: ImportMemory = newImportMemory();
+  /** The do-not-email list's own ticks: never the award library's. */
+  blocks: BlocksMemory = newBlocksMemory();
   /** Goes up when something remembered changes after a reply, so that whichever
    * page is showing draws it, also one opened since the request was made. */
   private revision = 0;

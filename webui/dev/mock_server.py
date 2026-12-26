@@ -24,11 +24,17 @@ judged by its name: "new", "back" (was removed), "same", "builtin" (differs from
 (the shared one does), "input" (the same, winners pages), "copy"; with "stale" the first save gets 409,
 with "lost" it is saved and the reply is 503; "bad" and anything else is refused. Restoring or removing
 in Harbor Book Prize after /__mock/do/lose answers 503 once, having done it.
+
+The do-not-email list (Settings): empty has nobody on it, results has 230 addresses more (for "Show more"),
+hostile a stranger's entry. Block gmail.com or co.uk, or type rubbish, for a 422; removing
+jane@sub.blocked.example leaves it covered by @sub.blocked.example. An imported file is really read; with
+"stale" in its name the first add gets 409, with "lost" it is added and the reply is 503.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -412,6 +418,38 @@ def additions(name: str) -> dict:
     return {x.id: x for x in made}
 
 
+# ── The do-not-email list ──
+
+SHARED_MAIL = ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "co.uk")
+ENTRY = re.compile(r"[\w.%+'\-]*@(?:[\w\-]+\.)+[\w\-]+")
+
+
+def block(entry: str, who: dict) -> dict:
+    return {"entry": entry, "domain": entry.startswith("@"), **who}
+
+
+def made_blocks(name: str) -> list[dict]:
+    if name == "empty":
+        return []
+    made = [block("@blocked.example", by("Ann")), block("jane@sub.blocked.example", by(None, True)),
+            block("@sub.blocked.example", by("Ben")), block(f"press@{LONG}", by(None))]
+    if name == "hostile":
+        made.append(block(f"a@{HOSTILE}", by(HOSTILE)))
+    return made + [block(f"reader{i:03d}@author-{i:03d}.example", by("Ann", at=f"2026-12-{1 + i % 24:02d}T09:00:00+00:00"))
+                   for i in range(230 if name == "results" else 9)]
+
+
+def mask(entry: str) -> str:
+    at = entry.rfind("@")
+    return f"{entry[0]}•••{entry[at:]}" if at > 0 else entry
+
+
+def is_covered(entry: str, entries: set[str]) -> bool:
+    labels = entry.rsplit("@", 1)[1].split(".")
+    above = {f"@{'.'.join(labels[i:])}" for i in range(len(labels) - 1)} - {entry}
+    return bool(above & entries)
+
+
 # ── Sharing ──
 
 def by(name: str | None, you: bool = False, at: str = NOW) -> dict:
@@ -487,6 +525,8 @@ class State:
         self.removed: list[dict] = []
         self.lose = self.import_stale = False
         self.stale_done: set[str] = set()
+        self.blocks = made_blocks(name)
+        self.block_history = [{"change": "added", "entries": [b["entry"] for b in self.blocks], **by("Ann")}] if self.blocks else []
         by_name = {a["id"]: a for a in self.awards}
         if name in ("sharing", "hostile"):
             harbor, copy = by_name["harbor"], by_name["mca_store"]
@@ -585,6 +625,23 @@ class State:
         entry = removed_entry(found, number, number - 1, who)
         self.removed.insert(0, entry)
         return entry
+
+    def block_list(self, show: bool) -> dict:
+        seen = (lambda e: e) if show else mask
+        entries = sorted(sorted(self.blocks, key=lambda b: b["entry"]), key=lambda b: b["at"], reverse=True)
+        return {"addresses": sum(not b["domain"] for b in entries), "domains": sum(b["domain"] for b in entries),
+                "shown": show, "entries": [{**b, "entry": seen(b["entry"])} for b in entries],
+                "history": [{**h, "count": len(h["entries"]), "entries": [seen(e) for e in h["entries"][:20]]}
+                            for h in self.block_history[:50]]}
+
+    def change_blocks(self, change: str, entries: list[str]) -> None:
+        if not entries:
+            return
+        if change == "added":
+            self.blocks += [block(e, by(None, True)) for e in entries]
+        else:
+            self.blocks = [b for b in self.blocks if b["entry"] not in entries]
+        self.block_history.insert(0, {"change": change, "entries": entries, **by(None, True)})
 
     def all_jobs(self) -> list[dict]:
         found = [self.collections[j["id"]].job() if j["id"] in self.collections else j for j in self.jobs]
@@ -729,6 +786,54 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"award": new})
         self.refuse(404, "not found")
 
+    def add_blocks(self, text: str) -> None:
+        s = STATE
+        pieces = [p for p in re.split(r"[\s,]+", text) if p]
+        bad = [p[:100] for p in pieces if p.startswith((".", "'")) or not ENTRY.fullmatch(p)]
+        if not pieces or bad:
+            return self.refuse(422, "Nothing was added. Not an email address or @domain.com: " + ", ".join(bad[:5])
+                               if bad else "Type an email address or @domain.com first.")
+        wanted = sorted({p.lower() for p in pieces})
+        for domain in (w[1:] for w in wanted if w.startswith("@")):
+            if domain in SHARED_MAIL:
+                return self.refuse(422, f"{domain} is shared by many people. Block single addresses instead.")
+        added = [w for w in wanted if w not in {b["entry"] for b in s.blocks}]
+        s.change_blocks("added", added)
+        self.reply(200, {"added": added, "already": len(wanted) - len(added), "list": s.block_list(True)})
+
+    def import_blocks(self) -> None:
+        """Takes every address and @domain in the file. A name with "stale": the first add gets 409; "lost": added, then 503."""
+        s = STATE
+        name = unquote(self.headers.get("X-File-Name", ""))
+        query = dict(parse_qsl(urlsplit(self.path).query))
+        found = sorted({m.lower() for m in ENTRY.findall(self.body.decode("utf-8", "replace"))})
+        if not found:
+            return self.refuse(422, f"{name} has no email address or @domain.com entry in it.")
+        have = {b["entry"] for b in s.blocks}
+        shared = [e[1:] for e in found if e.startswith("@") and e[1:] in SHARED_MAIL]
+        new = [e for e in found if e not in have and not (e.startswith("@") and e[1:] in SHARED_MAIL)]
+        stamp = f"s{hash(tuple(new))}"
+        preview = {"file_name": name, "addresses": sum(not e.startswith("@") for e in new),
+                   "domains": sum(e.startswith("@") for e in new), "already": sum(e in have for e in found),
+                   "shared": shared[:10], "examples": new[:5], "stamp": stamp}
+        if "stamp" not in query:
+            return self.reply(200, preview)
+        if "stale" in name and name not in s.stale_done:
+            s.stale_done.add(name)
+            s.change_blocks("added", new[:1])
+            new = new[1:]
+            preview.update(addresses=sum(not e.startswith("@") for e in new), domains=sum(e.startswith("@") for e in new),
+                           already=preview["already"] + 1, examples=new[:5], stamp=f"s{hash(tuple(new))}")
+            return self.refuse(409, "The list has changed since you looked. Nothing was added. Check the file again.",
+                               preview=preview)
+        if query["stamp"] != stamp:
+            return self.refuse(409, "The list has changed since you looked. Nothing was added. Check the file again.",
+                               preview=preview)
+        s.change_blocks("added", new)
+        if "lost" in name:
+            return self.refuse(503, "try again")
+        self.reply(200, {"added": len(new), "list": s.block_list(True)})
+
     def imported(self) -> None:
         s = STATE
         name = unquote(self.headers.get("X-File-Name", ""))
@@ -769,6 +874,18 @@ class Handler(BaseHTTPRequestHandler):
     def api(self, method: str, parts: list[str], sent: dict) -> None:
         s = STATE
         match method, parts:
+            case "GET", ["blocks"]:
+                return self.reply(200, s.block_list("show=1" in self.path))
+            case "POST", ["blocks"]:
+                return self.add_blocks(sent.get("text", ""))
+            case "POST", ["blocks", "import"]:
+                return self.import_blocks()
+            case "POST", ["blocks", "remove"]:
+                removed = [b["entry"] for b in s.blocks if b["entry"] in sent["entries"]]
+                s.change_blocks("removed", removed)
+                left = {b["entry"] for b in s.blocks}
+                return self.reply(200, {"removed": removed, "covered": [e for e in removed if is_covered(e, left)],
+                                        "list": s.block_list(True)})
             case "GET", ["me"]:
                 return self.reply(200, {"name": "Sample Person", "email": "sample@example.com"})
             case "GET", ["settings"]:

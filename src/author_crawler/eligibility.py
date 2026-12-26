@@ -151,10 +151,11 @@ def _address_list(original: dict, kept: set[str], repeated: set[str], problems, 
 
 def evaluate(run_id: int, *, entries, problems, history, exclusions, rows=None) -> Evaluation:
     """The run's websites, recipients and counts. `entries` is the do-not-email
-    list (None for none), `problems` the domains that can't take mail
+    list (empty for none), `problems` the domains that can't take mail
     (domain -> reason), `history` previously_exported's answer and `exclusions`
     address (lowercase) -> time. `rows` is run_rows(run_id), if the caller has it."""
-    entries = entries or set()
+    if entries is None:  # a list that wasn't read is not an empty one
+        raise TypeError("entries is needed")
     rows = run_rows(run_id) if rows is None else rows
     sources, pages = _run_facts(run_id)
     dates, info = snapshot_dates(run_id), refresh_info(run_id)

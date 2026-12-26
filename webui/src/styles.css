@@ -175,6 +175,17 @@ main > .sources > * { margin: 0; }
 .confirm { flex-basis: 100%; }
 .preview h2:focus { outline: none; }
 
+/* The do-not-email list. */
+.blocks > div > * + * { margin-top: 12px; }
+.blocks button[aria-disabled=true] { cursor: default; opacity: .6; }
+.blocks h3:focus { outline: none; }
+.entries { border: 1px solid var(--line); border-radius: 9px; padding: 4px 8px; }
+.entries > li { padding-block: 2px; }
+.entries .option { margin: 0; }
+.entries .option b { display: block; }
+.blocks details li + li { margin-top: 8px; }
+.blocks details li p { margin: 0; }
+
 /* Adding an award. */
 .titled { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 16px; }
 .titled .intro { flex: 1 1 240px; min-width: 0; }

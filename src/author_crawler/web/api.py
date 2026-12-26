@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
 from .. import awards
-from . import auth, award_routes, internal, screens, upload
+from . import auth, award_routes, block_routes, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -36,9 +36,12 @@ APP = STATIC / "app"          # the built page (npm run build in webui/); not in
 MAX_BODY = 64 * 1024
 MAX_START_BODY = 4 * 1024 * 1024   # a start can name thousands of websites
 MAX_LABELS_BODY = 2 * 1024 * 1024  # corrections name every link of every sampled page
+MAX_REMOVE_BODY = 2 * 1024 * 1024  # thousands of entries to take off the do-not-email list
 _UPLOAD_PATH = "/api/reviews"
 _DISCOVERY_PATH = "/api/discoveries/"  # one discovery: its answers and corrections
 _IMPORT_PATH = "/api/awards/import"    # an award file
+_BLOCKS_IMPORT_PATH = "/api/blocks/import"  # a file of addresses not to email
+_BLOCKS_REMOVE_PATH = "/api/blocks/remove"
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
@@ -117,7 +120,8 @@ class _Guard:
         elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
         elif scope["method"] == "POST" and (scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH))
-                                            or scope["path"] == _IMPORT_PATH):
+                                            or scope["path"] in (_IMPORT_PATH, _BLOCKS_IMPORT_PATH,
+                                                                 _BLOCKS_REMOVE_PATH)):
             try:
                 known = await asyncio.to_thread(self.signed_in, scope)
             except psycopg.Error:
@@ -126,8 +130,10 @@ class _Guard:
                 return await refuse(401, "not signed in")
             if scope["path"] == _IMPORT_PATH:
                 limit, too_large = awards.MAX_FILE_BYTES, "That file is too big to be an award."
-            elif scope["path"] == _UPLOAD_PATH:
+            elif scope["path"] in (_UPLOAD_PATH, _BLOCKS_IMPORT_PATH):
                 limit, too_large = upload.MAX_UPLOAD, "That file is larger than 5 MB."
+            elif scope["path"] == _BLOCKS_REMOVE_PATH:
+                limit = MAX_REMOVE_BODY
             elif scope["path"].startswith(_UPLOAD_PATH):
                 limit = MAX_START_BODY
             else:
@@ -424,6 +430,7 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
                      idempotency_key=idempotency_key)
     award_routes.register(app, store=store, jobs=jobs, person=person, known=known, job_errors=job_errors,
                           idempotency_key=idempotency_key)
+    block_routes.register(app, store=store, person=person)
 
     # ── The page ──────────────────────────────────────────────────────────────
 

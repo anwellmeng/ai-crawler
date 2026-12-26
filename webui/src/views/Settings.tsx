@@ -3,6 +3,7 @@ import { api, ApiError } from '../api';
 import { useLoad, useRestoreScroll, useSession } from '../context';
 import { Confirm, Heading, Problem } from '../ui';
 import { day } from '../words';
+import { Blocks } from './Blocks';
 
 type Note = { good: boolean; text: string } | undefined;
 const message = (failure: unknown) => (failure instanceof Error ? failure.message : 'Something went wrong.');
@@ -162,6 +163,7 @@ export function Settings() {
       <Heading>Settings</Heading>
       <ClaudeKey />
       <Preferences />
+      <Blocks />
       <section className="box">
         <h2>Account</h2>
         <p>Signed in as <b>{session.me.name || session.me.email}</b></p>

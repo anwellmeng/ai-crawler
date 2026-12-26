@@ -509,8 +509,10 @@ def create_run(conn, plan: ListPlan, *, name: str | None = None, kinds: dict[str
 
 
 def _domains(run_id: int, entries) -> set[str]:
+    if entries is None:  # the do-not-email list wasn't read: that is not an empty one
+        raise TypeError("entries is needed")
     rows = runstate.run_rows(run_id)
-    return {_domain(a) for a in eligibility._sendable(rows, entries or set())} - {""}
+    return {_domain(a) for a in eligibility._sendable(rows, entries)} - {""}
 
 
 def evaluate_open(ws: Workspace, *, entries, history, answers=None) -> eligibility.Evaluation:
