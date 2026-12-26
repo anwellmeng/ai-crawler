@@ -29,7 +29,7 @@ def ui(browser):
     (harness.tmp / "desk").mkdir()
     awards.save_award(urls_award(), harness.tmp / "awards" / "mine.award.json")
     with harness.running():
-        harness.page.wait_for_function("document.querySelectorAll('#award-list > li').length === 7")
+        harness.page.wait_for_function("document.querySelectorAll('#award-list > li').length === 6")
         yield harness
 
 
@@ -53,7 +53,7 @@ def test_share_on_a_builtin_award_saves_one_file_and_says_how_to_add_it(ui):
         "Saved bookfest.award.json. Anyone with the app can add it with Import award file….")
     assert [p.name for p in (ui.tmp / "desk").iterdir()] == ["bookfest.award.json"]
     assert load_award(ui.save_to).id == "bookfest"
-    assert ui.page.locator("#award-list > li button.share-open").count() == 7
+    assert ui.page.locator("#award-list > li button.share-open").count() == 6
 
 
 def test_a_cancelled_share_says_nothing_and_writes_nothing(ui):
@@ -133,7 +133,7 @@ def test_an_award_name_holding_html_is_text_in_the_card_and_the_library(ui):
     assert card.locator("img, b").count() == 0
     card.locator("button", has_text="Add to library").click()
     ui.page.wait_for_selector("#import-card", state="hidden")
-    shown = ui.page.locator("#award-list > li").nth(7)
+    shown = ui.page.locator("#award-list > li").nth(6)
     shown.wait_for()
     assert hostile in shown.inner_text()
     assert shown.locator("img, b").count() == 0

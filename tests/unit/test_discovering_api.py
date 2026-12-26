@@ -86,7 +86,7 @@ class TestApproveAndDiscard(DiscoveryApi):
         self.assertEqual(self.api_.discard_discovery(), {})
         self.assertEqual(self.api_.get_discovery()["state"], "idle")
         self.assertFalse((self.tmp / "awards").exists())
-        self.assertEqual(self.api_.list_awards()["awards"][-1]["id"], "pageturner")
+        self.assertEqual(self.api_.list_awards()["awards"][-1]["id"], "naiwe")
 
     def test_a_result_with_no_recipe_cannot_be_approved(self):
         self.site = BYLINE

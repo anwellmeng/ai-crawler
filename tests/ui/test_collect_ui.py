@@ -39,7 +39,7 @@ def row(ui, name="Demo Awards"):
 
 
 def open_panel(ui):
-    ui.wait("document.querySelectorAll('#award-list > li').length === 7")
+    ui.wait("document.querySelectorAll('#award-list > li').length === 6")
     row(ui).locator("button.collect-open").click()
     ui.page.wait_for_selector(".collect-panel")
 
@@ -141,7 +141,7 @@ def test_review_again_previews_the_last_collection_without_collecting(ui):
     collect_everything(ui)
     ui.page.reload()
     ui.page.wait_for_selector("#setup", state="hidden")
-    ui.wait("document.querySelectorAll('#award-list > li').length === 7")
+    ui.wait("document.querySelectorAll('#award-list > li').length === 6")
     fetched = len(ui.fetcher.fetched)
     ui.small_window()
     row(ui).locator("button.review-again").scroll_into_view_if_needed()
@@ -168,7 +168,7 @@ def test_export_website_urls_from_the_collection_card_and_the_review(ui):
 
 
 def test_an_input_award_takes_start_pages_and_shows_a_bad_line_as_text(ui):
-    ui.wait("document.querySelectorAll('#award-list > li').length === 7")
+    ui.wait("document.querySelectorAll('#award-list > li').length === 6")
     ibpa = ui.page.locator("#award-list > li", has_text="IBPA Book Awards")
     ibpa.locator("button.collect-open").click()
     panel = ui.page.locator(".collect-panel")

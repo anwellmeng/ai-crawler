@@ -65,6 +65,8 @@ BLOCKED_DOMAINS: frozenset = frozenset([
     "powells.com", "waterstones.com", "thriftbooks.com", "abebooks.com",
     "books.google.com", "play.google.com", "books.apple.com", "kobo.com",
     "audible.com", "target.com", "walmart.com",
+    # Share-button services: a link to one is never an author's website
+    "addtoany.com", "addthis.com", "sharethis.com", "shareaholic.com",
 ])
 # Newsletter and website-builder hosts: stripped from contact_links at export
 # only (an author's own site may well be hosted there, so ingest keeps them).

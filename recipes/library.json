@@ -17,40 +17,6 @@
     },
     "naiwe": {
       "name": "NAIWE"
-    },
-    "pageturner": {
-      "name": "Page Turner Awards",
-      "editions": [
-        {
-          "key": "2022",
-          "label": "2022",
-          "urls": [
-            "https://pageturnerawards.com/2022-award-winners"
-          ]
-        },
-        {
-          "key": "2023",
-          "label": "2023",
-          "urls": [
-            "https://pageturnerawards.com/2023-award-winners"
-          ]
-        },
-        {
-          "key": "2024",
-          "label": "2024",
-          "urls": [
-            "https://pageturnerawards.com/2024-award-winners"
-          ]
-        },
-        {
-          "key": "2025",
-          "label": "2025",
-          "urls": [
-            "https://pageturnerawards.com/2025-award-winners",
-            "https://pageturnerawards.com/2025-award-results"
-          ]
-        }
-      ]
     }
   }
 }

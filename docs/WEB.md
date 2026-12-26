@@ -118,7 +118,7 @@ First live search, 10 made-up sites: 199 seconds, of which 103 and 65 were spent
 `web/library.py` (what is shared), `web/collecting.py` (a person's collections and the rules of a collect job), `web/collect_worker.py` (the container), `web/award_routes.py`, `migrations/0006_awards.sql`.
 
 - **The rules are the desktop's.** The shared definitions go into a throwaway folder (`awards.using`, like `db.using`), the person's collections into a throwaway database (`workspace.open_collections`), and `awards`, `collect`, `sharing` and `ingest.plan_from_collections` run on them. `tests/unit/test_web_collect.py` collects random awards both ways and compares.
-- **Sharing:** the six built-in awards are in the image; the table holds what people add or change. Saving names the version it was made from, so nobody overwrites a change they haven't seen (409 with the award as it is now). A definition with private text in it isn't saved.
+- **Sharing:** the built-in awards are in the image; the table holds what people add or change. Saving names the version it was made from, so nobody overwrites a change they haven't seen (409 with the award as it is now). A definition with private text in it isn't saved.
 - **A collect job** keeps the definitions it started with. One row of `app.collections` per edition holds the progress, so a container that dies costs only the edition it was reading. After three containers on one edition, that edition fails and the rest goes on. No Claude key is needed. It shares the two places with searches.
 - **The container** is the crawl image, and as little trusted. For an edition it was given and has begun, it may report pairs of (author's website, page it was on). The service keeps those whose page is on the award's site and whose website isn't, and decides the state itself.
 
@@ -133,7 +133,7 @@ First live search, 10 made-up sites: 199 seconds, of which 103 and 65 were spent
 - **A review** made from collections is a review like any other, plus `source`: its awards and editions. Changing the reuse age keeps it.
 - Raw ids of `app.collections` never leave the service.
 
-One visit to about three pages of each built-in award from Google Cloud, 25 December 2026: five opened (The BookFest, IBPA, Mom's Choice, NAIWE, Page Turner), National Indie Excellence showed a robot check. For that one: collect in the desktop app, save the website list, upload it.
+One visit to about three pages of each built-in award from Google Cloud, 25 December 2026: five opened (The BookFest, IBPA, Mom's Choice, NAIWE, Page Turner), National Indie Excellence showed a robot check. For that one: collect in the desktop app, save the website list, upload it. Page Turner was taken out of the library the same day, at the owner's wish: its recipe read other years' pages, judges and share buttons, and its websites had been exported already.
 
 `/fake/award/` is a made-up award on the test service. Its author links lead to the made-up author sites only if `FAKE_AUTHORS_URL` in `deploy/pilot.env` is another address of the same service.
 

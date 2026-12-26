@@ -63,7 +63,7 @@ def ui(browser):
     awards.save_award(second_award(), harness.tmp / "awards" / "other.award.json")
     with patch.object(engine, "make_fetcher", side_effect=lambda *a: harness.fetcher):
         with harness.running():
-            harness.page.wait_for_function("document.querySelectorAll('#award-list > li').length === 8")
+            harness.page.wait_for_function("document.querySelectorAll('#award-list > li').length === 7")
             yield harness
 
 
@@ -75,7 +75,7 @@ def tick(ui, *names):
 def reload(ui):
     ui.page.reload()
     ui.page.wait_for_selector("#setup", state="hidden")
-    ui.wait("document.querySelectorAll('#award-list > li').length === 8")
+    ui.wait("document.querySelectorAll('#award-list > li').length === 7")
 
 
 def test_collect_selected_shows_a_block_per_award_with_its_modes_and_counts(ui):
