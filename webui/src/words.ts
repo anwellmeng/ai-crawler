@@ -1,5 +1,5 @@
 // Plain words for numbers, dates and job states. No React here.
-import type { Job } from './api';
+import type { Award, CollectJob, EditionState, Job } from './api';
 
 export const number = (n: number) => n.toLocaleString('en-US');
 export const plural = (n: number, one: string, many = `${one}s`) => `${number(n)} ${n === 1 ? one : many}`;
@@ -17,6 +17,8 @@ export function day(iso: string): string {
 
 export const runName = (item: { name?: string | null; file_name?: string | null }) =>
   item.name || item.file_name || 'Your search';
+
+export const jobName = (job: Job) => (job.kind === 'collect' ? job.title : runName(job));
 
 export const ended = (job: Job) => job.state === 'done' || job.state === 'stopped' || job.state === 'failed';
 
@@ -48,7 +50,53 @@ export function ordinal(n: number): string {
   return `${n}${tail}`;
 }
 
+/** "5 complete · 2 partial · 3 failed", only the ones that happened. */
+export function editionCounts(editions: CollectJob['editions']): string {
+  const { total, complete } = editions;
+  if (total > 0 && complete === total) return `${plural(total, 'edition')} complete`;
+  return (['complete', 'partial', 'failed', 'stopped'] as const)
+    .filter((state) => editions[state] > 0).map((state) => `${number(editions[state])} ${state}`).join(' · ');
+}
+
+export const foundWords = (websites: number) => (websites ? `${plural(websites, 'website')} found` : 'No websites found');
+
+function describeCollection(job: CollectJob, stopPressed: boolean): JobWords {
+  const words: JobWords = { headline: '', detail: '', bar: null, canStop: true, stopping: false };
+  if (ended(job)) {
+    words.canStop = false;
+    if (job.state !== 'done') {
+      words.headline = job.state === 'stopped' ? 'Collection stopped' : 'Collection failed';
+      words.detail = job.error ?? (job.sample ? 'Nothing was saved.' : 'Finished editions are kept.');
+    } else if (job.sample) {
+      words.headline = job.websites ? 'Sample ready' : 'No websites found';
+      words.detail = job.websites ? `${plural(job.websites, 'link')} found. Nothing was saved.` : 'Nothing was saved.';
+    } else {
+      words.headline = foundWords(job.websites);
+      words.detail = editionCounts(job.editions);
+    }
+    return words;
+  }
+  if (stopPressed || job.stopping || job.state === 'stopping') {
+    return { ...words, headline: 'Stopping…', bar: 'busy', stopping: true,
+             detail: job.sample ? 'Nothing is saved from a sample.' : 'Keeping the editions that are finished.' };
+  }
+  if (job.state === 'queued') return { ...words, headline: queuedWords(job.position) };
+  if (job.starting) {
+    return { ...words, headline: 'Starting…', detail: 'This usually takes one to two minutes.', bar: 'busy' };
+  }
+  const current = job.current ? `${job.current.award}, ${job.current.label}` : '';
+  if (job.sample) return { ...words, headline: 'Trying a sample', detail: current, bar: 'busy' };
+  const { done, total } = job.editions;
+  const checked = total > 0 ? `${number(done)} of ${plural(total, 'edition')} checked` : '';
+  return { ...words, headline: 'Collecting websites', detail: [current, checked].filter(Boolean).join(' · '),
+           bar: total > 0 ? { done: Math.min(done, total), total } : 'busy' };
+}
+
+const queuedWords = (position: number | null) =>
+  `Waiting for a free place${position ? ` · ${ordinal(position)} in line` : ''}`;
+
 export function describeJob(job: Job, stopPressed = false): JobWords {
+  if (job.kind === 'collect') return describeCollection(job, stopPressed);
   const words: JobWords = { headline: '', detail: '', bar: null, canStop: true, stopping: false };
   if (ended(job)) {
     words.canStop = false;
@@ -59,11 +107,7 @@ export function describeJob(job: Job, stopPressed = false): JobWords {
   if (stopPressed || job.stopping || job.state === 'stopping') {
     return { ...words, headline: 'Stopping…', detail: 'Keeping what is finished.', bar: 'busy', stopping: true };
   }
-  if (job.state === 'queued') {
-    words.headline = 'Waiting for a free place';
-    if (job.position) words.headline += ` · ${ordinal(job.position)} in line`;
-    return words;
-  }
+  if (job.state === 'queued') return { ...words, headline: queuedWords(job.position) };
   if (job.state === 'waiting') {
     words.headline = 'Waiting for your other search, which is on the same websites';
     return words;
@@ -84,6 +128,7 @@ export function describeJob(job: Job, stopPressed = false): JobWords {
 }
 
 export function costSoFar(job: Job): string {
+  if (job.kind === 'collect') return 'No Claude charge';
   const unclear = job.charge_unknown ? ', not counting unclear charges' : '';
   if (ended(job)) return job.cost ? `Claude cost ${money(job.cost)}${unclear}` : `No Claude cost recorded${unclear}`;
   return job.cost ? `Claude cost so far ${money(job.cost)}${unclear}` : `No Claude cost yet${unclear}`;
@@ -109,3 +154,16 @@ export const ADDRESS_WORDS: Record<string, string> = {
 };
 // 'check' is an address nobody has confirmed; its badge already says so.
 export const TYPE_WORDS: Record<string, string> = { author: 'Author', rep: 'Representative', check: '' };
+
+export const EDITION_WORDS: Record<EditionState, string> = {
+  waiting: 'Waiting', running: 'Being checked', complete: 'Complete', partial: 'Partial', failed: 'Failed', stopped: 'Stopped',
+};
+export const EDITION_TONE: Record<EditionState, '' | 'good' | 'caution' | 'bad'> = {
+  waiting: '', running: '', complete: 'good', partial: 'caution', failed: 'bad', stopped: 'caution',
+};
+export const unread = (pages: number) => `${plural(pages, 'page')} unread`;
+
+export const ORIGIN_WORDS: Record<Award['origin'], string> = {
+  'built in': 'Built in', copy: 'Changed by one of you', added: 'Added by one of you',
+};
+export const REFUSED = "This site doesn't let our server in. Collect it with the desktop app, save the website list and upload it under Find contacts.";

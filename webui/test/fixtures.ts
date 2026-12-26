@@ -1,4 +1,4 @@
-import type { Job, Review, Run } from '../src/api';
+import type { SearchJob, Review, Run } from '../src/api';
 
 export const review = (change: Partial<Review> = {}): Review => ({
   id: 'r1', file_name: 'authors.csv', created_at: '2026-12-25T10:00:00Z', stamp: 's1', total: 10,
@@ -7,7 +7,7 @@ export const review = (change: Partial<Review> = {}): Review => ({
   key: { configured: true, state: 'active' }, ...change,
 });
 
-export const job = (change: Partial<Job> = {}): Job => ({
+export const job = (change: Partial<SearchJob> = {}): SearchJob => ({
   id: 'j1', run_id: 'run1', kind: 'search', state: 'running', phase: 'crawl', position: null, stopping: false,
   sites: { done: 0, total: 10 }, progress: { done: 0, total: 10 }, charge_unknown: 0, error: null,
   created_at: '2026-12-25T10:00:00Z', started_at: null, ended_at: null, starting: false, step: 1, cost: 0,

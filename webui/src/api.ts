@@ -22,30 +22,109 @@ export interface Review {
   reuse_days: number;
   estimate: { per_site: number | null; low_each: number | null; high_each: number | null };
   key: { configured: boolean; state: 'active' | 'rejected' | null };
+  /** Only for a list made from collected awards. */
+  source?: ReviewSource | null;
+}
+
+export type EditionState = 'waiting' | 'running' | 'complete' | 'partial' | 'failed' | 'stopped';
+export interface ReviewSource {
+  awards: {
+    id: string;
+    name: string;
+    editions: { key: string; label: string; state: EditionState; failed_pages: number | null; sites: number }[];
+  }[];
+}
+
+export interface AwardEdition {
+  key: string;
+  label: string;
+  complete: { date: string | null; sites: number } | null;
+  attempt: { state: EditionState; date: string | null; sites: number | null; failed_pages: number | null; error: string | null } | null;
+}
+export interface Award {
+  id: string;
+  name: string;
+  site: string;
+  origin: 'built in' | 'copy' | 'added';
+  version: number;
+  built_in_changed: boolean;
+  verified: string | null;
+  input: boolean;
+  needs_start_pages: boolean;
+  editions: AwardEdition[];
+  saved: { job: string; date: string; sites: number; editions: number } | null;
+}
+export interface Awards { awards: Award[]; problems: { id: string; message: string }[] }
+
+export interface CollectChoice { id: string; version: number; mode: 'all' | 'new' | 'custom'; editions: string[] }
+export interface CollectBody { awards: CollectChoice[]; sample: boolean }
+export type ReviewBody = { awards: { id: string; editions: null }[] } | { job: string; award?: string };
+
+export interface CollectedEdition {
+  key: string;
+  label: string;
+  state: EditionState;
+  sites: number | null;
+  failed_pages: number | null;
+  refused_pages: number | null;
+  limited: unknown;
+  error: string | null;
+  started: boolean;
+}
+export interface PastCollection {
+  job: string;
+  date: string;
+  sample: boolean;
+  websites: number;
+  editions: CollectedEdition[];
+}
+export interface Collection {
+  job: CollectJob;
+  sample: boolean;
+  websites: number;
+  counts: Record<EditionState, number>;
+  awards: { id: string; name: string; websites: number; editions: CollectedEdition[] }[];
+  pairs: { url: string; source: string }[];
+  chosen: CollectChoice[];
 }
 
 export type JobState = 'queued' | 'running' | 'waiting' | 'stopping' | 'done' | 'stopped' | 'failed';
-export interface Job {
+interface JobBase {
   id: string;
-  run_id: string;
-  kind: string;
   state: JobState;
   phase: 'crawl' | 'analyze' | 'rescan' | null;
   position: number | null;
   stopping: boolean;
-  sites: { done: number; total: number };
-  progress: { done: number; total: number };
   charge_unknown: number;
   error: string | null;
   created_at: string;
   started_at: string | null;
   ended_at: string | null;
   starting: boolean;
-  step: 1 | 2 | 3 | 4 | null;
   cost: number;
+}
+/** Finding contacts: one job of a run. */
+export interface SearchJob extends JobBase {
+  kind: 'search';
+  run_id: string;
+  sites: { done: number; total: number };
+  progress: { done: number; total: number };
+  step: 1 | 2 | 3 | 4 | null;
   file_name: string;
   name: string | null;
 }
+/** Collecting editions of awards. It belongs to no run. */
+export interface CollectJob extends JobBase {
+  kind: 'collect';
+  run_id: null;
+  step: null;
+  title: string;
+  sample: boolean;
+  editions: { done: number; total: number; complete: number; partial: number; failed: number; stopped: number };
+  current: { award: string; label: string; pages: number } | null;
+  websites: number;
+}
+export type Job = SearchJob | CollectJob;
 
 export interface Run {
   id: string;
@@ -58,7 +137,7 @@ export interface Run {
   websites: number;
   cost: number;
   error: string | null;
-  job: Job | null;
+  job: SearchJob | null;
 }
 
 export interface Address {
@@ -158,7 +237,18 @@ export const api = {
   }),
   cancelReview: (review: string) => request<null>('DELETE', `/api/reviews/${id(review)}`),
   startReview: (review: string, body: StartBody, key: string) =>
-    request<{ run_id: string; job: Job }>('POST', `/api/reviews/${id(review)}/start`, { json: body, headers: keyed(key) }),
+    request<{ run_id: string; job: SearchJob }>('POST', `/api/reviews/${id(review)}/start`, { json: body, headers: keyed(key) }),
+
+  awards: () => request<Awards>('GET', '/api/awards'),
+  collect: (body: CollectBody, key: string) =>
+    request<CollectJob>('POST', '/api/awards/collect', { json: body, headers: keyed(key) }),
+  reviewAwards: (body: ReviewBody) =>
+    request<Review>('POST', '/api/awards/review', { json: body, timeout: UPLOAD_TIMEOUT_MS }),
+  awardCollections: (award: string) =>
+    request<{ collections: PastCollection[] }>('GET', `/api/awards/${id(award)}/collections`),
+  startPages: (award: string, version: number, text: string) =>
+    request<Award>('POST', `/api/awards/${id(award)}/start-pages`, { json: { version, text } }),
+  collection: (job: string) => request<Collection>('GET', `/api/collections/${id(job)}`),
 
   runs: (limit = 20) => request<{ runs: Run[] }>('GET', `/api/runs?limit=${limit}`),
   run: (run: string) => request<Run>('GET', `/api/runs/${id(run)}`),
@@ -166,9 +256,9 @@ export const api = {
   results: (run: string) => request<Results>('GET', `/api/runs/${id(run)}/results`, { timeout: UPLOAD_TIMEOUT_MS }),
   jobs: () => request<{ jobs: Job[] }>('GET', '/api/jobs?active=1'),
   stop: (job: string) => request<Job>('POST', `/api/jobs/${id(job)}/stop`),
-  resume: (run: string, key: string) => request<Job>('POST', `/api/runs/${id(run)}/resume`, { headers: keyed(key) }),
+  resume: (run: string, key: string) => request<SearchJob>('POST', `/api/runs/${id(run)}/resume`, { headers: keyed(key) }),
   retryCharged: (run: string, key: string) =>
-    request<Job>('POST', `/api/runs/${id(run)}/retry-charged`, { headers: keyed(key) }),
+    request<SearchJob>('POST', `/api/runs/${id(run)}/retry-charged`, { headers: keyed(key) }),
 };
 
 export function newKey(): string {

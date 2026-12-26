@@ -1,5 +1,5 @@
 import { useState, type DragEvent } from 'react';
-import { api, ApiError, type Run, type Unusable } from '../api';
+import { api, ApiError, type Run, type SearchJob, type Unusable } from '../api';
 import { useJobs, useLoad, useRestoreScroll, useSession } from '../context';
 import { go } from '../router';
 import { Heading, Problem, Tag } from '../ui';
@@ -68,7 +68,7 @@ const RUN_WORDS: Record<Run['state'], [string, '' | 'good' | 'caution' | 'bad']>
 function RecentRun({ run }: { run: Run }) {
   const { jobs } = useSession();
   const state = useJobs();
-  const live = state.jobs.find((j) => j.run_id === run.id);
+  const live = state.jobs.find((j): j is SearchJob => j.kind !== 'collect' && j.run_id === run.id);
   const job = live && (!run.job || live.created_at >= run.job.created_at) ? live : run.job;
   const going = job ? !ended(job) : run.state === 'running';
   const current = going ? 'running' : job ? (job.state === 'done' ? 'finished' : job.state as 'stopped' | 'failed') : run.state;
@@ -108,7 +108,7 @@ export function Find() {
   const noKey = key.data && (!key.data.configured || key.data.state === 'rejected');
   return (
     <>
-      <Heading note="Upload a list of author websites. The app visits them and uses Claude, with your own key, to find contact addresses.">
+      <Heading note="Start from book awards or your own list. The app visits the websites and uses Claude, with your own key, to find contact addresses.">
         Find contacts
       </Heading>
       {noKey && (
@@ -120,7 +120,15 @@ export function Find() {
           <a className="button" href="#/settings">{key.data?.configured ? 'Replace it in Settings' : 'Add it in Settings'}</a>
         </div>
       )}
-      <Upload />
+      <h2>Where are your author websites coming from?</h2>
+      <div className="sources">
+        <div className="box">
+          <h2>Collect from book awards</h2>
+          <p>Choose award editions and gather website links, with no Claude charge.</p>
+          <button type="button" className="primary" onClick={() => go('#/awards')}>Open award library</button>
+        </div>
+        <Upload />
+      </div>
       <Problem error={reviews.error} retry={reviews.reload} />
       {!!reviews.data?.reviews.length && (
         <>

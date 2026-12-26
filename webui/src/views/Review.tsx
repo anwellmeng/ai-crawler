@@ -3,8 +3,8 @@ import { api, ApiError, newKey, type Review as ReviewData } from '../api';
 import { useJobs, useLoad, useRestoreScroll, useSession, type ReviewMemory } from '../context';
 import { applyNewReview, estimate, missing, noChoices, startBody, type Choices, type Missing } from '../review';
 import { go } from '../router';
-import { Heading, Problem } from '../ui';
-import { number, plural } from '../words';
+import { Group, Heading, Problem, Tag } from '../ui';
+import { number, plural, unread } from '../words';
 
 function Radio({ name, checked, onChange, title, note }: {
   name: string; checked: boolean; onChange: () => void; title: string; note: string;
@@ -17,6 +17,34 @@ function Radio({ name, checked, onChange, title, note }: {
   );
 }
 
+function Sources({ review }: { review: ReviewData }) {
+  return (
+    <>
+      {review.source?.awards.map((award) => {
+        const partial = award.editions.filter((e) => e.state === 'partial').length;
+        return (
+          <Group key={award.id} id={`review:${review.id}:${award.id}`} initial={false} summary={
+            <>
+              <b className="grow">{award.name}</b>
+              <span className="muted">{plural(award.editions.length, 'edition')}</span>
+              {partial > 0 && <Tag kind="caution">{partial} partial</Tag>}
+            </>
+          }>
+            <ul className="editions">
+              {award.editions.map((e) => (
+                <li key={e.key}>
+                  <b>{e.label}</b> · {plural(e.sites, 'website')} in this edition
+                  {!!e.failed_pages && ` · ${unread(e.failed_pages)}`}
+                </li>
+              ))}
+            </ul>
+          </Group>
+        );
+      })}
+    </>
+  );
+}
+
 function Summary({ review }: { review: ReviewData }) {
   const { counts } = review;
   const parts: [number, string][] = [
@@ -26,13 +54,18 @@ function Summary({ review }: { review: ReviewData }) {
     [counts.retry, 'failed or unfinished before'],
   ];
   const more = review.unusable_count - review.unusable.length;
+  const unreadPages = review.source?.awards.flatMap((a) => a.editions)
+    .reduce((n, e) => n + (e.failed_pages ?? 0), 0) ?? 0;
   return (
     <div className="box">
       <h2>{plural(review.total, 'unique website')}</h2>
       <div className="kpi">
         {parts.filter(([n]) => n > 0).map(([n, words]) => <div key={words}><b>{number(n)}</b><span>{words}</span></div>)}
       </div>
-      {review.repeated > 0 && <p>{plural(review.repeated, 'repeated link was', 'repeated links were')} combined. Each website is counted once.</p>}
+      {review.repeated > 0 && (
+        <p>{plural(review.repeated, 'repeated link was', 'repeated links were')} combined. Each website is counted once{review.source ? ', with all its sources' : ''}.</p>
+      )}
+      {unreadPages > 0 && <p>{plural(unreadPages, 'page')} couldn’t be read. The websites found are included.</p>}
       {review.blocked > 0 && <p>{plural(review.blocked, 'link was', 'links were')} left out: shops, social media and bookstores aren’t visited.</p>}
       {review.unusable_count > 0 && (
         <details>
@@ -41,6 +74,10 @@ function Summary({ review }: { review: ReviewData }) {
           {more > 0 && <p>And {number(more)} more.</p>}
         </details>
       )}
+      <div className="row">
+        <a className="button" href={`/api/reviews/${encodeURIComponent(review.id)}/websites.csv`} download>Save website list</a>
+        <small>Saves the website links, not contacts.</small>
+      </div>
     </div>
   );
 }
@@ -129,7 +166,7 @@ function Form({ review, memory, replace }: { review: ReviewData; memory: ReviewM
     session.data.delete(`review:${review.id}`);
     session.data.delete('reviews');
     if (session.tabs.find === from) delete session.tabs.find;
-    if (location.hash === from) go('#/find');
+    if (location.hash === from) go(review.source ? '#/awards' : '#/find');
   }
 
   const chosen = new Set(choices.urls);
@@ -140,6 +177,7 @@ function Form({ review, memory, replace }: { review: ReviewData; memory: ReviewM
     <form ref={form} onSubmit={(e) => { e.preventDefault(); void start(); }} noValidate>
       {memory.changed && <div className="note caution" role="alert">{memory.changed}</div>}
       <Summary review={review} />
+      <Sources review={review} />
 
       {review.outdated.length > 0 && (
         <fieldset className={problems.refresh ? 'invalid' : ''} aria-describedby={problems.refresh ? 'need-refresh' : undefined}>
@@ -202,6 +240,12 @@ function Form({ review, memory, replace }: { review: ReviewData; memory: ReviewM
   );
 }
 
+function sourceNote(review: ReviewData): string {
+  const awards = review.source?.awards ?? [];
+  const editions = awards.reduce((n, a) => n + a.editions.length, 0);
+  return `From ${plural(awards.length, 'award')} · ${plural(editions, 'edition')}`;
+}
+
 export function Review({ id }: { id: string }) {
   const session = useSession();
   const loaded = useLoad(`review:${id}`, () => api.review(id));
@@ -229,7 +273,9 @@ export function Review({ id }: { id: string }) {
   }, [gone, id, session]);
   return (
     <>
-      <Heading note={review?.file_name}>Check your list</Heading>
+      <Heading note={review && (review.source ? sourceNote(review) : review.file_name)}>
+        {review?.source ? 'Review websites' : 'Check your list'}
+      </Heading>
       {gone && (
         <div className="box">
           <p>This list is no longer waiting. It may have been started or cancelled.</p>

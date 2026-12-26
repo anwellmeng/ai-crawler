@@ -4,6 +4,9 @@ import { Activity } from './Activity';
 import icon from './icon.svg';
 import { Session, SessionContext, useJobs, useSession } from './context';
 import { parse, TABS } from './router';
+import { Awards } from './views/Awards';
+import { Choose } from './views/Choose';
+import { Collection } from './views/Collection';
 import { Find } from './views/Find';
 import { Results } from './views/Results';
 import { Review } from './views/Review';
@@ -50,8 +53,18 @@ function Shell() {
     const uncover = (event: FocusEvent) => {
       const target = event.target as HTMLElement;
       if (!header.current || !target.closest('main') || !target.matches(':focus-visible')) return;
-      const hidden = target.getBoundingClientRect().top - header.current.getBoundingClientRect().bottom - 8;
+      const tools = document.querySelector('main .tools');
+      const footer = document.querySelector('main .footer');
+      let top = header.current.getBoundingClientRect().bottom;
+      if (tools && !tools.contains(target)) top = Math.max(top, tools.getBoundingClientRect().bottom);
+      const box = target.getBoundingClientRect();
+      const hidden = box.top - top - 8;
       if (hidden < 0) window.scrollBy(0, hidden);
+      else if (footer && !footer.contains(target)) {
+        const below = box.bottom - footer.getBoundingClientRect().top + 8;
+        // Only as far as it stays clear of what is above.
+        if (below > 0 && footer.getBoundingClientRect().height) window.scrollBy(0, Math.min(below, hidden));
+      }
     };
     document.addEventListener('focusin', uncover);
     // A file dropped beside the drop area must not replace the page.
@@ -107,6 +120,9 @@ function Shell() {
         {route.view === 'find' && <Find />}
         {route.view === 'review' && route.id && <Review id={route.id} />}
         {route.view === 'run' && route.id && <Run id={route.id} />}
+        {route.view === 'awards' && <Awards />}
+        {route.view === 'choose' && <Choose />}
+        {route.view === 'collection' && route.id && <Collection id={route.id} />}
         {route.view === 'results' && <Results id={route.id} />}
         {route.view === 'settings' && <Settings />}
       </main>
