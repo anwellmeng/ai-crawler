@@ -16,19 +16,22 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from ..config import HOSTED_CRAWL_CONCURRENCY, LLM_CONCURRENCY
-from . import work
+from . import asking, work
 from .jobs import OUTCOMES, Jobs, Refused
 
 PREFIX = "/internal/work/"
 BODY_LIMITS = {"claim": 1_024, "sites": 1_024, "sending": 64 * 1024, "results": 12_000_000,
                "heartbeat": 4_096, "finish": 16 * 1024,
-               "editions": 1_024, "begin": 1_024, "collected": 12_000_000}
+               "editions": 1_024, "begin": 1_024, "collected": 12_000_000,
+               "discovery": 1_024, "saved": 1_024, "page": 12_000_000, "asked": 2_000_000, "found": 8_000_000}
 _PATH = re.compile(r"/internal/work/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})/(" + "|".join(BODY_LIMITS) + ")")
 MAX_BYTES = 200_000_000         # of page traffic for a crawl attempt, plus this much per site:
 MAX_BYTES_PER_SITE = 10_000_000
 COLLECT_MAX_BYTES = 2_000_000_000  # a collect attempt's page traffic, and the limits of one edition:
 EDITION_SECONDS = 3600
 EDITION_PAGES = 3000
+DISCOVER_MAX_BYTES = 500_000_000  # a discover attempt's page traffic and time
+DISCOVER_SECONDS = 1200
 
 
 def _token(header: str) -> str:
@@ -122,6 +125,9 @@ def register(app: FastAPI, jobs: Jobs) -> None:
             return {**found, "total": total, "concurrency": HOSTED_CRAWL_CONCURRENCY,
                     "max_bytes": COLLECT_MAX_BYTES, "edition_seconds": EDITION_SECONDS,
                     "edition_pages": EDITION_PAGES, "max_pairs": work.MAX_PAIRS}
+        if found["phase"] == "discover":
+            return {**found, "total": total, "max_bytes": DISCOVER_MAX_BYTES, "seconds": DISCOVER_SECONDS,
+                    "max_page": asking.MAX_PAGE}
         crawling = found["phase"] != "analyze"
         return {**found, "total": total,
                 "concurrency": HOSTED_CRAWL_CONCURRENCY if crawling else LLM_CONCURRENCY,
@@ -158,6 +164,31 @@ def register(app: FastAPI, jobs: Jobs) -> None:
     def collected(attempt: UUID, body: Collected, request: Request):
         with _errors():
             return work.collected(jobs, attempt, token(request), **body.model_dump())
+
+    @app.post(PREFIX + "{attempt}/discovery")
+    def discovery(attempt: UUID, body: Holder, request: Request):
+        with _errors():
+            return work.discovery(jobs, attempt, token(request), body.generation)
+
+    @app.post(PREFIX + "{attempt}/saved")
+    def saved(attempt: UUID, body: From, request: Request):
+        with _errors():
+            return work.saved(jobs, attempt, token(request), body.generation, body.after)
+
+    @app.post(PREFIX + "{attempt}/page")
+    def page(attempt: UUID, body: work.SavedPage, request: Request):
+        with _errors():
+            return work.page(jobs, attempt, token(request), body)
+
+    @app.post(PREFIX + "{attempt}/asked")
+    def asked(attempt: UUID, body: work.Asked, request: Request):
+        with _errors():
+            return work.asked(jobs, attempt, token(request), body.generation, body.question.model_dump())
+
+    @app.post(PREFIX + "{attempt}/found")
+    def found(attempt: UUID, body: work.Found, request: Request):
+        with _errors():
+            return work.found(jobs, attempt, token(request), body)
 
     @app.post(PREFIX + "{attempt}/heartbeat")
     def heartbeat(attempt: UUID, body: Beat, request: Request):

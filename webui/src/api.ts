@@ -92,7 +92,7 @@ export type JobState = 'queued' | 'running' | 'waiting' | 'stopping' | 'done' | 
 interface JobBase {
   id: string;
   state: JobState;
-  phase: 'crawl' | 'analyze' | 'rescan' | null;
+  phase: 'crawl' | 'analyze' | 'rescan' | 'discover' | null;
   position: number | null;
   stopping: boolean;
   charge_unknown: number;
@@ -124,7 +124,72 @@ export interface CollectJob extends JobBase {
   current: { award: string; label: string; pages: number } | null;
   websites: number;
 }
-export type Job = SearchJob | CollectJob;
+/** Reading a new award's site. One job of a discovery; it belongs to no run. */
+export interface DiscoverJob extends JobBase {
+  kind: 'discover';
+  discovery_id: string;
+  run_id: null;
+  step: null;
+  title: string;
+  pages: number;
+  outcome: 'question' | 'result' | 'nothing' | null;
+}
+export type Job = SearchJob | CollectJob | DiscoverJob;
+
+export type DiscoveryState = 'working' | 'question' | 'result' | 'failed' | 'stopped';
+export interface DiscoveryRow {
+  id: string;
+  name: string;
+  url: string;
+  state: DiscoveryState;
+  updated_at: string;
+  job: DiscoverJob | null;
+}
+export interface PageLink { url: string; text: string; label: string; context: string }
+export interface QuestionPage { page: string; title: string; links: PageLink[] }
+export type Question =
+  | { id: string; kind: 'extract'; text: string; pages: QuestionPage[] }
+  | { id: string; kind: 'structure'; text: string; page: string; title: string;
+      links: { url: string; text: string; in_chrome_region: boolean }[] };
+export interface Conflict { page: string; problem: string }
+export interface Change { page: string; status: 'new' | 'changed' | 'removed' | 'unchanged'; old: string | null; new: string | null }
+export interface DiscoveryResult {
+  ready: boolean;
+  /** null: no usable way to read the site, so nothing to correct or save. */
+  per_page: 'one' | 'many' | null;
+  rule: string;
+  confidence: string;
+  sample: {
+    rows: { page: string; website: string }[];
+    total: number;
+    pages_fetched: number;
+    failed: number;
+    no_match: number;
+    ambiguous: number;
+    publishers: { link: string; page: string; reason: string }[];
+  };
+  pages: (QuestionPage & { current: string | null })[];
+  findings: { step: string; choice: string; evidence: string; confidence: string }[];
+  unsettled: { step: string; message: string; detail: string }[];
+  changes: Change[];
+  conflicts: Conflict[];
+  unchecked: string[];
+  warnings: string[];
+  reason: string;
+  labels_used: number;
+}
+export interface Discovery extends DiscoveryRow {
+  revision: number;
+  error: string | null;
+  created_at: string;
+  question: Question | null;
+  result: DiscoveryResult | null;
+  /** A check that found no rule; the result is the one from before it. */
+  check: { reason: string; conflicts: Conflict[]; unchecked: string[]; warnings: string[]; labels_used: number } | null;
+}
+export type AnswerBody = { question_id: string; picks: Record<string, number> | null; index: number | null };
+/** For each corrected page: the author's link or null (none), or for a listing which of its links are authors. */
+export type Labels = Record<string, string | null | Record<string, boolean>>;
 
 export interface Run {
   id: string;
@@ -249,6 +314,20 @@ export const api = {
   startPages: (award: string, version: number, text: string) =>
     request<Award>('POST', `/api/awards/${id(award)}/start-pages`, { json: { version, text } }),
   collection: (job: string) => request<Collection>('GET', `/api/collections/${id(job)}`),
+
+  discoveries: () => request<{ discoveries: DiscoveryRow[] }>('GET', '/api/discoveries'),
+  discovery: (discovery: string) => request<Discovery>('GET', `/api/discoveries/${id(discovery)}`),
+  addAward: (body: { url: string; name: string }, key: string) =>
+    request<Discovery>('POST', '/api/discoveries', { json: body, headers: keyed(key) }),
+  answer: (discovery: string, body: AnswerBody, key: string) =>
+    request<Discovery>('POST', `/api/discoveries/${id(discovery)}/answer`, { json: body, headers: keyed(key) }),
+  checkCorrections: (discovery: string, body: { revision: number; labels: Labels }, key: string) =>
+    request<Discovery>('POST', `/api/discoveries/${id(discovery)}/check`, { json: body, headers: keyed(key) }),
+  readAgain: (discovery: string, key: string) =>
+    request<Discovery>('POST', `/api/discoveries/${id(discovery)}/again`, { headers: keyed(key) }),
+  saveAward: (discovery: string, revision: number) =>
+    request<{ award: Award }>('POST', `/api/discoveries/${id(discovery)}/save`, { json: { revision } }),
+  discardDiscovery: (discovery: string) => request<null>('DELETE', `/api/discoveries/${id(discovery)}`),
 
   runs: (limit = 20) => request<{ runs: Run[] }>('GET', `/api/runs?limit=${limit}`),
   run: (run: string) => request<Run>('GET', `/api/runs/${id(run)}`),

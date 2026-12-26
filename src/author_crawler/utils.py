@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from .config import BLOCKED_DOMAINS
 
 _TRACKING_PARAMS = {"fbclid", "gclid", "msclkid", "igshid", "mc_cid", "mc_eid", "srsltid"}
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
+GENERIC_SUBDOMAINS = frozenset({"store", "shop", "news", "blog", "awards"})   # no use as a recipe name
 
 
 def is_blocked_url(url: str, domains: frozenset = BLOCKED_DOMAINS) -> bool:
@@ -59,3 +61,10 @@ def clean_url(url: str) -> str:
     query = "&".join(p for p in parts.query.split("&") if p and not _is_tracking(p))
     fragment = parts.fragment if _is_route(parts.fragment) else ""
     return urlunsplit((parts.scheme.lower(), netloc, parts.path, query, fragment))
+
+
+def derive_name(url: str) -> str:
+    """Host without www., first label (after a generic subdomain such as "store."), anything but letters and digits as '_'."""
+    labels = site(url).split(".")
+    label = labels[1] if len(labels) >= 3 and labels[0] in GENERIC_SUBDOMAINS else labels[0]
+    return re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "site"

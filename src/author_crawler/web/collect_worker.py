@@ -24,12 +24,12 @@ from ..crawl import check_page
 from ..scrapers import engine
 from ..scrapers.fetch import FetchError
 from ..scrapers.recipe import Seeds, load_recipe
+from .asking import REFUSALS, REFUSED_PAGE
 from .worker import JOB_BATCH_BYTES, LOGGER, Rejected, Superseded, _clean, _Job
 
 logger = logging.getLogger(LOGGER)
 
 RESERVE = 120.0                          # seconds of the job's time kept for reporting
-REFUSALS = (401, 403, 429, 503)          # HTTP answers that mean "not you"
 MAX_ADDRESS = 2_000
 _LIMIT = "the limit for one edition was reached"
 
@@ -39,6 +39,11 @@ def _visible_text(html: str) -> str:
     for tag in soup(["script", "style", "noscript", "template"]):
         tag.decompose()
     return soup.get_text(" ", strip=True)
+
+
+def is_bot_wall(page) -> bool:
+    """A page that was served and says the site doesn't want us."""
+    return check_page(_visible_text(page.html), page.status) == "blocked"
 
 
 class _Limited:
@@ -69,9 +74,9 @@ class _Limited:
             if exc.status in REFUSALS:
                 self.refused.add(url)
             raise
-        if check_page(_visible_text(page.html), page.status) == "blocked":
+        if is_bot_wall(page):
             self.refused.add(url)
-            raise FetchError("the site refused our server")
+            raise FetchError(REFUSED_PAGE)
         self.job.pages_read += 1
         self.job.memory.read()
         return page

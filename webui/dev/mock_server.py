@@ -11,6 +11,12 @@ Award library: collected (the example of 170 websites, ended), collecting (it mo
 is asked, about 10 seconds an edition), three (three jobs at once), sample, nothing (a collection that
 found nothing), and changed (the first collect and the first saving of winners pages get 409).
 hostile has an award, a collection and a sample written by a stranger. A start of your own moves too.
+
+Adding an award: adding (one of each: reading, five questions, the structure question, a sample, a
+listing sample, a failed check, a refused site, nothing found, stopped), stale (the first answer and the
+first check are answered with 409); hostile has one too. Adding your own goes reading, question,
+reading, sample. A check in which you choose "None of these" finds no rule; any other one succeeds.
+A name containing "refused" is turned away by its site.
 """
 
 from __future__ import annotations
@@ -249,6 +255,156 @@ HOSTILE_SITE = {
 }
 
 
+# ── Adding an award ──
+
+def link(url: str, text: str = "", context: str = "", label: str = "") -> dict:
+    return {"url": url, "text": text, "label": label, "context": context}
+
+
+BOOKS = ["The Salt Orchard", "Nine Winters", "A Field Guide to Leaving", "Harbor Lights", "The Glass Year"]
+
+
+def book_page(i: int, title: str) -> dict:
+    author = f"https://author-{i + 1}.example.com"
+    return {"page": f"https://harbor.example/books/{i + 1}", "title": title,
+            "links": [link(author, "Visit " + title.split()[-1], "About the author: more at the link"),
+                      link(f"https://press-{i + 1}.example.org/catalogue", "Order a copy", "Published by a small press")]}
+
+
+def extract_question(qid: str = "q-extract") -> dict:
+    return {"id": qid, "kind": "extract", "text": "Choose the author\u2019s own website on each page.",
+            "pages": [book_page(i, t) for i, t in enumerate(BOOKS)]}
+
+
+STRUCTURE = {"id": "q-structure", "kind": "structure", "text": "Which link on this page leads to the list of winners?",
+             "page": "https://lantern.example/awards", "title": "Lantern Awards",
+             "links": [{"url": "https://lantern.example/about", "text": "About us", "in_chrome_region": True},
+                       {"url": "https://lantern.example/2025-winners", "text": "2025 winners", "in_chrome_region": False},
+                       {"url": "https://lantern.example/enter", "text": "", "in_chrome_region": False}]}
+
+
+def sample(rows: list, pages: list, **change) -> dict:
+    base = {
+        "ready": True, "per_page": "one", "rule": "links whose words are \u201cVisit\u2026\u201d", "confidence": "medium",
+        "sample": {"rows": rows, "total": len(rows), "pages_fetched": len(pages) + 1, "failed": 0, "no_match": 1,
+                   "ambiguous": 1, "publishers": [{"link": "https://press-1.example.org", "page": pages[0]["page"],
+                                                   "reason": "the address holds no part of the author\u2019s name"}] if pages else []},
+        "pages": pages,
+        "findings": [{"step": "How the pages are laid out", "choice": "a list of books", "evidence": "5 links in one block",
+                      "confidence": "high"}],
+        "unsettled": [], "changes": [], "conflicts": [], "unchecked": [], "warnings": [], "reason": "", "labels_used": 0,
+    }
+    return {**base, **change}
+
+
+def one_result(**change) -> dict:
+    pages = [{**book_page(i, t), "current": f"https://author-{i + 1}.example.com" if i < 3 else None}
+             for i, t in enumerate(BOOKS)]
+    rows = [{"page": x["page"], "website": x["current"]} for x in pages if x["current"]]
+    return sample(rows, pages, **change)
+
+
+def many_result() -> dict:
+    page = {"page": "https://quill.example/winners", "title": "Quill Prize winners", "current": None,
+            "links": [link(f"https://writer-{i}.example.com", f"Writer {i}") for i in range(4)]
+                     + [link("https://printer.example.org", "Our printer")]}
+    rows = [{"page": page["page"], "website": x["url"]} for x in page["links"]]
+    return sample(rows, [page], per_page="many", rule="every link in the winners table", confidence="low",
+                  warnings=["One winners page was empty."])
+
+
+NOTHING = sample([], [], ready=False, per_page=None, rule="", confidence="",
+                 unsettled=[{"step": "extract", "message": "It could not tell which link on these pages is the author's own website.",
+                             "detail": ""}])
+REFUSED_SITE = ("The award's site refused our server. The desktop app may be able to add it from your own computer; "
+                "then share its award file.")
+
+
+class Adding:
+    """One award being added. Its job ends one question of the job list after it starts to read."""
+
+    def __init__(self, did: str, name: str, url: str, state: str, **change) -> None:
+        self.id, self.name, self.url, self.state = did, name, url, state
+        self.revision, self.error, self.question, self.result, self.check = 1, None, None, None, None
+        self.jobs, self.asked, self.pages, self.next, self.listed = 0, 0, 12, None, True
+        self.__dict__.update(change)
+        self.outcome = {"question": "question", "result": "result"}.get(state)
+        if state == "result" and self.result and not self.result["ready"] and not self.result["pages"]:
+            self.outcome = "nothing"
+        self.job_state = {"working": "running", "failed": "failed", "stopped": "stopped"}.get(state, "done")
+
+    def read(self, **then) -> None:
+        self.state, self.job_state, self.outcome, self.next, self.asked = "working", "running", None, then, 0
+        self.jobs += 1
+        self.error = None
+
+    def advance(self) -> None:
+        if self.state != "working":
+            return
+        self.asked += 1
+        if self.job_state == "stopping":
+            self.state = "result" if self.result else "stopped"
+            self.job_state = "stopped"
+        elif self.next is not None and self.asked >= 3:
+            then = self.next
+            self.__dict__.update(then)
+            self.revision += 1
+            self.job_state = "failed" if self.state == "failed" else "done"
+            self.outcome = {"question": "question", "result": "result"}.get(self.state)
+        else:
+            self.pages += 1
+
+    def job(self) -> dict:
+        ended = self.job_state in ("done", "failed", "stopped")
+        return {"id": f"{self.id}-job-{self.jobs}", "kind": "discover", "discovery_id": self.id, "run_id": None,
+                "state": self.job_state, "phase": "discover", "position": None, "stopping": self.job_state == "stopping",
+                "starting": self.job_state == "running" and self.asked < 1, "step": None, "error": self.error,
+                "created_at": f"2026-12-25T09:4{self.jobs % 10}:00+00:00", "started_at": NOW,
+                "ended_at": NOW if ended else None, "cost": 0, "charge_unknown": 0, "title": self.name,
+                "pages": self.pages, "outcome": self.outcome}
+
+    def view(self) -> dict:
+        return {"id": self.id, "name": self.name, "url": self.url, "state": self.state, "revision": self.revision,
+                "error": self.error, "job": self.job(), "created_at": NOW, "updated_at": NOW,
+                "question": self.question if self.state == "question" else None,
+                "result": self.result, "check": self.check}
+
+
+def additions(name: str) -> dict:
+    if name == "hostile":
+        bad = f"{HOSTILE} {LONG}"
+        evil = f"javascript:alert(1)//{LONG}"
+        page = {"page": evil, "title": bad, "current": evil, "links": [link(evil, bad, bad, bad)]}
+        result = sample([{"page": evil, "website": evil}], [page], rule=bad, reason=bad, warnings=[bad],
+                        unchecked=[evil], conflicts=[{"page": evil, "problem": bad}],
+                        unsettled=[{"step": "x", "message": bad, "detail": bad}],
+                        findings=[{"step": bad, "choice": bad, "evidence": bad, "confidence": bad}],
+                        changes=[{"page": evil, "status": "changed", "old": bad, "new": evil}])
+        question = {"id": "q-bad", "kind": "extract", "text": bad, "pages": [{"page": evil, "title": bad, "links": page["links"]}]}
+        return {x.id: x for x in [Adding("d-hostile", bad, evil, "result", result=result),
+                                  Adding("d-badq", bad, evil, "question", question=question),
+                                  Adding("d-badf", bad, evil, "failed", error=bad)]}
+    if name not in ("adding", "stale"):
+        return {}
+    made = [
+        Adding("d-question", "Harbor Book Prize", "https://harbor.example/winners", "question", question=extract_question()),
+        Adding("d-working", "Lantern Awards", "https://lantern.example/awards", "working"),
+        Adding("d-structure", "Lantern Shorts", "https://lantern.example/shorts", "question", question=STRUCTURE),
+        Adding("d-result", "Juniper Medal", "https://juniper.example/winners", "result", result=one_result()),
+        Adding("d-many", "Quill Prize", "https://quill.example/winners", "result", result=many_result()),
+        Adding("d-checkfail", "Cedar Honors", "https://cedar.example/list", "result", result=one_result(),
+               check={"reason": "No rule picks exactly the links you chose. Undo some of your corrections and check again, or discard.",
+                      "conflicts": [{"page": "https://harbor.example/books/2", "problem": "Your choice on this page doesn't fit your other choices."}],
+                      "unchecked": ["https://harbor.example/books/5"], "warnings": [], "labels_used": 3}),
+        Adding("d-refused", "Walled Garden Prize", "https://walled.example/winners", "failed", error=REFUSED_SITE, pages=0),
+        Adding("d-nothing", "Plain Page Prize", "https://plain.example/winners", "result", result=NOTHING),
+        Adding("d-stopped", "Stopped Prize", "https://stopped.example/winners", "stopped"),
+    ]
+    for x in made:  # the strip shows one of each kind of job
+        x.listed = x.id in ("d-question", "d-working", "d-result", "d-nothing")
+    return {x.id: x for x in made}
+
+
 class State:
     def __init__(self, name: str = "full") -> None:
         self.name = name
@@ -265,6 +421,8 @@ class State:
         self.collections: dict[str, Collecting] = {}
         self.page_changed = name == "changed"
         self.collect_changed = name == "changed"
+        self.adding = additions(name)
+        self.answer_changed = self.check_changed = name == "stale"
         if name == "empty":
             return
         brief = {"configured": saved, "state": self.key["state"]}
@@ -329,7 +487,9 @@ class State:
                 row.update(state="partial", error=f"{HOSTILE} {LONG}", unread=2)
 
     def all_jobs(self) -> list[dict]:
-        return [self.collections[j["id"]].job() if j["id"] in self.collections else j for j in self.jobs]
+        found = [self.collections[j["id"]].job() if j["id"] in self.collections else j for j in self.jobs]
+        # As the service does: only the unfinished ones, but the mock keeps the latest of each for the strip.
+        return found + [a.job() for a in self.adding.values() if a.listed or a.state == "working"]
 
     def review_of(self, rid: str, ids: list[str]) -> dict:
         key = {"configured": self.key["configured"], "state": self.key["state"]}
@@ -390,6 +550,75 @@ class Handler(BaseHTTPRequestHandler):
         if not STATE.signed_in:
             return self.refuse(401, "not signed in")
         self.api(method, path.split("/")[2:], json.loads(body) if body and body[:1] == b"{" else {})
+
+    def discovery(self, method: str, item: Adding, rest: list[str], sent: dict) -> None:
+        s = STATE
+        match method, rest:
+            case "GET", []:
+                return self.reply(200, item.view())
+            case "DELETE", []:
+                del s.adding[item.id]
+                return self.reply(204)
+            case "POST", ["answer"]:
+                if s.answer_changed:
+                    s.answer_changed = False
+                    item.question, item.revision = extract_question("q-newer"), item.revision + 1
+                    return self.refuse(409, "That question is no longer open.", discovery=item.view())
+                question = item.question
+                if item.state != "question" or sent.get("question_id") != question["id"]:
+                    return self.refuse(409, "That question is no longer open.", discovery=item.view())
+                missing = (sum(p["page"] not in (sent.get("picks") or {}) for p in question["pages"])
+                           if question["kind"] == "extract" else int(sent.get("index") is None))
+                if missing:
+                    return self.refuse(422, f"{missing} questions still need an answer.")
+                item.read(state="result", result=one_result())
+                return self.reply(200, item.view())
+            case "POST", ["check"]:
+                if s.check_changed:
+                    s.check_changed = False
+                    item.revision += 1
+                    return self.refuse(409, "The sample has changed since.", discovery=item.view())
+                if sent.get("revision") != item.revision:
+                    return self.refuse(409, "The sample has changed since.", discovery=item.view())
+                labels, result = sent["labels"], json.loads(json.dumps(item.result))
+                if any(v is None for v in labels.values()):
+                    item.read(state="result", check={
+                        "reason": "No rule picks exactly the links you chose.", "labels_used": len(labels), "warnings": [],
+                        "conflicts": [{"page": p, "problem": "Your choice here doesn't fit your other choices."}
+                                      for p, v in labels.items() if v is None], "unchecked": []})
+                    return self.reply(200, item.view())
+                changes = []
+                for page in result["pages"]:
+                    value = labels.get(page["page"])
+                    if value is None:
+                        continue
+                    rows = result["sample"]["rows"]
+                    if isinstance(value, dict):
+                        for url, ok in value.items():
+                            if not ok:
+                                rows[:] = [r for r in rows if r["website"] != url]
+                                page["links"] = [x for x in page["links"] if x["url"] != url]
+                                changes.append({"page": page["page"], "status": "removed", "old": url, "new": None})
+                        continue
+                    changes.append({"page": page["page"], "status": "changed" if page["current"] else "new",
+                                    "old": page["current"], "new": value})
+                    rows[:] = [r for r in rows if r["page"] != page["page"]] + [{"page": page["page"], "website": value}]
+                    page["current"] = value
+                result.update(changes=changes, ready=True)
+                result["sample"]["total"] = len(result["sample"]["rows"])
+                item.read(state="result", result=result, check=None)
+                return self.reply(200, item.view())
+            case "POST", ["again"]:
+                item.read(state="question", question=extract_question())
+                return self.reply(200, item.view())
+            case "POST", ["save"]:
+                if sent.get("revision") != item.revision or not (item.result and item.result["ready"]):
+                    return self.refuse(409, "The sample has changed since.", discovery=item.view())
+                new = award(f"new_{len(s.awards)}", item.name, item.url, [edition("Winners")], origin="added", version=1)
+                s.awards.append(new)
+                del s.adding[item.id]
+                return self.reply(200, {"award": new})
+        self.refuse(404, "not found")
 
     def file(self, path: Path) -> None:
         if not path.resolve().is_relative_to(APP) or not path.is_file():
@@ -474,7 +703,31 @@ class Handler(BaseHTTPRequestHandler):
                 for item in s.jobs:
                     if item["id"] in s.collections:
                         s.collections[item["id"]].advance()
+                for item in s.adding.values():
+                    item.advance()
                 return self.reply(200, {"jobs": s.all_jobs()})
+            case "POST", ["jobs", jid, "stop"] if "-job-" in jid:
+                item = s.adding[jid.rsplit("-job-", 1)[0]]
+                if item.job_state == "running":
+                    item.job_state = "stopping"
+                return self.reply(200, item.job())
+            case "GET", ["discoveries"]:
+                keys = ("id", "name", "url", "state", "updated_at", "job")
+                return self.reply(200, {"discoveries": [{k: a.view()[k] for k in keys} for a in s.adding.values()]})
+            case "POST", ["discoveries"]:
+                key = self.headers.get("Idempotency-Key")
+                if key not in s.keys:
+                    if not sent.get("url", "").startswith("http"):
+                        return self.refuse(422, "Give the web address of the winners, finalists or books page (http:// or https://).")
+                    s.starts += 1
+                    item = Adding(f"d-new-{s.starts}", sent["name"], sent["url"], "working", pages=0)
+                    item.read(**({"state": "failed", "error": REFUSED_SITE} if "refused" in sent["name"].lower()
+                                 else {"state": "question", "question": extract_question()}))
+                    s.adding = {item.id: item, **s.adding}
+                    s.keys[key] = item.id
+                return self.reply(201, s.adding[s.keys[key]].view())
+            case _, ["discoveries", did, *rest] if did in s.adding:
+                return self.discovery(method, s.adding[did], rest, sent)
             case "POST", ["jobs", jid, "stop"] if jid in s.collections:
                 made = s.collections[jid]
                 if made.state == "running":

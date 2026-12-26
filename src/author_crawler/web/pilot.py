@@ -426,6 +426,36 @@ def award_book(number: int = Path(ge=0, le=999)):
                        f"<p>A winner of {year}: a patient novel about a garden, a kitchen and two sisters.</p>{link}")
 
 
+# A second award, for trying "Add award": each book has two outside links and
+# nothing to tell the author's from the publisher's, so discovery has to ask.
+
+_NEW_BOOKS = tuple(range(31, 39))
+
+
+def _new_page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(
+        f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title} | Harbor Book Prize</title>
+</head><body><nav><a href="/fake/newaward/">Winners</a></nav><main><h1>{title}</h1>{body}</main>
+<footer>The Harbor Book Prize reads independent books every year.</footer></body></html>""")
+
+
+@_fake.get("/newaward/")
+def new_award_home():
+    books = "".join(f'<li><a class="book" href="/fake/newaward/book/{b}/">Book number {b}</a></li>'
+                    for b in _NEW_BOOKS)
+    return _new_page("Our winners", f"<p>This year's winning books.</p><ul>{books}</ul>")
+
+
+@_fake.get("/newaward/book/{number}/")
+def new_award_book(number: int = Path(ge=0, le=999)):
+    if number not in _NEW_BOOKS:
+        return HTMLResponse("There is no such book.", 404)
+    return _new_page(f"Book number {number}",
+                     f"<p>A patient novel about a harbour, a ferry and two old friends who meet again. Entry {number}</p>"
+                     f'<div class="first"><a href="{escape(_author_link(number))}">Visit site</a></div>'
+                     f'<div class="second"><a href="https://press{number}.example/">Visit site</a></div>')
+
+
 @_fake.get("/{n}/")
 async def home(n: int = _NUMBER):
     text = "".join(f"<p>{_PARAGRAPH.format(n=n)}</p>" for _ in range(6))

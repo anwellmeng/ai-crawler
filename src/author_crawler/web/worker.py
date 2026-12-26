@@ -2,7 +2,8 @@
 
 Two contracts, one job: the pilot's (/internal/attempts/, `run`) and the job
 system's (/internal/work/, `run_job`, started with the argument "jobs"), which
-does a crawl or a rescan phase, or a collect (web/collect_worker.py). In the second the sites are named by number,
+does a crawl or a rescan phase, a collect (web/collect_worker.py) or a discover
+(web/discover_worker.py). In the second the sites are named by number,
 only finished results are sent, and a stop asked for by the person ("stopped")
 is told from a container being shut down, after which the job goes on.
 
@@ -54,7 +55,7 @@ FLUSH_EVERY = 10.0     # job system: seconds results gather before they are sent
 JOB_BATCH_BYTES = 8_000_000   # job system: of JSON as sent; the service takes 12 MB
 REFUSED = "the report for this website couldn't be accepted"
 _QUIET = ("author_crawler.crawl", "author_crawler.web.netguard",
-          "author_crawler.scrapers.engine", "author_crawler.scrapers.fetch")
+          "author_crawler.scrapers.engine", "author_crawler.scrapers.fetch", "author_crawler.scrapers.discover")
 _PEAK_FILES = (("cgroup v2", Path("/sys/fs/cgroup/memory.peak")),
                ("cgroup v1", Path("/sys/fs/cgroup/memory/memory.max_usage_in_bytes")))
 _PROC = Path("/proc")
@@ -156,6 +157,21 @@ class JobCoordinator(Coordinator):
 
     async def collected(self, item: dict) -> dict:
         return await self._post("/collected", {"generation": self.generation, **item})
+
+    async def discovery(self) -> dict:
+        return await self._post("/discovery", {"generation": self.generation})
+
+    async def saved(self, after: int) -> dict:
+        return await self._post("/saved", {"generation": self.generation, "after": after})
+
+    async def page(self, row: dict) -> dict:
+        return await self._post("/page", {"generation": self.generation, **row})
+
+    async def asked(self, question: dict) -> dict:
+        return await self._post("/asked", {"generation": self.generation, "question": question})
+
+    async def found(self, report: dict) -> dict:
+        return await self._post("/found", {"generation": self.generation, **report})
 
     async def sending(self, sites: list[dict], probes: int) -> dict:
         return await self._post("/sending", {"generation": self.generation, "sites": sites, "probes": probes})
@@ -668,7 +684,7 @@ def _signals(stop: _Stop, reason: str):
 
 async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
                   heartbeat_every: float = 20.0, flush_every: float = FLUSH_EVERY) -> int:
-    """Do one crawl, rescan or collect attempt of the job system and return the exit code."""
+    """Do one crawl, rescan, collect or discover attempt of the job system and return the exit code."""
     stop = _Stop()
     attempt = coordinator.attempt_id
     stats: dict = {}
@@ -678,12 +694,16 @@ async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
         try:
             claim = await stop.bounded(coordinator.claim())
             generation = claim["generation"]
-            collecting = claim["phase"] == "collect"  # editions then, not sites
-            work = await stop.bounded(coordinator.editions() if collecting else coordinator.all_sites())
-            _say(event="start", attempt=attempt, generation=generation, phase=claim["phase"],
-                 **{"editions" if collecting else "sites": len(work)})
-            counts["claimed"] = len(work)
-            if claim["phase"] not in ("crawl", "rescan", "collect"):
+            phase = claim["phase"]  # editions or a discovery then, not sites
+            if phase == "discover":
+                work = await stop.bounded(coordinator.discovery())
+                size = {"pages": work["pages"]}
+            else:
+                work = await stop.bounded(coordinator.editions() if phase == "collect" else coordinator.all_sites())
+                size = {"editions" if phase == "collect" else "sites": len(work)}
+                counts["claimed"] = len(work)
+            _say(event="start", attempt=attempt, generation=generation, phase=phase, **size)
+            if phase not in ("crawl", "rescan", "collect", "discover"):
                 outcome = "cannot_start"
             elif not work:
                 outcome = "done"
@@ -695,7 +715,13 @@ async def run_job(coordinator: JobCoordinator, *, resolve=None, connect=None,
                     async with guard:
                         browser.isolate(guard.url)
                         claim = {**claim, "max_seconds": claim["seconds_left"]}
-                        if collecting:
+                        if phase == "discover":
+                            from .discover_worker import Discover
+
+                            claim["max_seconds"] = min(claim["seconds_left"], claim["seconds"])
+                            database, kind = contextlib.nullcontext(), Discover
+                            options = (work,)
+                        elif phase == "collect":
                             from .collect_worker import Collect
 
                             database, kind = contextlib.nullcontext(), Collect

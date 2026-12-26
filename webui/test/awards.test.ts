@@ -54,7 +54,7 @@ describe('a collection among the jobs', () => {
   });
   it('says what is counted', () => {
     expect(describeJob(gathering())).toMatchObject({
-      headline: 'Collecting websites', detail: 'The BookFest, Fall 2024 · 3 of 10 editions checked', bar: { done: 3, total: 10 } });
+      headline: 'Collecting websites', detail: 'The BookFest, Fall 2024 · 4 pages read · 3 of 10 editions checked', bar: { done: 3, total: 10 } });
     expect(describeJob(gathering({ starting: true }))).toMatchObject({ headline: 'Starting…', detail: 'This usually takes one to two minutes.' });
     const done = { state: 'done' as const, websites: 170, editions: { done: 10, total: 10, complete: 5, partial: 2, failed: 3, stopped: 0 } };
     expect(describeJob(gathering(done))).toMatchObject({ headline: '170 websites found', detail: '5 complete · 2 partial · 3 failed' });

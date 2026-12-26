@@ -17,9 +17,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 2.1 Jobs, slots, claims, leases, watchdog | merged (#27) |
 | 2.2 Worker phases, paid-call records | merged (#28), live on the test service; one search of 10 made-up sites ran there on 25 December 2026 |
 | 2.3 React shell, upload, review, progress, results | merged (#29), live on the test service |
-| 3.1 Shared award library and collecting, the service's half | merged (#30); goes live together with 3.2 |
-| 3.2 Award library tab | this PR |
-| 3.3 Adding an award · 3.4 Import, share, history | next |
+| 3.1 Shared award library and collecting, the service's half | merged (#30), live on the test service |
+| 3.2 Award library tab | merged (#31), live on the test service |
+| 3.3 Adding an award | this PR |
+| 3.4 Import, share, history | next |
 | 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -80,7 +81,7 @@ For Stage 2: two jobs must not work on the same site at once (the claims see to 
 
 ## Jobs
 
-A job is one search over one run, or one collection of award editions (below); an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks.
+A job is one search over one run, one collection of award editions or one step of adding an award (both below); an attempt is one container's work on one phase of it. `web/jobs.py` has the rules and the state diagram, `migrations/0003_jobs.sql` the tables, `web/launch.py` Cloud Run and Cloud Tasks.
 
 - **Every job transaction takes one lock first** (advisory lock 781203), so the rules hold with several web instances. Anything that changes a `users` row takes it before that row (`web/people.py`), or the two can deadlock.
 - **Two places** for everyone together, oldest ready job first. `app.job_queue` holds what must be compared between people. Like `sessions` it isn't forced and has no grants: the service reaches it only through narrow functions, and a person learns only their position.
@@ -137,6 +138,30 @@ One visit to about three pages of each built-in award from Google Cloud, 25 Dece
 
 `/fake/award/` is a made-up award on the test service. Its author links lead to the made-up author sites only if `FAKE_AUTHORS_URL` in `deploy/pilot.env` is another address of the same service.
 
+## Adding an award
+
+`web/adding.py` (the rules), `web/discover_worker.py` (the container), `web/asking.py` (what the two must agree on), `migrations/0007_discovery.sql`; routes under `/api/discoveries`.
+
+- **The rules are the desktop's:** `discover`, `relabel` and `discovering`'s checks, unchanged. Claude isn't used here. `tests/unit/test_web_adding.py` adds twelve made-up sites both ways and compares questions, recipes, samples and corrections.
+- **A question ends the job**, so one that waits holds neither place and costs nothing. An answer or a correction starts a new job, and with it another one to two minutes until its container is up.
+- **Every page is saved before it is used** (`app.discovery_pages`), failed ones too, and is read from there ever after. So a new job comes to the same point without visiting the site again, and so does the one after a container that died. **Try again** forgets only the pages that failed.
+- **A question's id is a hash of what it asks.** If a replay came to another question, that one is asked; an old answer never reaches it. Asked the same again, or after 8 answers, it ends as failed.
+- **Private until approved.** Saving puts the definition, without findings or answers, in the shared library under an id nobody has used, and deletes the rest. So does discarding, and 14 days without a touch. Each result has a `revision`: a correction or a save made from an older one is refused (409, with what is there now).
+- **The container isn't trusted.** The service checks a recipe as it would an award file, and also that it is for the site the person gave, doesn't guess (`first_external`) and, after a correction, changes only the author's rule. It decides itself whether a result is ready.
+- **A start page that refuses our server** is said plainly, with the way out: the desktop app.
+- **Limits:** 5 unfinished ones a person, 20 steps an hour, 250 pages and 150 million characters each, 20 minutes a container.
+
+| Call | Does |
+|---|---|
+| `discovery` | What to do: the page to start from and the answers, or a correction to check. |
+| `saved` | The pages saved so far, some at a time. |
+| `page` | Saves one. Only the first version counts. |
+| `asked`, `found` | A question, or what was worked out. Once per attempt. |
+
+A page written by a script counts only if the browser sees at least 10 links on it (a rule of discovery's). A wrong answer about a page that isn't in the sample can't be corrected; discard and start over. Both as on the desktop.
+
+`/fake/newaward/` on the test service is a made-up award to try this with. It always asks.
+
 ## The page
 
 `webui/`: React and TypeScript, built by Vite into `src/author_crawler/web/static/app/` (not in git; `deploy/web.Dockerfile` builds it). Without it the service shows the plain page in `web/static/`. Its routes are in `web/screens.py`. The words for each state are in `webui/src/words.ts`, the choices before a search in `review.ts` and before a collection in `awards.ts`, starting one in `start.ts`, polling in `jobs.ts`.
@@ -147,6 +172,7 @@ One visit to about three pages of each built-in award from Google Cloud, 25 Dece
 - **Polling:** every 5 seconds while a search is going and the page is visible, otherwise never, so an open page doesn't keep the database awake.
 - **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4.
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
+- **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
 
 ```bash
 cd webui && npm ci --ignore-scripts

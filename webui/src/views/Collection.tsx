@@ -4,7 +4,7 @@ import { againChoices, titleOf } from '../awards';
 import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
 import { go } from '../router';
 import { COLLECTING, openReview, REVIEWING, startCollection } from '../start';
-import { Bar, Group, Heading, Problem, Tag } from '../ui';
+import { BackToLibrary, Bar, Group, Heading, Problem, Tag } from '../ui';
 import { describeJob, EDITION_TONE, EDITION_WORDS, ended, foundWords, editionCounts, plural, REFUSED, unread } from '../words';
 
 function EditionLine({ edition }: { edition: CollectedEdition }) {
@@ -212,7 +212,7 @@ export function Collection({ id }: { id: string }) {
   return (
     <>
       <Heading>{heading}</Heading>
-      <p><a href="#/awards">Back to the Award library</a></p>
+      <BackToLibrary />
       {gone && <div className="box"><p>This collection isn’t here any more.</p></div>}
       {!gone && <Problem error={loaded.error} retry={loaded.reload} />}
       {!found && !loaded.error && <p>Loading…</p>}

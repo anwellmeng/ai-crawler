@@ -1,4 +1,4 @@
-"""The routes of the award library, collecting, and reviews made from them."""
+"""The routes of the award library, collecting, reviews made from them, and adding an award."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
-from . import collecting, library, reviews
+from . import adding, asking, collecting, library, reviews
 from .common import Unprocessable
 
 _AwardId = Field(pattern=r"^[a-z0-9_]{1,80}$")
@@ -48,6 +48,26 @@ class Review(_Body):
     awards: list[Reviewed] | None = Field(None, min_length=1, max_length=collecting.MAX_AWARDS)
     job: str | None = Field(None, max_length=100)
     award: str | None = Field(None, pattern=r"^[a-z0-9_]{1,80}$")
+
+
+class Discovery(_Body):
+    url: str = Field(max_length=asking.MAX_ADDRESS)
+    name: str = Field(max_length=500)
+
+
+class Answer(_Body):
+    question_id: str = Field(max_length=100)
+    picks: dict[str, StrictInt] | None = Field(None, max_length=asking.ASK_PAGES)
+    index: StrictInt | None = None
+
+
+class Check(_Body):
+    revision: StrictInt = Field(ge=0, le=1_000_000_000)
+    labels: dict[str, str | None | dict[str, StrictBool]] = Field(max_length=asking.ASK_PAGES)
+
+
+class Revision(_Body):
+    revision: StrictInt = Field(ge=0, le=1_000_000_000)
 
 
 def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotency_key) -> None:
@@ -118,3 +138,66 @@ def register(app: FastAPI, *, store, jobs, person, known, job_errors, idempotenc
             name, text = reviews.websites_csv(store, who["id"], known(review_id))
         return Response(text, media_type="text/csv; charset=utf-8",
                         headers={"content-disposition": f'attachment; filename="{name}"'})
+
+    # ── Adding an award ───────────────────────────────────────────────────────
+
+    def needed_key(request: Request) -> str:
+        key = idempotency_key(request)
+        if key is None:
+            raise HTTPException(422, "an Idempotency-Key header is needed")
+        return key
+
+    def current(who: dict, act):
+        """act(), or what the discovery holds now when what was said no longer fits it."""
+        with errors(needs_jobs=True):
+            try:
+                return act()
+            except adding.Stale as exc:
+                return JSONResponse({"detail": str(exc),
+                                     "discovery": adding.view(jobs, who["id"], exc.discovery_id)}, 409)
+
+    @app.get("/api/discoveries")
+    def list_discoveries(who: dict = Depends(person)):
+        with errors(needs_jobs=True):
+            return adding.listing(jobs, who["id"])
+
+    @app.post("/api/discoveries", status_code=201)
+    def start_discovery(body: Discovery, request: Request, who: dict = Depends(person)):
+        key = needed_key(request)
+        return current(who, lambda: adding.start(jobs, who["id"], body.url, body.name, key))
+
+    @app.get("/api/discoveries/{discovery_id}")
+    def get_discovery(discovery_id: str, who: dict = Depends(person)):
+        with errors(needs_jobs=True):
+            return adding.view(jobs, who["id"], known(discovery_id))
+
+    @app.post("/api/discoveries/{discovery_id}/answer")
+    def answer_discovery(discovery_id: str, body: Answer, request: Request, who: dict = Depends(person)):
+        key, found = needed_key(request), known(discovery_id)
+        return current(who, lambda: adding.answer(jobs, who["id"], found, body.question_id, body.picks,
+                                                  body.index, key))
+
+    @app.post("/api/discoveries/{discovery_id}/check")
+    def check_discovery(discovery_id: str, body: Check, request: Request, who: dict = Depends(person)):
+        key, found = needed_key(request), known(discovery_id)
+        return current(who, lambda: adding.check(jobs, who["id"], found, body.revision, body.labels, key))
+
+    @app.post("/api/discoveries/{discovery_id}/again")
+    def retry_discovery(discovery_id: str, request: Request, who: dict = Depends(person)):
+        key, found = needed_key(request), known(discovery_id)
+        return current(who, lambda: adding.again(jobs, who["id"], found, key))
+
+    @app.post("/api/discoveries/{discovery_id}/save")
+    def save_discovery(discovery_id: str, body: Revision, who: dict = Depends(person)):
+        found = known(discovery_id)
+
+        def act():
+            award = adding.save(jobs, who["id"], found, body.revision)
+            return {"award": collecting.award(store, who["id"], award)}
+        return current(who, act)
+
+    @app.delete("/api/discoveries/{discovery_id}", status_code=204)
+    def discard_discovery(discovery_id: str, who: dict = Depends(person)):
+        with errors(needs_jobs=True):
+            adding.discard(jobs, who["id"], known(discovery_id))
+        return Response(status_code=204)

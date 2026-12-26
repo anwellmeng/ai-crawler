@@ -26,7 +26,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 from bs4 import BeautifulSoup
 from bs4.element import Tag
 
-from ..utils import is_blocked_url, page_key, site
+from ..utils import derive_name, is_blocked_url, page_key, site
 from .engine import ordinal, pagination_url, run_recipe, RunResult
 from .fetch import FetchError, Fetcher, Page, make_fetcher
 from .recipe import Pagination, RecipeError, Rule, load_recipe, recipe_to_dict
@@ -70,7 +70,6 @@ RULE_STRAY = 0.1
 FEATURES_PER_TYPE = 6
 DISCOVER_CONCURRENCY = 3
 DISCOVER_DELAY = 0.25
-GENERIC_SUBDOMAINS = frozenset({"store", "shop", "news", "blog", "awards"})   # no use as a recipe name
 CONTEXT_CHARS = 150      # text around an outside link, for Claude's evidence
 MIN_LIST_PAGE_SITES = 10   # distinct sites in one repeated block that make a sampled page an author LIST, not a book page
                            # (a detail page may carry 5 or 6 outside links; a list of winners has far more)
@@ -1667,13 +1666,6 @@ def _describe_pagination(p: dict) -> str:
     if p["type"] == "query":
         return f"pages by ?{p['param']}= (step {p['step']})"
     return "the 'next' link " + (p["rule"].get("text") or p["rule"].get("selector", ""))
-
-
-def derive_name(url: str) -> str:
-    """Host without www., first label (after a generic subdomain such as "store."), anything but letters and digits as '_'."""
-    labels = site(url).split(".")
-    label = labels[1] if len(labels) >= 3 and labels[0] in GENERIC_SUBDOMAINS else labels[0]
-    return re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_") or "site"
 
 
 async def discover(

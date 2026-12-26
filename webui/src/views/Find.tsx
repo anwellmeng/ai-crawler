@@ -68,7 +68,7 @@ const RUN_WORDS: Record<Run['state'], [string, '' | 'good' | 'caution' | 'bad']>
 function RecentRun({ run }: { run: Run }) {
   const { jobs } = useSession();
   const state = useJobs();
-  const live = state.jobs.find((j): j is SearchJob => j.kind !== 'collect' && j.run_id === run.id);
+  const live = state.jobs.find((j): j is SearchJob => j.kind === 'search' && j.run_id === run.id);
   const job = live && (!run.job || live.created_at >= run.job.created_at) ? live : run.job;
   const going = job ? !ended(job) : run.state === 'running';
   const current = going ? 'running' : job ? (job.state === 'done' ? 'finished' : job.state as 'stopped' | 'failed') : run.state;

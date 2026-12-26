@@ -7,7 +7,10 @@ only analyses, of sites whose paid request was recorded first. A collect
 container (the crawl image too) reports, for an edition it began, the author
 websites it found; the service decides which are kept and what state the edition
 is in. Sites and editions are named by their place in the attempt's list, so
-nothing else can be named at all.
+nothing else can be named at all. A discover container (the crawl image again)
+saves the pages it reads and reports a question or what it found, all of it
+bounded here; the service names the question, checks the recipe as any award
+file is checked and decides whether it is ready.
 
 Writes go through jobs.as_attempt, a few statements each, so the lock every job
 shares is not held for long. No crawler dependency is imported.
@@ -16,16 +19,18 @@ shares is not held for long. No crawler dependency is imported.
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from psycopg.types.json import Jsonb
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from .. import awards, collect
 from ..config import HOSTED_MARKDOWN_LIMIT
 from ..diagnostics import redact
 from ..emails import page_marker, split_pages
 from ..utils import clean_url, is_blocked_url, page_key, site
+from . import adding, asking
 from .jobs import Jobs, Refused
 from .workspace import _send
 
@@ -475,5 +480,259 @@ def collected(jobs: Jobs, attempt_id: UUID, token: str, generation: int, n: int,
     return {"stop": stop}
 
 
+# ── Discovering ───────────────────────────────────────────────────────────────
+
+SAVED_BYTES = 8_000_000        # of pages in one reply of saved()
+SAVED_PAGES = 50
+
+
+def _storable(text: str) -> str:
+    """Refused, not altered: the container uses exactly what it saved."""
+    if "\x00" in text:
+        raise ValueError("NUL")
+    text.encode("utf-8")
+    return text
+
+
+def _web(url: str) -> str:
+    """An http(s) address that the rest of the app can read."""
+    if not asking.address(url):
+        raise ValueError("not a web address")
+    page_key(url)
+    site(url)
+    return url
+
+
+def _String(limit: int):
+    return Annotated[str, Field(max_length=limit), AfterValidator(_storable)]
+
+
+_Url = Annotated[str, Field(max_length=asking.MAX_ADDRESS), AfterValidator(_web)]
+_Title = _String(asking.TITLE)
+_LinkText = _String(asking.LINK_TEXT)
+_Context = _String(asking.CONTEXT)
+_Line = _String(asking.LINE)
+_Long = _String(asking.LINE + asking.MAX_ADDRESS)
+_Count = Annotated[int, Field(ge=0, le=1_000_000)]
+_Status = Annotated[int, Field(ge=0, le=999)]
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class SavedPage(_Strict):
+    generation: int = Field(ge=1)
+    fetcher: Literal["requests", "browser"]
+    url: _String(asking.MAX_ADDRESS)
+    final_url: _String(asking.MAX_ADDRESS) | None
+    status: _Status | None
+    html: _String(asking.MAX_PAGE) | None
+    error: _String(asking.MAX_ERROR) | None
+    error_status: _Status | None
+
+
+class _AskedLink(_Strict):
+    url: _Url
+    text: _LinkText
+    label: _LinkText
+    context: _Context
+
+
+class _ListLink(_Strict):
+    url: _Url
+    text: _LinkText
+    in_chrome_region: bool
+
+
+class _AskedPage(_Strict):
+    page: _Url
+    title: _Title
+    links: list[_AskedLink] = Field(max_length=asking.ASK_LINKS)
+
+
+class _Extract(_Strict):
+    kind: Literal["extract"]
+    text: _Line
+    pages: list[_AskedPage] = Field(min_length=1, max_length=asking.ASK_PAGES)
+
+
+class _Structure(_Strict):
+    kind: Literal["structure"]
+    text: _Line
+    page: _Url
+    title: _Title
+    links: list[_ListLink] = Field(max_length=asking.ASK_LINKS)
+
+
+class Asked(_Strict):
+    generation: int = Field(ge=1)
+    question: _Extract | _Structure
+
+
+class _Publisher(_Strict):
+    link: _Url
+    page: _Url
+    reason: _Line
+
+
+class _Sample(_Strict):
+    total: _Count
+    pages_fetched: _Count
+    failed: _Count
+    no_match: _Count
+    ambiguous: _Count
+    publishers: list[_Publisher] = Field(max_length=asking.MAX_PUBLISHERS)
+
+
+class _ResultPage(_Strict):
+    page: _Url
+    title: _Title
+    current: _Url | None
+    links: list[_AskedLink] = Field(max_length=asking.ASK_LINKS)
+
+
+class _Finding(_Strict):
+    step: _Line
+    choice: _Line
+    evidence: _Line
+    confidence: _Line
+
+
+class _Unsettled(_Strict):
+    step: _Line
+    message: _Line
+    detail: _Line
+
+
+class _Conflict(_Strict):
+    page: _Url
+    problem: _Long
+
+
+class Found(_Strict):
+    generation: int = Field(ge=1)
+    recipe: dict | None
+    rule: _Line
+    confidence: _String(20)
+    reason: _Line
+    sample: _Sample
+    pairs: list[Annotated[list[_Url], Field(min_length=2, max_length=2)]] = Field(max_length=asking.MAX_PAIRS)
+    pages: list[_ResultPage] = Field(max_length=asking.ASK_PAGES)
+    findings: list[_Finding] = Field(max_length=asking.MAX_FINDINGS)
+    unsettled: list[_Unsettled] = Field(max_length=asking.MAX_UNSETTLED)
+    conflicts: list[_Conflict] = Field(max_length=asking.MAX_CONFLICTS)
+    unchecked: list[_Url] = Field(max_length=asking.MAX_UNCHECKED)
+    warnings: list[_Long] = Field(max_length=asking.MAX_WARNINGS)
+
+
+def _discovering(conn, attempt_id: UUID, *, lock: bool = False) -> tuple[dict, dict]:
+    """(the attempt, its discovery), or Invalid for another phase."""
+    attempt = _attempt(conn, attempt_id)
+    if attempt["phase"] != "discover":
+        raise Invalid("this attempt discovers nothing")
+    row = conn.execute("SELECT d.* FROM app.jobs j JOIN app.discoveries d ON d.owner_id = j.owner_id "
+                       "AND d.id = j.discovery_id WHERE j.id = %s" + (" FOR UPDATE OF d" if lock else ""),
+                       (attempt["job_id"],)).fetchone()
+    return attempt, row
+
+
+def _stopping(conn, job_id: UUID) -> bool:
+    return conn.execute("SELECT stop_requested FROM app.jobs WHERE id = %s", (job_id,)).fetchone()["stop_requested"]
+
+
+def discovery(jobs: Jobs, attempt_id: UUID, token: str, generation: int) -> dict:
+    """What a discover attempt is to do."""
+    with jobs.reading(attempt_id, token, generation) as conn:
+        _, row = _discovering(conn, attempt_id)
+        saved = conn.execute("SELECT count(*) AS n FROM app.discovery_pages WHERE discovery_id = %s",
+                             (row["id"],)).fetchone()["n"]
+    check = row["checking"] is not None
+    return {"mode": "check" if check else "discover", "url": row["url"], "name": row["name"],
+            "award_id": row["award_id"], "answers": row["answers"], "recipe": row["recipe"] if check else None,
+            "labels": {e["page"]: e["value"] for e in row["checking"].values()} if check else {},
+            "pages": saved}
+
+
+def saved(jobs: Jobs, attempt_id: UUID, token: str, generation: int, after: int) -> dict:
+    """The discovery's saved pages after number `after`, in order, and where to
+    ask from next (None at the end)."""
+    with jobs.reading(attempt_id, token, generation) as conn:
+        _, row = _discovering(conn, attempt_id)
+        listed = conn.execute("SELECT n, coalesce(octet_length(html), 0) AS size FROM app.discovery_pages "
+                              "WHERE discovery_id = %s AND n > %s ORDER BY n LIMIT %s",
+                              (row["id"], min(after, 2**62), SAVED_PAGES + 1)).fetchall()
+        taken, size = [], 0
+        for entry in listed[:SAVED_PAGES]:
+            if taken and size + entry["size"] > SAVED_BYTES:
+                break
+            taken.append(entry["n"])
+            size += entry["size"]
+        pages = conn.execute("SELECT fetcher, url, final_url, status, html, error, error_status "
+                             "FROM app.discovery_pages WHERE discovery_id = %s AND n = ANY(%s::bigint[]) ORDER BY n",
+                             (row["id"], taken)).fetchall()
+    return {"pages": pages, "next": taken[-1] if len(taken) < len(listed) else None}
+
+
+def page(jobs: Jobs, attempt_id: UUID, token: str, item: SavedPage) -> dict:
+    """Keep a page the container has read, once. Past the limit on size it is kept
+    as a page that was left out, and "full" says so."""
+    good = item.html is not None and item.error is None and item.final_url is not None
+    if not (asking.address(item.url) and (asking.address(item.final_url) if good else item.html is None
+                                          and item.error)):
+        raise Invalid("not a page")
+    with jobs.as_attempt(attempt_id, token, item.generation) as conn:
+        attempt, row = _discovering(conn, attempt_id)
+        held = conn.execute("SELECT error FROM app.discovery_pages WHERE discovery_id = %s AND fetcher = %s "
+                            "AND md5(url) = md5(%s)", (row["id"], item.fetcher, item.url)).fetchone()
+        if held is None:
+            used = conn.execute("SELECT count(*) AS n, coalesce(sum(length(html)), 0) AS size "
+                                "FROM app.discovery_pages WHERE discovery_id = %s", (row["id"],)).fetchone()
+            if used["n"] >= asking.MAX_PAGES:
+                return {"stop": False, "full": True}  # nothing more is kept, so nothing more is used
+            full = good and used["size"] + len(item.html) > asking.MAX_CHARS
+            conn.execute(
+                "INSERT INTO app.discovery_pages (owner_id, discovery_id, fetcher, url, final_url, status, html, "
+                "error, error_status) VALUES (app.current_user_id(), %s, %s, %s, %s, %s, %s, %s, %s)",
+                (row["id"], item.fetcher, item.url, None if full else item.final_url,
+                 None if full else item.status, None if full else item.html,
+                 asking.FULL if full else item.error, None if full else item.error_status))
+            # A new page is progress: an attempt that dies after one isn't a wasted try.
+            conn.execute("UPDATE app.attempts SET finished_sites = finished_sites + 1 WHERE id = %s", (attempt_id,))
+        else:
+            full = held["error"] == asking.FULL
+        return {"stop": _stopping(conn, attempt["job_id"]), "full": full}
+
+
+def asked(jobs: Jobs, attempt_id: UUID, token: str, generation: int, question: dict) -> dict:
+    """Discovery has a question: it waits for the person, and the attempt is over."""
+    question = {"id": asking.question_id(question), **question}
+    with jobs.as_attempt(attempt_id, token, generation) as conn:
+        attempt, row = _discovering(conn, attempt_id, lock=True)
+        if row["reported"] == attempt_id:
+            return {"stop": False}  # said again
+        if row["state"] != "working" or row["checking"] is not None:
+            raise Invalid("no question is wanted")
+        if _stopping(conn, attempt["job_id"]):
+            return {"stop": True}
+        adding.ask(conn, row, question, attempt_id)
+    return {"stop": False}
+
+
+def found(jobs: Jobs, attempt_id: UUID, token: str, report: Found) -> dict:
+    """What a discovery or a correction check came to."""
+    with jobs.as_attempt(attempt_id, token, report.generation) as conn:
+        attempt, row = _discovering(conn, attempt_id, lock=True)
+        if row["reported"] == attempt_id:
+            return {"stop": False}
+        if row["state"] != "working":
+            raise Invalid("no result is wanted")
+        if _stopping(conn, attempt["job_id"]):
+            return {"stop": True}
+        adding.take(conn, row, report.model_dump(exclude={"generation"}), attempt_id)
+    return {"stop": False}
+
+
 __all__ = ["Invalid", "Refused", "Probe", "pages", "sending", "results", "editions", "begin", "collected",
+           "SavedPage", "Asked", "Found", "discovery", "saved", "page", "asked", "found",
            "PAGE_SITES", "PAGE_BYTES", "MARKDOWN_LIMIT", "RESULTS_LIMIT"]
