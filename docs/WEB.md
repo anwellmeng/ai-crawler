@@ -19,8 +19,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 2.3 React shell, upload, review, progress, results | merged (#29), live on the test service |
 | 3.1 Shared award library and collecting, the service's half | merged (#30), live on the test service |
 | 3.2 Award library tab | merged (#31), live on the test service |
-| 3.3 Adding an award | this PR |
-| 3.4 Import, share, history | next |
+| 3.3 Adding an award | merged (#33), live on the test service |
+| 3.4 Import, share, history, restore, remove | this PR |
 | 4 Results and protection (with the Mac step for refused sites) · 5 Pilot and cutover | not started |
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money.
@@ -162,6 +162,18 @@ A page written by a script counts only if the browser sees at least 10 links on 
 
 `/fake/newaward/` on the test service is a made-up award to try this with. It always asks.
 
+## Sharing awards
+
+`web/shelf.py`, `migrations/0008_award_history.sql`; routes under `/api/awards`. The rules for files are `sharing.py`'s, as on the desktop.
+
+- **Everyone may change the library, and every change can be undone.** Each one is a new row in `app.award_versions`, made from the version the person had on screen (409 with the award as it is now, or `null` if it has gone). Restoring adds a version too.
+- **An award file** holds the setup only: no websites, contacts, costs or names.
+- **Import** has two steps and keeps nothing between them: the page sends the file again with the choice and the preview's `stamp`. If the file or the library is no longer what the preview showed, nothing is saved and a new preview comes back.
+- **The same file twice** adds nothing: an award that equals the file under another id counts as there, and so does one whose winners pages already include the file's. **Keep both** never takes an id that was ever used.
+- **A file is a stranger's.** Whatever is odd about it is a 422 that names the file; nothing about it is logged. Beyond the desktop's checks it refuses characters Postgres can't hold, very long texts (the private-data check is slow on them), definitions over 1.9 MB, and a recipe given as text, which `load_recipe` would read as a path.
+- **Removing** hides an award that isn't built in. What people collected from it stays theirs, and can be looked at, reviewed and saved. A built-in award that was changed goes back with **Restore the built-in version**.
+- **Names:** a person can read only their own row in `users`, so `app.award_changer` gives the name of who made a version, and nothing else.
+
 ## The page
 
 `webui/`: React and TypeScript, built by Vite into `src/author_crawler/web/static/app/` (not in git; `deploy/web.Dockerfile` builds it). Without it the service shows the plain page in `web/static/`. Its routes are in `web/screens.py`. The words for each state are in `webui/src/words.ts`, the choices before a search in `review.ts` and before a collection in `awards.ts`, starting one in `start.ts`, polling in `jobs.ts`.
@@ -173,6 +185,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Results** look mail domains up as they are read (15 seconds at most per request, the page asks again). Until a domain is answered its addresses are `unverified`. Choosing, blocking and exporting come in stage 4.
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 - **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
+- **Sharing:** `#/import`, and in an award's Details the file, the history and removing; words in `sharing.ts`, changes in `start.ts`. An award that somebody removed while it was ticked, planned or open is dropped with a sentence (`settle` and `drop` in `awards.ts`).
 
 ```bash
 cd webui && npm ci --ignore-scripts

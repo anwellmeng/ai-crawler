@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, type Award, type AwardEdition } from '../api';
+import type { Award, AwardEdition } from '../api';
 import { collectBody, tickedKeys, titleOf, withoutComplete } from '../awards';
-import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
+import { useJobs, useMemoryChanges, useRestoreScroll, useSession } from '../context';
 import { COLLECTING, startCollection } from '../start';
-import { BackToLibrary, Group, Heading, Problem } from '../ui';
+import { BackToLibrary, Dropped, Group, Heading, Problem } from '../ui';
+import { useAwards } from './Awards';
 import { day, EDITION_WORDS, plural } from '../words';
 
 function known(edition: AwardEdition): string {
@@ -20,6 +21,7 @@ function Choices({ award, ticked }: { award: Award; ticked: () => void }) {
   const set = (keys: string[]) => {
     memory.ticks.set(award.id, new Set(keys));
     memory.note = undefined;
+    memory.dropped = [];
     ticked();
     session.changed();
   };
@@ -53,8 +55,8 @@ export function Choose() {
   const session = useSession();
   const memory = session.awards;
   useMemoryChanges();
-  const { version, pending } = useJobs();
-  const loaded = useLoad('awards', api.awards, version);
+  const { pending } = useJobs();
+  const loaded = useAwards();
   const page = useRef<HTMLDivElement>(null);
   const [focusFirst, setFocusFirst] = useState(0);
   const awards = (loaded.data?.awards ?? []).filter((a) => memory.plan.includes(a.id) && !a.needs_start_pages);
@@ -74,7 +76,8 @@ export function Choose() {
   const empty = !memory.plan.length || (!!loaded.data && !awards.length);
   useEffect(() => {
     if (!empty) return;
-    memory.notice = 'No awards are chosen. Tick the ones you want, then choose editions.';
+    // What went is said there already.
+    memory.notice = memory.dropped.length ? '' : 'No awards are chosen. Tick the ones you want, then choose editions.';
     location.replace('#/awards');
   }, [empty, memory]);
   useRestoreScroll(!!loaded.data);
@@ -114,6 +117,7 @@ export function Choose() {
         <div ref={page} className="choosing">
           {awards.map((award) => <Choices key={award.id} award={award} ticked={() => setChanged([])} />)}
           <div className="box footer">
+            <Dropped />
             {changed.map((name) => (
               <div className="note caution" role="alert" key={name}>{name} was changed by somebody since you looked. Check the editions.</div>
             ))}

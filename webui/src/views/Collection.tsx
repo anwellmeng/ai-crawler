@@ -4,7 +4,7 @@ import { againChoices, titleOf } from '../awards';
 import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession } from '../context';
 import { go } from '../router';
 import { COLLECTING, openReview, REVIEWING, startCollection } from '../start';
-import { BackToLibrary, Bar, Group, Heading, Problem, Tag } from '../ui';
+import { BackToLibrary, Bar, Dropped, Group, Heading, Problem, Tag } from '../ui';
 import { describeJob, EDITION_TONE, EDITION_WORDS, ended, foundWords, editionCounts, plural, REFUSED, unread } from '../words';
 
 function EditionLine({ edition }: { edition: CollectedEdition }) {
@@ -72,6 +72,7 @@ function Going({ found, job, heading }: { found: Found; job: CollectJob; heading
 /** The sample's choices, back as they were made. */
 function editEditions(session: ReturnType<typeof useSession>, found: Found) {
   session.awards.plan = found.chosen.map((c) => c.id);
+  for (const award of found.awards) session.awards.names.set(award.id, award.name);
   for (const choice of found.chosen) {
     session.awards.ticks.set(choice.id, new Set(choice.editions));
     // A change since the sample is news, unless it has been told already.
@@ -89,7 +90,7 @@ function Sample({ found }: { found: Found }) {
   const award = found.awards[0];
   const edition = award?.editions[0];
   const worked = found.job.state === 'done' && found.pairs.length > 0;
-  const awards = againChoices(found.chosen, session.awards.seen);
+  const awards = againChoices(found.chosen, session.awards.seen, session.awards.gone);
   const count = awards.reduce((n, c) => n + c.editions.length, 0);
   const collect = () => {
     const names = awards.map((c) => found.awards.find((a) => a.id === c.id)?.name ?? c.id);
@@ -139,6 +140,7 @@ function Ended({ found }: { found: Found }) {
   const again = () => {
     const memory = session.awards;
     memory.plan = found.awards.map((a) => a.id);
+    for (const award of found.awards) memory.names.set(award.id, award.name);
     for (const award of left) {
       // With nothing left, the usual ticks apply.
       if (leftCount) memory.ticks.set(award.id, new Set(award.keys));
@@ -213,6 +215,7 @@ export function Collection({ id }: { id: string }) {
     <>
       <Heading>{heading}</Heading>
       <BackToLibrary />
+      <Dropped />
       {gone && <div className="box"><p>This collection isn’t here any more.</p></div>}
       {!gone && <Problem error={loaded.error} retry={loaded.reload} />}
       {!found && !loaded.error && <p>Loading…</p>}

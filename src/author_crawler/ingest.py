@@ -241,11 +241,13 @@ def read_list(csv_path: Path | str | None = None) -> ListPlan:
 MAX_FILE_NAME = 120
 
 
-def plan_from_collections(collection_ids) -> ListPlan:
+def plan_from_collections(collection_ids, kept: dict | None = None) -> ListPlan:
     """The list a review and a run take from collected editions of one or several awards: one site per
     `page_key`, in the order of the ids given, each with every page it was found on and the (award, edition,
     page) behind it. Only complete and partial collections that are not samples can be planned: anything else
-    raises ListError with a sentence fit to show. Reads the database; writes nothing."""
+    raises ListError with a sentence fit to show. Reads the database; writes nothing.
+    `kept`: {(award id, edition key): (award name, edition label)} as they were when collected, for an
+    award or edition the library no longer has."""
     from . import awards   # not at the top: ingest is imported by the CLI before anything else
 
     ids = list(dict.fromkeys(int(i) for i in collection_ids))
@@ -267,14 +269,17 @@ def plan_from_collections(collection_ids) -> ListPlan:
             "SELECT url, source_url FROM collection_sites WHERE collection_id = ? ORDER BY position", (cid,))]
             for cid in ids}
     library = {a.id: a for a in awards.library().awards}
+    kept = kept or {}
+    names = {award_id: name for (award_id, _), (name, _) in kept.items() if name}
     parts: dict[str, list[str]] = {}      # award id -> edition labels, in the order given
     for cid in ids:
         award_id, edition = rows[cid]["award_id"], rows[cid]["edition_key"]
         found = library.get(award_id)
-        label = next((e.label for e in found.editions if e.key == edition), edition) if found else edition
+        label = next((e.label for e in found.editions if e.key == edition), None) if found else None
+        label = label or kept.get((award_id, edition), (None, None))[1] or edition
         if label not in parts.setdefault(award_id, []):
             parts[award_id].append(label)
-    text = " + ".join(f"{library[a].name if a in library else a}: {', '.join(labels)}" for a, labels in parts.items())
+    text = " + ".join(f"{library[a].name if a in library else names.get(a, a)}: {', '.join(labels)}" for a, labels in parts.items())
     plan = ListPlan(file_name=text if len(text) <= MAX_FILE_NAME else text[:MAX_FILE_NAME - 1] + "\u2026")
     by_key: dict[str, PlannedSite] = {}
     blocked: set[str] = set()

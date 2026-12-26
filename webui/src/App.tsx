@@ -10,6 +10,7 @@ import { Choose } from './views/Choose';
 import { Collection } from './views/Collection';
 import { Discovery } from './views/Discovery';
 import { Find } from './views/Find';
+import { Import } from './views/Import';
 import { Results } from './views/Results';
 import { Review } from './views/Review';
 import { Run } from './views/Run';
@@ -119,6 +120,7 @@ function Shell() {
         {route.view === 'run' && route.id && <Run id={route.id} />}
         {route.view === 'awards' && <Awards />}
         {route.view === 'choose' && <Choose />}
+        {route.view === 'import' && <Import />}
         {route.view === 'add' && (route.id ? <Discovery id={route.id} /> : <AddAward />)}
         {route.view === 'collection' && route.id && <Collection id={route.id} />}
         {route.view === 'results' && <Results id={route.id} />}

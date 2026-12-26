@@ -131,7 +131,7 @@ def from_collections(store, user_id: UUID, *, chosen: list[dict] | None = None, 
                 ids = collecting.job_ids(conn, job_id, award_id)
             with workspace.open_collections(conn, ids=ids, pairs=True):
                 try:
-                    plan = plan_from_collections(ids)
+                    plan = plan_from_collections(ids, collecting.names(conn, ids))
                 except ListError as exc:
                     raise Conflict(exc.message) from None
         if len(plan.sites) > upload.MAX_SITES:

@@ -54,7 +54,43 @@ export interface Award {
   editions: AwardEdition[];
   saved: { job: string; date: string; sites: number; editions: number } | null;
 }
-export interface Awards { awards: Award[]; problems: { id: string; message: string }[] }
+/** Who did something to the shared library, and when. */
+export interface By { by: string | null; you: boolean; at: string }
+export interface RemovedAward extends By { id: string; name: string; site: string; version: number; restore: number }
+export interface Awards { awards: Award[]; problems: { id: string; message: string }[]; removed?: RemovedAward[] }
+
+export interface AwardVersion extends By {
+  version: number;
+  change: 'start pages' | 'added' | 'imported' | 'edited' | 'restored' | 'removed';
+  /** No definition of its own: the award was removed, or went back to the built-in one. */
+  removed: boolean;
+  name: string | null;
+  editions: number | null;
+  current: boolean;
+  usable: boolean;
+}
+export interface AwardVersions { id: string; version: number; built_in: boolean; versions: AwardVersion[] }
+
+export type ImportChoice = 'save' | 'replace' | 'keep_both';
+export interface Differences {
+  only_in_file: string[];
+  only_here: string[];
+  in_both: string[];
+  recipe_same: boolean;
+  name_same: boolean;
+  start_pages_kept: boolean;
+}
+export interface ImportPreview {
+  award: { id: string; name: string; site: string; editions: number; first_labels: string[]; input: boolean };
+  case: 'new' | 'same_builtin' | 'same_local' | 'differs_builtin' | 'differs_local';
+  choices: ImportChoice[];
+  stamp: string;
+  version: number;
+  removed: By | null;
+  last_change: By | null;
+  comparison: Differences | null;
+  copy: { id: string; name: string } | null;
+}
 
 export interface CollectChoice { id: string; version: number; mode: 'all' | 'new' | 'custom'; editions: string[] }
 export interface CollectBody { awards: CollectChoice[]; sample: boolean }
@@ -244,6 +280,13 @@ export function onUnauthorized(handler: () => void): void { unauthorized = handl
 const TIMEOUT_MS = 30_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 
+/** Capitalised, unless it begins with the name of the file just sent: that stays
+ * as the person has it. The service drops leading dots and may cut a long name. */
+function sentence(text: string, sent?: string): string {
+  const name = sent ? decodeURIComponent(sent).replace(/^[.\s]+/, '').slice(0, 40) : '';
+  return name && text.startsWith(name) ? text : text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 async function request<T>(method: string, path: string, options: {
   json?: unknown; body?: Blob; headers?: Record<string, string>; timeout?: number;
 } = {}): Promise<T> {
@@ -276,13 +319,20 @@ async function request<T>(method: string, path: string, options: {
   if (!reply.ok) {
     const detail = (data as { detail?: unknown } | null)?.detail;
     const text = typeof detail === 'string' ? detail : 'Something went wrong. Try again.';
-    throw new ApiError(reply.status, text.charAt(0).toUpperCase() + text.slice(1), data);
+    throw new ApiError(reply.status, sentence(text, headers['X-File-Name']), data);
   }
   return data as T;
 }
 
 const id = encodeURIComponent;
 const keyed = (key: string) => ({ 'Idempotency-Key': key });
+const sending = (file: File) => ({
+  body: file,
+  headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) },
+  timeout: UPLOAD_TIMEOUT_MS,
+});
+/** A plain link: the browser downloads it. */
+export const awardFileHref = (award: string) => `/api/awards/${id(award)}/file`;
 
 export const api = {
   me: () => request<Me>('GET', '/api/me'),
@@ -295,11 +345,7 @@ export const api = {
 
   reviews: () => request<{ reviews: ReviewRow[] }>('GET', '/api/reviews'),
   review: (review: string) => request<Review>('GET', `/api/reviews/${id(review)}`),
-  upload: (file: File) => request<Review>('POST', '/api/reviews', {
-    body: file,
-    headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) },
-    timeout: UPLOAD_TIMEOUT_MS,
-  }),
+  upload: (file: File) => request<Review>('POST', '/api/reviews', sending(file)),
   cancelReview: (review: string) => request<null>('DELETE', `/api/reviews/${id(review)}`),
   startReview: (review: string, body: StartBody, key: string) =>
     request<{ run_id: string; job: SearchJob }>('POST', `/api/reviews/${id(review)}/start`, { json: body, headers: keyed(key) }),
@@ -313,6 +359,14 @@ export const api = {
     request<{ collections: PastCollection[] }>('GET', `/api/awards/${id(award)}/collections`),
   startPages: (award: string, version: number, text: string) =>
     request<Award>('POST', `/api/awards/${id(award)}/start-pages`, { json: { version, text } }),
+  awardVersions: (award: string) => request<AwardVersions>('GET', `/api/awards/${id(award)}/versions`),
+  restoreAward: (award: string, version: number, to: number) =>
+    request<Award>('POST', `/api/awards/${id(award)}/restore`, { json: { version, to } }),
+  removeAward: (award: string, version: number) =>
+    request<{ removed: RemovedAward }>('POST', `/api/awards/${id(award)}/remove`, { json: { version } }),
+  previewImport: (file: File) => request<ImportPreview>('POST', '/api/awards/import', sending(file)),
+  importAward: (file: File, choice: ImportChoice, stamp: string) =>
+    request<{ award: Award }>('POST', `/api/awards/import?${new URLSearchParams({ choice, stamp })}`, sending(file)),
   collection: (job: string) => request<Collection>('GET', `/api/collections/${id(job)}`),
 
   discoveries: () => request<{ discoveries: DiscoveryRow[] }>('GET', '/api/discoveries'),

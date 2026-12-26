@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type DragEvent, type ReactNode, type Ref } from 'react';
 import { useMemoryChanges, useSession } from './context';
 import type { ApiError } from './api';
 
@@ -81,5 +81,50 @@ export function Group({ id, initial, summary, children }: {
       <summary>{summary}</summary>
       {children}
     </details>
+  );
+}
+
+/** A ref that takes the focus once, when `key` is what was asked to have it. */
+export function useFocus<T extends HTMLElement>(key: string) {
+  const memory = useSession().awards;
+  const ref = useRef<T>(null);
+  useEffect(() => {
+    if (memory.focus !== key || !ref.current) return;
+    memory.focus = '';
+    ref.current.focus();
+  });
+  return ref;
+}
+
+/** What has gone from the library while it was in use. */
+export function Dropped() {
+  const { dropped } = useSession().awards;
+  if (!dropped.length) return null;
+  return (
+    <div className="note caution" role="alert">
+      <div>{dropped.map((text) => <p key={text}>{text}</p>)}</div>
+    </div>
+  );
+}
+
+/** A file chosen or dropped. */
+export function DropBox({ title, hint, accept, disabled, inputRef, onFile, children }: {
+  title: string; hint: string; accept: string; disabled: boolean; inputRef?: Ref<HTMLInputElement>;
+  onFile: (file: File | undefined) => void; children?: ReactNode;
+}) {
+  const [over, setOver] = useState(false);
+  const drag = (event: DragEvent, on: boolean) => { event.preventDefault(); setOver(on); };
+  return (
+    <div className={`box drop ${over ? 'over' : ''}`} onDragOver={(e) => drag(e, true)} onDragLeave={(e) => drag(e, false)}
+         onDrop={(e) => { drag(e, false); onFile(e.dataTransfer.files[0]); }}>
+      <h2>{title}</h2>
+      <p>{hint}</p>
+      <label className="button primary file">
+        Choose a file
+        <input ref={inputRef} type="file" accept={accept} disabled={disabled}
+               onChange={(e) => { onFile(e.target.files?.[0]); e.target.value = ''; }} />
+      </label>
+      {children}
+    </div>
   );
 }

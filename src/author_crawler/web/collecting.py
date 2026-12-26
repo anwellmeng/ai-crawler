@@ -237,13 +237,20 @@ def _award_views(conn, current: library.Opened, listed) -> list[dict]:
 def listing(store, user_id: UUID) -> dict:
     with store.as_user(user_id) as conn, library.opened(conn) as current:
         return {"awards": _award_views(conn, current, current.library.awards),
+                "removed": library.removed(conn, current.removed),
                 "problems": [{"id": p["file"].removesuffix(awards.LOCAL_SUFFIX), "message": p["message"]}
                              for p in current.library.problems]}
 
 
 def award(store, user_id: UUID, award_id: str) -> dict:
     """One award as listing() shows it."""
-    with store.as_user(user_id) as conn, library.opened(conn) as current:
+    with store.as_user(user_id) as conn:
+        return view(conn, award_id)
+
+
+def view(conn, award_id: str) -> dict:
+    """award(), in a transaction that is already open."""
+    with library.opened(conn) as current:
         return _award_views(conn, current, [current.award(award_id)])[0]
 
 
@@ -363,6 +370,13 @@ def job_ids(conn, job_id: UUID, award_id: str | None) -> list[int]:
     if not ids:
         raise Conflict("No edition here has websites to review.")
     return ids
+
+
+def names(conn, ids: list[int]) -> dict:
+    """{(award id, edition key): (award name, label)} as these collections have them."""
+    return {(r["award_id"], r["edition_key"]): (r["award_name"], r["label"]) for r in conn.execute(
+        "SELECT award_id, edition_key, award_name, label FROM app.collections WHERE id = ANY(%s) ORDER BY id",
+        (ids,))}
 
 
 def source(conn, ids: list[int]) -> dict:

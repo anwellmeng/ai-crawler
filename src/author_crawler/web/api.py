@@ -23,6 +23,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
+from .. import awards
 from . import auth, award_routes, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
@@ -37,6 +38,7 @@ MAX_START_BODY = 4 * 1024 * 1024   # a start can name thousands of websites
 MAX_LABELS_BODY = 2 * 1024 * 1024  # corrections name every link of every sampled page
 _UPLOAD_PATH = "/api/reviews"
 _DISCOVERY_PATH = "/api/discoveries/"  # one discovery: its answers and corrections
+_IMPORT_PATH = "/api/awards/import"    # an award file
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
 SESSION_COOKIE = "__Host-session"
@@ -114,14 +116,17 @@ class _Guard:
         # The watchdog is a machine with a token of its own, and uses no cookie.
         elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
-        elif scope["method"] == "POST" and scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH)):
+        elif scope["method"] == "POST" and (scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH))
+                                            or scope["path"] == _IMPORT_PATH):
             try:
                 known = await asyncio.to_thread(self.signed_in, scope)
             except psycopg.Error:
                 return await refuse(503, "the database is unavailable; try again")
             if not known:
                 return await refuse(401, "not signed in")
-            if scope["path"] == _UPLOAD_PATH:
+            if scope["path"] == _IMPORT_PATH:
+                limit, too_large = awards.MAX_FILE_BYTES, "That file is too big to be an award."
+            elif scope["path"] == _UPLOAD_PATH:
                 limit, too_large = upload.MAX_UPLOAD, "That file is larger than 5 MB."
             elif scope["path"].startswith(_UPLOAD_PATH):
                 limit = MAX_START_BODY
