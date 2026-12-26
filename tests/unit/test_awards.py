@@ -14,7 +14,7 @@ from author_crawler.awards import Award, AwardError, load_award, save_award
 from author_crawler.config import RECIPES_DIR, bundled_recipes_dir
 
 ROOT = Path(config.__file__).resolve().parents[2]
-SIX = ["bookfest", "ibpa", "indie_excellence", "mca_store", "naiwe", "pageturner"]
+BUILT_IN = ["bookfest", "ibpa", "indie_excellence", "mca_store", "naiwe"]
 SITE = "https://awards.example.com"
 
 
@@ -37,14 +37,14 @@ TEMPLATE = {"template": SITE + "/{season}-{year}", "vars": {"season": {"values":
 
 
 class BundledTest(unittest.TestCase):
-    def test_all_six_load_from_the_source_tree(self):
+    def test_all_load_from_the_source_tree(self):
         found = awards.library()
-        self.assertEqual([a.id for a in found.awards], SIX)
+        self.assertEqual([a.id for a in found.awards], BUILT_IN)
         self.assertEqual(found.problems, ())
         self.assertTrue(all(a.origin == "built in" for a in found.awards))
         self.assertTrue(all(a.recipe.discovery is None for a in found.awards))
 
-    def test_all_six_load_from_a_faked_frozen_app(self):
+    def test_all_load_from_a_faked_frozen_app(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "author_crawler" / "recipes"
             target.mkdir(parents=True)
@@ -54,7 +54,7 @@ class BundledTest(unittest.TestCase):
             with patch.object(sys, "frozen", True, create=True), patch.object(sys, "_MEIPASS", tmp, create=True), \
                     patch.object(config, "RECIPES_DIR", Path(tmp) / "nowhere"):
                 self.assertEqual(bundled_recipes_dir(), target)
-                self.assertEqual([a.id for a in awards.library().awards], SIX)
+                self.assertEqual([a.id for a in awards.library().awards], BUILT_IN)
 
     def test_not_frozen_uses_the_source_recipes(self):
         self.assertEqual(bundled_recipes_dir(), RECIPES_DIR)
@@ -81,7 +81,7 @@ class BundledTest(unittest.TestCase):
                 json.dumps(recipe_dict(urls=[f"{SITE}/x"]) | {"name": "fresh"}), encoding="utf-8"))
             with self.assertLogs("author_crawler.awards", "WARNING") as logged:
                 found = awards.library(bundled=Path(tmp), local=Path(tmp) / "none")
-            self.assertEqual([a.id for a in found.awards], SIX + ["fresh"])
+            self.assertEqual([a.id for a in found.awards], BUILT_IN + ["fresh"])
             fresh = found.awards[-1]
             self.assertEqual((fresh.name, fresh.verified, fresh.origin), ("fresh", None, "built in"))
             self.assertEqual(len([m for m in logged.output if "fresh" in m]), 1)
@@ -103,7 +103,10 @@ class BundledTest(unittest.TestCase):
             with self.assertRaisesRegex(AwardError, "unknown key"):
                 awards.library(bundled=Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:   # editions that don't cover the seeds
-            self._bundle(tmp, lambda m, d: m["awards"]["pageturner"]["editions"].pop())
+            def short(m, d):
+                (d / "years.json").write_text(json.dumps(recipe_dict() | {"name": "years"}), encoding="utf-8")
+                m["awards"]["years"] = {"name": "Years", "editions": [{"key": "2024", "label": "2024", "urls": [f"{SITE}/2024"]}]}
+            self._bundle(tmp, short)
             with self.assertRaisesRegex(AwardError, "exactly the recipe's seeds"):
                 awards.library(bundled=Path(tmp))
         with tempfile.TemporaryDirectory() as tmp:
@@ -136,10 +139,15 @@ class EditionsTest(unittest.TestCase):
         self.assertEqual(self.keys("indie_excellence"), ["19th", "18th", "17th", "16th", "15th", "14th", "13th"])
         self.assertEqual(self.by_id["indie_excellence"].editions[0].label, "19th")
 
-    def test_pageturner_has_four_and_2025_holds_two_pages(self):
-        award = self.by_id["pageturner"]
-        self.assertEqual(self.keys("pageturner"), ["2022", "2023", "2024", "2025"])
-        self.assertEqual(len(award.editions[3].urls), 2)
+    def years(self):
+        """Declared editions, the last with two pages."""
+        pages = {"2022": ["a"], "2023": ["b"], "2024": ["c"], "2025": ["d", "e"]}
+        return load_award(award_dict(recipe=recipe_dict(urls=[f"{SITE}/{p}" for found in pages.values() for p in found]),
+                                     editions=[{"key": k, "label": k, "urls": [f"{SITE}/{p}" for p in found]} for k, found in pages.items()]))
+
+    def test_declared_editions_can_hold_several_pages(self):
+        award = self.years()
+        self.assertEqual([(e.key, len(e.urls)) for e in award.editions], [("2022", 1), ("2023", 1), ("2024", 1), ("2025", 2)])
         self.assertEqual(sum(len(e.urls) for e in award.editions), len(award.recipe.seeds.urls))
 
     def test_mca_store_has_one_edition_all(self):
@@ -157,9 +165,9 @@ class EditionsTest(unittest.TestCase):
         self.assertEqual({k for k, a in self.by_id.items() if a.verified}, {"bookfest", "mca_store"})
 
     def test_edition_urls_keep_edition_order_and_drop_repeats(self):
-        award = self.by_id["pageturner"]
+        award = self.years()
         urls = award.edition_urls(["2025", "2022"])      # asked out of order
-        self.assertEqual(urls[0], "https://pageturnerawards.com/2022-award-winners")
+        self.assertEqual(urls[0], f"{SITE}/a")
         self.assertEqual(len(urls), 3)
         self.assertEqual(award.edition_urls(["2022", "2022"]), urls[:1])
         with self.assertRaisesRegex(AwardError, "no edition 'nope'"):
@@ -343,26 +351,26 @@ class LibraryTest(unittest.TestCase):
 
     def test_nothing_local_lists_the_built_ins(self):
         found = awards.library(local=self.local)
-        self.assertEqual([a.id for a in found.awards], SIX)
+        self.assertEqual([a.id for a in found.awards], BUILT_IN)
 
     def test_a_local_copy_replaces_the_built_in_in_place(self):
-        data = self.copy_of("pageturner", name="My Page Turner")
-        self.write("pageturner.award.json", data)
+        data = self.copy_of("mca_store", name="My Mom's Choice")
+        self.write("mca_store.award.json", data)
         found = awards.library(local=self.local)
-        self.assertEqual([a.id for a in found.awards], SIX)
-        mine = [a for a in found.awards if a.id == "pageturner"][0]
-        self.assertEqual((mine.name, mine.origin, mine.built_in_changed), ("My Page Turner", "local copy", False))
+        self.assertEqual([a.id for a in found.awards], BUILT_IN)
+        mine = [a for a in found.awards if a.id == "mca_store"][0]
+        self.assertEqual((mine.name, mine.origin, mine.built_in_changed), ("My Mom's Choice", "local copy", False))
 
     def test_a_copy_made_from_the_current_built_in_is_not_flagged(self):
-        data = self.copy_of("pageturner", based_on=awards.fingerprint(self.builtin("pageturner")))
-        self.write("pageturner.award.json", data)
-        mine = [a for a in awards.library(local=self.local).awards if a.id == "pageturner"][0]
+        data = self.copy_of("mca_store", based_on=awards.fingerprint(self.builtin("mca_store")))
+        self.write("mca_store.award.json", data)
+        mine = [a for a in awards.library(local=self.local).awards if a.id == "mca_store"][0]
         self.assertFalse(mine.built_in_changed)
 
     def test_a_copy_of_an_older_built_in_is_flagged_and_kept(self):
-        data = self.copy_of("pageturner", name="Mine", based_on="0" * 64)
-        self.write("pageturner.award.json", data)
-        mine = [a for a in awards.library(local=self.local).awards if a.id == "pageturner"][0]
+        data = self.copy_of("mca_store", name="Mine", based_on="0" * 64)
+        self.write("mca_store.award.json", data)
+        mine = [a for a in awards.library(local=self.local).awards if a.id == "mca_store"][0]
         self.assertTrue(mine.built_in_changed)
         self.assertEqual(mine.name, "Mine")
 
@@ -375,7 +383,7 @@ class LibraryTest(unittest.TestCase):
     def test_your_own_award_is_listed_after_the_built_ins(self):
         self.write("demo.award.json", award_dict())
         found = awards.library(local=self.local)
-        self.assertEqual([a.id for a in found.awards], SIX + ["demo"])
+        self.assertEqual([a.id for a in found.awards], BUILT_IN + ["demo"])
         self.assertEqual(found.awards[-1].origin, "yours")
 
     def test_a_broken_local_file_goes_to_problems_and_the_others_still_list(self):
@@ -384,7 +392,7 @@ class LibraryTest(unittest.TestCase):
         (self.local / "junk.award.json").write_text("{", encoding="utf-8")
         (self.local / "notes.txt").write_text("ignored", encoding="utf-8")
         found = awards.library(local=self.local)
-        self.assertEqual([a.id for a in found.awards], SIX + ["demo"])
+        self.assertEqual([a.id for a in found.awards], BUILT_IN + ["demo"])
         self.assertEqual([p["file"] for p in found.problems], ["bad.award.json", "junk.award.json"])
         self.assertIn("newer version", found.problems[0]["message"])
         self.assertTrue(all("/" not in p["file"] for p in found.problems))

@@ -415,21 +415,18 @@ class TestSampleMode(unittest.TestCase):
 class TestShippedRecipes(unittest.TestCase):
     """The hand-written recipes on made-up pages shaped like the sites they were derived from."""
 
-    def test_pageturner_url_filters(self):
-        rec = load_recipe(RECIPES_DIR / "pageturner.json")
-        site = "https://pageturnerawards.com"
-        pages = {
-            f"{site}/2024-award-winners": html(
-                a("/2024-fiction-book-awards"), a("/2025-award-results/"), a("/2021-fiction-award"), a("/about")),
-            f"{site}/2024-fiction-book-awards": html(a("/fiction-award-2024/jane", "See more"), a("/users/sam/x"), a("/users/sam")),
-            f"{site}/fiction-award-2024/jane": html(a("https://jane-doe-books.test/")),
-            f"{site}/users/sam": html(a("https://sam-roe.test/")),
-        }
-        fetcher = FakeFetcher(pages)
-        result = asyncio.run(run_recipe(rec, fetcher, progress=lambda _: None))
-        self.assertIn(f"{site}/2024-fiction-book-awards", fetcher.fetched)
-        self.assertNotIn(f"{site}/2021-fiction-award", fetcher.fetched)
-        self.assertEqual([r[0] for r in result.rows], ["https://jane-doe-books.test/", "https://sam-roe.test/"])
+    def test_a_share_button_is_never_an_authors_website(self):
+        site = "https://awards.example.com"
+        for rule in ({"type": "first_external"}, {"type": "link_text", "text": "website"}):
+            rec = load_recipe({"name": "demo", "site": site, "seeds": {"urls": [f"{site}/winners"]},
+                               "layers": [{"follow": {"type": "url", "url_regex": "/book/"}}], "extract": {"per_page": "one", "rule": rule}})
+            share = "".join(a(u, "Website") for u in ("https://www.addtoany.com/share", "https://www.addthis.com/bookmark.php", "https://sharethis.com/x", "https://www.shareaholic.com/share"))
+            pages = {f"{site}/winners": html(a("/book/1"), a("/book/2")), f"{site}/book/1": html(share),
+                     f"{site}/book/2": html(share, a("https://jane-doe-books.test/", "Website"))}
+            with self.subTest(rule["type"]):
+                result = asyncio.run(run_recipe(rec, FakeFetcher(pages), progress=lambda _: None))
+                self.assertEqual([r[0] for r in result.rows], ["https://jane-doe-books.test/"])
+                self.assertEqual(result.no_match, [f"{site}/book/1"])
 
     def test_bookfest_skips_site_pages_and_reads_the_author_link(self):
         rec = load_recipe(RECIPES_DIR / "bookfest.json")
