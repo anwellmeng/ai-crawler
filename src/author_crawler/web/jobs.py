@@ -449,7 +449,7 @@ class Jobs:
             if job["state"] not in _ENDED:
                 attempt = self._live(conn, job_id)
                 if attempt is None or attempt["state"] == "new":
-                    self._end(conn, job, "stopped", None, effects)
+                    self._end(conn, job, "stopped", None, effects, forgive=True)
                 else:
                     conn.execute("UPDATE app.jobs SET state = 'stopping', stop_requested = true WHERE id = %s", (job_id,))
         self._after(effects)
@@ -798,6 +798,11 @@ class Jobs:
 
     def _search_step(self, conn, job: dict, effects: _Effects) -> None:
         """A search's next attempt: claim what it still needs, for one phase."""
+        # Waiting for its analysis, but the clean-up has dropped its text: read it again.
+        conn.execute("UPDATE app.sites s SET crawl_status = 'pending' FROM app.run_sites rs "
+                     "WHERE rs.owner_id = s.owner_id AND rs.site_id = s.id AND rs.run_id = %s "
+                     "AND s.crawl_status = 'crawled' AND s.analyze_status = 'pending' AND s.markdown IS NULL",
+                     (job["run_id"],))
         with self._bound(conn, job["run_id"]) as (ws, before):
             ids = ws.site_ids
             needed = self._urls(ws, _NEEDS)
@@ -853,8 +858,11 @@ class Jobs:
         effects.launches.append((attempt["owner_id"], job["id"], attempt["id"],
                                  "analyze" if phase == "analyze" else "crawl", token, key_slot))
 
-    def _end(self, conn, job: dict, state: str, error: str | None, effects: _Effects, *, settle: bool = True) -> None:
-        """Done, stopped or failed: the place, the claims and the run's state."""
+    def _end(self, conn, job: dict, state: str, error: str | None, effects: _Effects, *, settle: bool = True,
+             forgive: bool = False) -> None:
+        """Done, stopped or failed: the place, the claims and the run's state.
+        forgive: a run that can't be settled ends without it, as with settle=False.
+        Only for a person's Stop; elsewhere such a failure is counted (_failed)."""
         attempt = self._live(conn, job["id"])
         if attempt is not None:
             if attempt["launch_ref"]:
@@ -866,9 +874,15 @@ class Jobs:
         elif job["kind"] == "discover":
             adding.end(conn, job, state, _clean(error))
         elif settle:  # keep what is finished, and leave unpinned what another pass should try
-            with self._bound(conn, job["run_id"]) as (ws, before):
-                self._put_back(before, set())
-                ws.save(conn)
+            try:
+                with conn.transaction():  # a savepoint: a failed statement would spoil the rest
+                    with self._bound(conn, job["run_id"]) as (ws, before):
+                        self._put_back(before, set())
+                        ws.save(conn)
+            except Exception as exc:
+                if not forgive or _unavailable(exc):
+                    raise
+                logger.error("could not settle a stopped job: %s", type(exc).__name__)
         conn.execute("DELETE FROM app.site_claims WHERE job_id = %s", (job["id"],))
         conn.execute("UPDATE app.jobs SET state = %s, phase = NULL, ended_at = now(), error = %s, "
                      "stop_requested = false WHERE id = %s", (state, _clean(error), job["id"]))

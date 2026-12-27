@@ -141,7 +141,7 @@ def preview(store, user_id: UUID, run_id: UUID, selection: list[str], key: str |
             raise NotFound("no such search")
         _ended(conn, run_id)
         found, _ = _evaluate(conn, run_id, key)
-        conn.execute("DELETE FROM app.export_previews WHERE created_at < now() - interval '1 day'")
+        _drop_old_previews(conn)
         return _store_preview(conn, run_id, wanted, *_summary(found, wanted))
 
 
@@ -253,8 +253,12 @@ def _export_row(conn, export_id: UUID) -> dict:
     return row
 
 
-def _drop_expired(conn) -> None:
-    conn.execute("UPDATE app.exports SET text = NULL WHERE expires_at < now() AND text IS NOT NULL")
+def _drop_expired(conn) -> int:
+    return conn.execute("UPDATE app.exports SET text = NULL WHERE expires_at < now() AND text IS NOT NULL").rowcount
+
+
+def _drop_old_previews(conn) -> int:
+    return conn.execute("DELETE FROM app.export_previews WHERE created_at < now() - interval '1 day'").rowcount
 
 
 def listing(store, user_id: UUID, run_id: UUID) -> list[dict]:

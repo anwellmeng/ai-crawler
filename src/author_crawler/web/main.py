@@ -36,7 +36,7 @@ def from_env():
         raise ValueError("BASE_URL must be an https address with no path")
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     store = Store(_env("DATABASE_URL"))
-    jobs, caller = None, None
+    jobs, caller, cleaner = None, None, None
     queue = os.environ.get("TASKS_QUEUE", "").strip()
     if queue:
         project, region, account = _env("GOOGLE_CLOUD_PROJECT"), _env("CLOUD_REGION"), _env("WATCHDOG_ACCOUNT")
@@ -44,8 +44,10 @@ def from_env():
         jobs = Jobs(store, CloudRunJobs(project, region), CloudTasks(project, region, queue, url, account),
                     secret=_env("COOKIE_SECRET"))  # also signs attempt tokens, under another label
         caller = google_caller(url, account)
+        # The same account, but Google's token is made for one address.
+        cleaner = google_caller(base_url + api.CLEANUP_PATH, account)
     app = api.create_app(
-        store=store, jobs=jobs, watchdog_caller=caller,
+        store=store, jobs=jobs, watchdog_caller=caller, cleanup_caller=cleaner,
         google=Google(_env("GOOGLE_CLIENT_ID"), _env("GOOGLE_CLIENT_SECRET"), base_url + "/auth/callback"),
         keys=SecretManager(_env("GOOGLE_CLOUD_PROJECT")),
         cookie_secret=_env("COOKIE_SECRET"), base_url=base_url,

@@ -25,8 +25,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 4.1 Shared do-not-email list | merged (#36), live on the test service |
 | 4.2 Results views, retry, refresh | merged (#37), live on the test service |
 | 4.3 Exports | merged (#38), live on the test service |
-| 5.1 Test and production apart | built; nothing of it live |
-| 5.2 Daily clean-up | not started |
+| 5.1 Test and production apart | merged (#40); the test side runs since 27 December 2026 |
+| 5.2 Daily clean-up | built, not live |
 | 5.3 Backups and alerts | not started |
 | 5.4 Looks and use, the owner's guide, launch | not started |
 
@@ -99,7 +99,7 @@ A job is one search over one run, one collection of award editions or one step o
 - **Giving up:** three attempts of a phase in a row that finish no site, or three failures to prepare a job, end it. So does 2 hours of work. It can be resumed.
 - **The watchdog** is one delayed Cloud Tasks call, set again only while a job is being worked on. It calls `POST /internal/watchdog` with a Google identity token. `GET /api/jobs` does its work if it was missed. With no jobs, nothing wakes the database.
 
-Known: stopping a queued job that can't be prepared gives an error until the job gives up by itself, about 7 minutes.
+A queued job that can't be prepared can still be stopped; it then ends without adopting results of the person's other searches.
 
 ## The containers of a job
 
@@ -202,12 +202,29 @@ A page written by a script counts only if the browser sees at least 10 links on 
 
 - **Preview** (`POST /api/runs/{run}/export-preview`, the ticked addresses, at most 20,000): the totals, what is left out and why, and `again`, how many were exported before. It is stored (`app.export_previews`: the exact addresses, sorted, and the numbers) and used once. Mail domains come from the stored checks; nothing is looked up. Previews older than a day go at the next one.
 - **Confirm** (`POST /api/exports`, `{preview}`). First, outside any lock and transaction, the chosen addresses' mail domains whose answer is older than the preview are looked up again, 15 seconds at most; if some are left the reply is 202 `{checking: n}` and the page asks again. Then one transaction: the protection lock (781204, as `app.change_blocks`), the search's `app.runs` row `FOR UPDATE` (so no retry or refresh starts meanwhile; never the jobs' lock 781203 after it), and the list, exclusions, domains and earlier exports read again. If the sorted addresses or any number differ, nothing is written: the old preview points at a new one, and the reply is 409 with it. Otherwise the file's text, `app.exports`, `app.export_recipients` and the fingerprints are written together, so there is no half-finished state. The same confirm again answers with the export it made (200). A domain that doesn't answer counts as a problem, so its address drops out and the numbers change.
-- **Download** (`GET /api/exports/{id}/file`) reads the list again and compares `scrub(text)` with the text. If the list now covers anything in the file, the file is withdrawn for good (410), and a new preview is needed. Downloading records nothing. Texts are deleted 7 days after the export, when their owner next looks; Stage 5 adds a schedule. `GET /api/runs/{run}/exports` lists a search's exports.
+- **Download** (`GET /api/exports/{id}/file`) reads the list again and compares `scrub(text)` with the text. If the list now covers anything in the file, the file is withdrawn for good (410), and a new preview is needed. Downloading records nothing. Texts are deleted 7 days after the export, when their owner next looks or at the daily clean-up. `GET /api/runs/{run}/exports` lists a search's exports.
 - **Previously exported:** a person's own earlier export shows "Exported on" and its date (in their time zone); someone else's shows only "Previously exported", from `app.export_digests`, which holds an HMAC-SHA256 of each exported address (lower case) under `EXPORT_DIGEST_KEY` and nothing else. The app's role can't read that table; `app.known_digests` answers which of the given fingerprints exist, and the service asks only about its own search's addresses. Both start unticked and can be ticked again. **Without the key, exporting is refused** (409); the report and results still work. The key must never change, or the old warnings are lost.
 - **Refused while the search is going**, as on the desktop.
 - **The website report** (`GET /api/runs/{run}/report.csv`, `websites-<name>.csv`, export's columns) records nothing.
 - **Every web CSV goes through `sheets.csv_text`**: every cell scrubbed with the list, and a cell starting with `=`, `+`, `-`, `@`, a tab or a line break gets a leading `'` (a spreadsheet would run it), except the mailing list's email column, which HyperMail reads as it is. An address starting with `+`, `-` or `'` is moved to check by hand before evaluating (`workspace._rows`), so it is in no file.
 - Addresses, file texts and the key are never logged.
+
+## The daily clean-up
+
+`web/cleanup.py`, `migrations/0011_cleanup.sql`; `POST /internal/cleanup`, with a Google identity token of the watchdog's account made for that address. What the app does anyway when somebody looks, for everybody and once a day (each call wakes the database). Nothing calls it before 5.3 adds the schedule.
+
+| What | Goes after |
+|---|---|
+| Text of the pages read (`app.sites.markdown`) | 90 days, not while an unfinished search has the site |
+| Texts of exports | 7 days; the record stays |
+| Export previews | 1 day |
+| Lists never started | 30 days |
+| Awards being added, untouched | 14 days |
+| Sessions | when they no longer work |
+
+- **Results stay**, and reusing them needs no text. A site whose text is gone isn't visited a second time for its contact page.
+- **A site still waiting for its analysis is read again.** Retry, Resume, "ask again" and new searches all come to `Jobs._search_step`, which puts such a site back to be crawled.
+- Each person has a transaction of their own, under row security and the jobs' lock. If one fails, the others are still done, and the answer is 500 so that it is called again. Deactivated people's rows age like anyone's. Only numbers are logged.
 
 ## Sharing awards
 
@@ -337,7 +354,6 @@ Done on 27 December 2026 from the owner's Mac, in two steps, each action with th
 - **Not tested:** importing the file into HyperMail (nobody at hand has access).
 - **Deleted the same day**, with the owner's go-ahead: the old pilot's job, two secrets and two tables, and all made-up data.
 - **Before real contacts go in:** the owner's say-so. Neon's history window is 7 days (checked).
-- **Known:** stopping a queued search that can't be prepared answers with an error for about 7 minutes.
 
 With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it (`deploy/pilot.sh` refuses). The names still say "pilot", from how it began.
 
