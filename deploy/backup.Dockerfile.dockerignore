@@ -1,0 +1,3 @@
+# Used instead of .dockerignore: this image holds only the one file.
+**
+!src/author_crawler/web/backup.py

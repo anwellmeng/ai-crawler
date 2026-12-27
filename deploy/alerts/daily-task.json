@@ -1,0 +1,25 @@
+{
+  "displayName": "A daily task could not be started",
+  "documentation": {
+    "content": "The daily clean-up or the daily backup could not be started, or answered with an error. The guide is docs/WEB-GUIDE.md. (Google Cloud project PROJECT_ID.)",
+    "mimeType": "text/markdown"
+  },
+  "combiner": "OR",
+  "conditions": [
+    {
+      "displayName": "Cloud Scheduler logged an error",
+      "conditionMatchedLog": {
+        "filter": "resource.type=\"cloud_scheduler_job\" AND severity>=ERROR"
+      }
+    }
+  ],
+  "alertStrategy": {
+    "notificationRateLimit": {
+      "period": "3600s"
+    },
+    "autoClose": "86400s"
+  },
+  "notificationChannels": [
+    "CHANNEL"
+  ]
+}
