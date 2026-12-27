@@ -3,9 +3,15 @@
 # its resources. "pilot" in the names is from how it began.
 # Every gcloud and docker command is printed before it runs; --dry-run only prints.
 #
-#   PROJECT=... [REGION=us-central1] deploy/pilot.sh [--dry-run] setup|build|deploy|check|teardown
+#   deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|check|teardown
+#   deploy/pilot.sh --env test|production [--dry-run] rollback REVISION
 #
-# PROJECT and REGION come from the environment, else from deploy/pilot.env (untracked).
+# Two environments, each in a Google project of its own, with the same resource names.
+# PROJECT and REGION (us-central1 unless set) come only from the environment's file,
+# deploy/test.env or deploy/pilot.env (production; both untracked), never from the
+# shell, so a leftover PROJECT can't redirect a command. A git worktree without the
+# file uses the main checkout's.
+# Images are built in test only; promote copies them, unchanged, to production.
 # deploy also needs GOOGLE_CLIENT_ID (the sign-in's OAuth client) and BASE_URL
 # (the service's own https address, known after the first deploy) from there.
 # FAKE_AUTHORS_URL, if set, is another address of the same service: the made-up
@@ -14,43 +20,115 @@
 # queue (the watchdog) and an account per analyze job. Apply the migrations
 # (web/migrate.py) before deploying a version that has new ones.
 # Images are tagged with the git commit ("-dirty" with uncommitted changes), and
-# deploy uses that tag; IMAGE_TAG=... picks another, e.g. to roll back.
+# promote and deploy use that tag; IMAGE_TAG=... picks another. rollback REVISION
+# returns the service, and the jobs with it, to an earlier revision.
 # Creating cloud resources costs money and needs the owner's go-ahead.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-env_project="${PROJECT:-}"
-env_region="${REGION:-}"
-env_client="${GOOGLE_CLIENT_ID:-}"
-env_base="${BASE_URL:-}"
-env_fake="${FAKE_AUTHORS_URL:-}"
-if [ -f deploy/pilot.env ]; then
-  # shellcheck disable=SC1091
-  . deploy/pilot.env
-fi
-PROJECT="${env_project:-${PROJECT:-}}"
-REGION="${env_region:-${REGION:-us-central1}}"
-GOOGLE_CLIENT_ID="${env_client:-${GOOGLE_CLIENT_ID:-}}"
-BASE_URL="${env_base:-${BASE_URL:-}}"
-FAKE_AUTHORS_URL="${env_fake:-${FAKE_AUTHORS_URL:-}}"
+usage() {
+  echo "Usage: deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|check|teardown|rollback REVISION" >&2
+  exit 2
+}
+
+refuse() {
+  echo "$1" >&2
+  exit 2
+}
 
 DRY_RUN=0
+ENVIRONMENT=""
 COMMAND=""
-for arg in "$@"; do
-  case "$arg" in
+REVISION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
     --dry-run) DRY_RUN=1 ;;
-    setup|build|deploy|check|teardown) COMMAND="$arg" ;;
-    *) echo "Unknown argument: $arg" >&2; exit 2 ;;
+    --env)
+      ENVIRONMENT="${2:-}"
+      if [ $# -gt 1 ]; then shift; fi
+      ;;
+    -*) refuse "Unknown argument: $1" ;;
+    *)
+      if [ -z "$COMMAND" ]; then
+        case "$1" in
+          setup|build|promote|deploy|rollback|check|teardown) COMMAND="$1" ;;
+          *) refuse "Unknown argument: $1" ;;
+        esac
+      elif [ "$COMMAND" = rollback ] && [ -z "$REVISION" ]; then
+        REVISION="$1"
+      else
+        refuse "Unknown argument: $1"
+      fi
+      ;;
   esac
+  shift
 done
 if [ -z "$COMMAND" ]; then
-  echo "Usage: deploy/pilot.sh [--dry-run] setup|build|deploy|check|teardown" >&2
-  exit 2
+  usage
 fi
+case "$ENVIRONMENT" in
+  test) OTHER=production ;;
+  production) OTHER=test ;;
+  *)
+    echo "Say which environment: --env test or --env production." >&2
+    usage
+    ;;
+esac
+if [ "$COMMAND" = rollback ] && ! [[ "$REVISION" =~ ^pilot-web-[0-9a-z-]+$ ]]; then
+  refuse "rollback needs the name of a revision (pilot-web-...)."
+fi
+
+file_name() {
+  if [ "$1" = production ]; then echo pilot.env; else echo test.env; fi
+}
+
+# Where an environment's settings are: this checkout, else the main one (a git
+# worktree doesn't get untracked files). Nothing if in neither.
+settings_file() {
+  local name common
+  name="$(file_name "$1")"
+  if [ -f "deploy/$name" ]; then
+    echo "deploy/$name"
+  elif common="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" &&
+      [ -f "$(dirname "$common")/deploy/$name" ]; then
+    echo "$(dirname "$common")/deploy/$name"
+  fi
+}
+
+# One setting of an environment, read in a subshell so that nothing else in its
+# file reaches this run.
+setting() {
+  local file key="$2"
+  file="$(settings_file "$1")"
+  if [ -n "$file" ]; then
+    (
+      unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL
+      # shellcheck disable=SC1090
+      . "$file" >/dev/null
+      printf '%s' "${!key:-}"
+    )
+  fi
+}
+
+SETTINGS="$(settings_file "$ENVIRONMENT")"
+if [ -z "$SETTINGS" ]; then
+  refuse "Missing deploy/$(file_name "$ENVIRONMENT"), here and in the main checkout."
+fi
+unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL
+# shellcheck disable=SC1090
+. "$SETTINGS"
+PROJECT="${PROJECT:-}"
+REGION="${REGION:-us-central1}"
+GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
+BASE_URL="${BASE_URL:-}"
+FAKE_AUTHORS_URL="${FAKE_AUTHORS_URL:-}"
 if [ -z "$PROJECT" ]; then
-  echo "Set PROJECT (in the environment or deploy/pilot.env)." >&2
-  exit 2
+  refuse "Set PROJECT in $SETTINGS."
+fi
+OTHER_PROJECT="$(setting "$OTHER" PROJECT)"
+if [ "$PROJECT" = "$OTHER_PROJECT" ]; then
+  refuse "Test and production name the same PROJECT ($PROJECT); each needs a project of its own."
 fi
 
 REPO=pilot
@@ -69,9 +147,6 @@ KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web
 APP_CRAWL_JOB=crawl         # the job system's, run by the web service (web/launch.py)
 ANALYZE_JOBS=(analyze-1 analyze-2 analyze-3)   # each with its own account, reading only its own key
 QUEUE=watchdog
-# Left from the first pilot: no longer made, only removed by teardown.
-FIRST_PILOT_JOB=pilot-crawl
-FIRST_PILOT_SECRETS=(pilot-database-url pilot-admin-token)
 WATCHDOG_ACCOUNT=watchdog   # no roles: its identity token is how the service knows the watchdog
 # Running a job with another environment (the attempt and its token) needs
 # run.jobs.runWithOverrides, which plain run.invoker lacks. This is the narrowest
@@ -91,6 +166,34 @@ if [ -z "${IMAGE_TAG:-}" ]; then
     IMAGE_TAG="$IMAGE_TAG-dirty"
   fi
 fi
+
+# Production gets no made-up authors and only committed code that test has built.
+if [ "$ENVIRONMENT" = production ]; then
+  # Only deploy would pass the made-up authors on; an emergency rollback must not wait.
+  if [ "$COMMAND" = deploy ] && [ -n "$FAKE_AUTHORS_URL" ]; then
+    refuse "Production must not have made-up authors: remove FAKE_AUTHORS_URL from $SETTINGS."
+  fi
+  if [ "$COMMAND" = build ]; then
+    refuse "Production's images are not built: build with --env test, then promote."
+  fi
+  if { [ "$COMMAND" = promote ] || [ "$COMMAND" = deploy ]; } && [[ "$IMAGE_TAG" == *-dirty ]]; then
+    refuse "Production takes only committed code, not $IMAGE_TAG: commit, then build with --env test."
+  fi
+elif [ "$COMMAND" = promote ]; then
+  refuse "promote copies test's images to production: use --env production."
+fi
+if [ "$COMMAND" = promote ]; then
+  if [ -z "$OTHER_PROJECT" ]; then
+    refuse "promote needs PROJECT in deploy/test.env, here or in the main checkout."
+  fi
+  TEST_REGION="$(setting test REGION)"
+  TEST_REGISTRY="${TEST_REGION:-us-central1}-docker.pkg.dev"
+  TEST_IMAGES="$TEST_REGISTRY/$OTHER_PROJECT/$REPO"
+fi
+case "$COMMAND" in
+  build|promote|deploy) echo "Environment: $ENVIRONMENT (project $PROJECT), image tag $IMAGE_TAG" ;;
+  *) echo "Environment: $ENVIRONMENT (project $PROJECT)" ;;
+esac
 
 show() {
   printf '+'
@@ -172,12 +275,16 @@ setup() {
     run gcloud artifacts repositories create "$REPO" --project="$PROJECT" --location="$REGION" \
       --repository-format=docker
   fi
-  # Keep the two newest versions of each image; delete the rest.
-  local policy
+  # Keep the newest versions of each image and delete the rest. Production keeps
+  # more: the version to go back to must still be there.
+  local policy keep=2
+  if [ "$ENVIRONMENT" = production ]; then
+    keep=5
+  fi
   policy="$(mktemp)"
-  cat > "$policy" <<'JSON'
+  cat > "$policy" <<JSON
 [
-  {"name": "keep-two", "action": {"type": "Keep"}, "mostRecentVersions": {"keepCount": 2}},
+  {"name": "keep-newest", "action": {"type": "Keep"}, "mostRecentVersions": {"keepCount": $keep}},
   {"name": "delete-older", "action": {"type": "Delete"}, "condition": {"tagState": "any"}}
 ]
 JSON
@@ -233,9 +340,41 @@ build() {
   run docker buildx build --platform linux/amd64 -f deploy/web.Dockerfile -t "$IMAGES/web:$IMAGE_TAG" -t "$IMAGES/web:latest" --push .
 }
 
+# Copy what was built and tried in test, byte for byte, so production runs the very
+# same images.
+promote() {
+  local registries="$REGISTRY" name from to source_digest copied_digest
+  local digest=(docker buildx imagetools inspect --format '{{println .Manifest.Digest}}')
+  if [ "$TEST_REGISTRY" != "$REGISTRY" ]; then
+    registries="$TEST_REGISTRY,$REGISTRY"
+  fi
+  run gcloud auth configure-docker "$registries" --quiet
+  # All four must be there before any is copied.
+  for name in crawl pilot analyze web; do
+    run "${digest[@]}" "$TEST_IMAGES/$name:$IMAGE_TAG"
+  done
+  for name in crawl pilot analyze web; do
+    from="$TEST_IMAGES/$name:$IMAGE_TAG"
+    to="$IMAGES/$name:$IMAGE_TAG"
+    # Without --prefer-index=false a single-platform image is wrapped in a new
+    # manifest list, and its digest is no longer test's.
+    run docker buildx imagetools create --prefer-index=false --tag "$to" "$from"
+    show "${digest[@]}" "$from"
+    show "${digest[@]}" "$to"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      source_digest="$("${digest[@]}" "$from")"
+      copied_digest="$("${digest[@]}" "$to")"
+      if [ -z "$source_digest" ] || [ "$source_digest" != "$copied_digest" ]; then
+        echo "The copy of $name differs from test's: $source_digest there, $copied_digest here." >&2
+        exit 1
+      fi
+    fi
+  done
+}
+
 deploy() {
   if [ "$DRY_RUN" -eq 0 ] && { [ -z "$GOOGLE_CLIENT_ID" ] || [ -z "$BASE_URL" ]; }; then
-    echo "Set GOOGLE_CLIENT_ID and BASE_URL (deploy/pilot.env)." >&2
+    echo "Set GOOGLE_CLIENT_ID and BASE_URL in $SETTINGS." >&2
     exit 2
   fi
   # Open to the internet on purpose: the service does its own sign-in, checks its
@@ -265,6 +404,9 @@ deploy() {
     --min-instances=0 --max-instances=2 --cpu=1 --memory=512Mi --concurrency=20 --cpu-throttling \
     "--set-env-vars=GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-CLIENT_ID},BASE_URL=${BASE_URL:-https://BASE_URL},GOOGLE_CLOUD_PROJECT=$PROJECT,CLOUD_REGION=$REGION,TASKS_QUEUE=$QUEUE,WATCHDOG_ACCOUNT=$WATCHDOG_EMAIL${FAKE_AUTHORS_URL:+,FAKE_AUTHORS_URL=$FAKE_AUTHORS_URL}" \
     "--set-secrets=DATABASE_URL=$WEB_DB_SECRET:latest,GOOGLE_CLIENT_SECRET=$CLIENT_SECRET:latest,COOKIE_SECRET=$COOKIE_SECRET:latest,EXPORT_DIGEST_KEY=$EXPORT_SECRET:latest"
+  # After a rollback the traffic is pinned to one revision, and a deploy alone
+  # wouldn't move it to the new one.
+  run gcloud run services update-traffic "$SERVICE" --project="$PROJECT" --region="$REGION" --to-latest
 
   # Jobs always run in the second generation environment.
   run gcloud run jobs deploy "$CHECK_JOB" --project="$PROJECT" --region="$REGION" \
@@ -274,6 +416,35 @@ deploy() {
 
   run gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
     "--format=value(status.url)"
+}
+
+# Back to an earlier revision of the service, with the jobs of the same version.
+rollback() {
+  local where=(--project="$PROJECT" --region="$REGION") image="" tag=TAG_OF_REVISION name number
+  local describe=(gcloud run revisions describe "$REVISION" "${where[@]}"
+    "--format=value(spec.containers[0].image)")
+  show "${describe[@]}"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    image="$("${describe[@]}")"
+    tag="${image##*/}"
+    if [[ "$tag" == *@* || "$tag" != *:* ]]; then
+      echo "Revision $REVISION has no image tag to go back to: $image" >&2
+      exit 1
+    fi
+    tag="${tag##*:}"
+    echo "Revision $REVISION has image tag $tag."
+  fi
+  # Before anything changes: the clean-up policy may have deleted an old version.
+  for name in crawl analyze pilot; do
+    run gcloud artifacts docker images describe "$IMAGES/$name:$tag" --project="$PROJECT"
+  done
+  run gcloud run jobs update "$APP_CRAWL_JOB" "${where[@]}" --image="$IMAGES/crawl:$tag"
+  for number in 1 2 3; do
+    run gcloud run jobs update "analyze-$number" "${where[@]}" --image="$IMAGES/analyze:$tag"
+  done
+  run gcloud run jobs update "$CHECK_JOB" "${where[@]}" --image="$IMAGES/pilot:$tag"
+  run gcloud run services update-traffic "$SERVICE" "${where[@]}" --to-revisions="$REVISION=100"
+  echo "Note: the next deploy sends traffic to its own new revision again."
 }
 
 check() {
@@ -297,9 +468,9 @@ remove() {
 }
 
 teardown() {
-  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $FIRST_PILOT_JOB, $CHECK_JOB,"
+  echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CHECK_JOB,"
   echo "$APP_CRAWL_JOB and ${ANALYZE_JOBS[*]}, the queue $QUEUE (its name can't be used again for some days),"
-  echo "the secrets ${FIRST_PILOT_SECRETS[*]} ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
+  echo "the secrets ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
   echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT and ${ANALYZE_JOBS[*]},"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
   echo "The export fingerprint key $EXPORT_SECRET is kept: the database still holds fingerprints made with it."
@@ -316,14 +487,14 @@ teardown() {
   remove gcloud run services describe "$SERVICE" "${where[@]}" -- \
     gcloud run services delete "$SERVICE" "${where[@]}" --quiet
   local job
-  for job in "$FIRST_PILOT_JOB" "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
+  for job in "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
     remove gcloud run jobs describe "$job" "${where[@]}" -- \
       gcloud run jobs delete "$job" "${where[@]}" --quiet
   done
   remove gcloud tasks queues describe "$QUEUE" --project="$PROJECT" --location="$REGION" -- \
     gcloud tasks queues delete "$QUEUE" --project="$PROJECT" --location="$REGION" --quiet
   local secret
-  for secret in "${FIRST_PILOT_SECRETS[@]}" "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
+  for secret in "${CONFIG_SECRETS[@]}" "${KEY_SECRETS[@]}"; do
     remove gcloud secrets describe "$secret" --project="$PROJECT" -- \
       gcloud secrets delete "$secret" --project="$PROJECT" --quiet
   done

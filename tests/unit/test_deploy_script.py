@@ -1,0 +1,183 @@
+"""deploy/pilot.sh, only ever as --dry-run, in a throwaway repository with made-up
+settings. Fake gcloud, docker and neon commands note any call that gets through."""
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "pilot.sh"
+PRODUCTION, TEST = "example-prod", "example-test"
+REVISION = "pilot-web-00010-abc"
+JOBS = ("crawl", "analyze-1", "analyze-2", "analyze-3", "pilot-check")
+IMAGES = ("crawl", "pilot", "analyze", "web")
+
+pytestmark = pytest.mark.skipif(not Path("/bin/bash").exists() or shutil.which("git") is None,
+                                reason="needs bash and git")
+
+
+def settings(project, **more):
+    values = {"PROJECT": project, "GOOGLE_CLIENT_ID": f"client-{project}",
+              "BASE_URL": f"https://{project}.example", **more}
+    return "".join(f"{name}={value}\n" for name, value in values.items())
+
+
+class Checkout:
+    def __init__(self, root: Path):
+        self.root, self.calls = root / "repo", root / "calls"
+        fakes = root / "bin"
+        (self.root / "deploy").mkdir(parents=True)
+        fakes.mkdir()
+        for name in ("gcloud", "docker", "neon"):
+            (fakes / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.calls}"\n')
+            (fakes / name).chmod(0o755)
+        self.env = {"PATH": f"{fakes}:{os.environ['PATH']}", "HOME": str(root)}
+        shutil.copy(SCRIPT, self.root / "deploy" / "pilot.sh")
+        (self.root / ".gitignore").write_text("*.env\n")
+        self.git("init", "-q")
+        self.git("add", ".")
+        self.git("-c", "user.name=T", "-c", "user.email=t@t.example", "commit", "-qm", "x")
+        self.tag = self.git("rev-parse", "--short", "HEAD").strip()
+        self.write("pilot", settings(PRODUCTION))
+        self.write("test", settings(TEST, FAKE_AUTHORS_URL="https://fake.example"))
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.root, env=self.env, check=True,
+                              capture_output=True, text=True).stdout
+
+    def write(self, name, text):
+        (self.root / "deploy" / f"{name}.env").write_text(text)
+
+    def run(self, *args, root=None, **env):
+        done = subprocess.run(["/bin/bash", str((root or self.root) / "deploy" / "pilot.sh"), "--dry-run", *args],
+                              env={**self.env, **env}, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert not self.calls.exists(), self.calls.read_text()  # a dry run runs nothing
+        return done
+
+    def ok(self, *args, **more):
+        done = self.run(*args, **more)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    def refused(self, *args, **more):
+        done = self.run(*args, **more)
+        assert done.returncode == 2, done.stdout + done.stderr
+        assert not [line for line in done.stdout.splitlines() if line.startswith("+")]
+        assert done.stderr.strip()
+        return done.stderr
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return Checkout(tmp_path)
+
+
+def commands(output):
+    return [line for line in output.splitlines() if line.startswith("+")]
+
+
+class TestChoosing:
+    @pytest.mark.parametrize("args", [("deploy",), ("--env", "deploy"), ("--env", "prod", "deploy"),
+                                      ("--env",), ("--env", "test")])
+    def test_an_environment_and_a_command_are_required(self, repo, args):
+        repo.refused(*args)
+
+    @pytest.mark.parametrize("command", ["setup", "deploy", "check", "teardown"])
+    @pytest.mark.parametrize("env, mine, other", [("test", TEST, PRODUCTION), ("production", PRODUCTION, TEST)])
+    def test_only_that_environments_project_is_touched(self, repo, command, env, mine, other):
+        output = repo.ok("--env", env, command)
+        assert mine in output and other not in output
+
+    def test_settings_left_in_the_shell_count_for_nothing(self, repo):
+        output = repo.ok("--env", "test", "deploy", PROJECT=PRODUCTION, BASE_URL="https://left.example",
+                         GOOGLE_CLIENT_ID="left-client", REGION="left-region")
+        assert PRODUCTION not in output and "left" not in output
+
+    def test_made_up_sites_left_in_the_shell_dont_reach_production(self, repo):
+        assert "FAKE_AUTHORS_URL" not in repo.ok("--env", "production", "deploy",
+                                                 FAKE_AUTHORS_URL="https://fake.example")
+
+    @pytest.mark.parametrize("env", ["test", "production"])
+    def test_the_same_project_twice_is_refused(self, repo, env):
+        repo.write("test", settings(PRODUCTION))
+        repo.refused("--env", env, "check")
+
+    def test_a_missing_file_is_named(self, repo):
+        (repo.root / "deploy" / "test.env").unlink()
+        assert "test.env" in repo.refused("--env", "test", "deploy")
+
+    def test_a_worktree_uses_the_main_checkouts_settings(self, repo, tmp_path):
+        repo.git("worktree", "add", "-q", "--detach", str(tmp_path / "older"))
+        assert TEST in repo.ok("--env", "test", "deploy", root=tmp_path / "older")
+
+
+class TestImages:
+    def test_build_is_for_test_only(self, repo):
+        assert "build" in repo.ok("--env", "test", "build")
+        repo.refused("--env", "production", "build")
+
+    def test_promote_copies_the_same_four_images(self, repo):
+        copies = [c for c in commands(repo.ok("--env", "production", "promote")) if "imagetools create" in c]
+        assert len(copies) == 4
+        for image, copy in zip(sorted(IMAGES), sorted(copies)):
+            source = f"us-central1-docker.pkg.dev/{TEST}/pilot/{image}:{repo.tag}"
+            target = f"us-central1-docker.pkg.dev/{PRODUCTION}/pilot/{image}:{repo.tag}"
+            assert copy.endswith(f"--tag {target} {source}")
+
+    def test_promote_is_for_production_only(self, repo):
+        repo.refused("--env", "test", "promote")
+
+    def test_promote_needs_the_test_settings(self, repo):
+        (repo.root / "deploy" / "test.env").unlink()
+        assert "test.env" in repo.refused("--env", "production", "promote")
+
+    def test_production_never_gets_uncommitted_code(self, repo):
+        (repo.root / "deploy" / "new.txt").write_text("x")
+        for command in ("promote", "deploy"):
+            repo.refused("--env", "production", command)
+        assert f"{repo.tag}-dirty" in repo.ok("--env", "test", "deploy")
+
+    @pytest.mark.parametrize("env, kept", [("test", 2), ("production", 5)])
+    def test_versions_kept(self, repo, env, kept):
+        assert f'"keepCount": {kept}' in repo.ok("--env", env, "setup")
+
+
+class TestDeploy:
+    def test_made_up_sites_are_for_test_only(self, repo):
+        assert "FAKE_AUTHORS_URL=https://fake.example" in repo.ok("--env", "test", "deploy")
+        repo.write("pilot", settings(PRODUCTION, FAKE_AUTHORS_URL="https://fake.example"))
+        assert "FAKE_AUTHORS_URL" in repo.refused("--env", "production", "deploy")
+
+    @pytest.mark.parametrize("command", [("rollback", REVISION), ("check",), ("promote",)])
+    def test_they_dont_block_the_way_back(self, repo, command):
+        repo.write("pilot", settings(PRODUCTION, FAKE_AUTHORS_URL="https://fake.example"))
+        repo.ok("--env", "production", *command)
+
+    def test_traffic_goes_to_the_new_version(self, repo):
+        lines = commands(repo.ok("--env", "production", "deploy"))
+        deployed = next(i for i, line in enumerate(lines) if "run deploy pilot-web" in line)
+        assert any("update-traffic pilot-web" in line and "--to-latest" in line for line in lines[deployed:])
+
+    def test_nothing_of_the_first_pilot_is_named(self, repo):
+        output = repo.ok("--env", "production", "teardown")
+        for name in ("pilot-crawl ", "pilot-database-url", "pilot-admin-token"):
+            assert f"jobs delete {name}" not in output and f"secrets delete {name}" not in output
+
+
+class TestRollback:
+    @pytest.mark.parametrize("env, project", [("test", TEST), ("production", PRODUCTION)])
+    def test_the_jobs_go_back_with_the_service(self, repo, env, project):
+        lines = commands(repo.ok("--env", env, "rollback", REVISION))
+        updated = [line for line in lines if "run jobs update" in line]
+        assert [next(j for j in JOBS if f"jobs update {j} " in line) for line in updated] == list(JOBS)
+        assert all(f"--project={project}" in line for line in updated)
+        assert "update-traffic pilot-web" in lines[-1] and f"--to-revisions={REVISION}=100" in lines[-1]
+
+    @pytest.mark.parametrize("args", [(), ("latest",), ("pilot-web-1;ls",), (REVISION, REVISION)])
+    def test_needs_one_revision(self, repo, args):
+        repo.refused("--env", "test", "rollback", *args)
+
+    def test_other_commands_take_none(self, repo):
+        repo.refused("--env", "test", "deploy", REVISION)
