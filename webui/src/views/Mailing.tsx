@@ -17,7 +17,7 @@ const TYPES = { author: 'Author', rep: 'Agent or publicist' };
 interface Asking { at: string; question: string; yes: string; entries: string[]; opener: HTMLElement }
 
 const exportedWords = ({ date }: { date: string | null }) =>
-  (date ? `Exported before: ${day(`${date}T12:00:00`)}` : 'Previously exported');
+  (date ? `Exported on: ${day(`${date}T12:00:00`)}` : 'Previously exported');
 
 export function Mailing({ run, recipients, memory, change, website, going }: {
   run: string; recipients: Recipient[]; memory: ResultsMemory; change: () => void; website: (r: Recipient) => void;

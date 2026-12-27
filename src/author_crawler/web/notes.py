@@ -12,6 +12,8 @@ _REFRESH = r"Refresh on [^;]*? failed \(.*?\); showing the result from [^;]+"
 _PARTS = re.compile(rf"\s*(?:({_REFRESH})|([^;]+(?:;(?! )[^;]*)*))")   # ";" alone can be in a web address
 _DEAD = re.compile(r"(\S+): (does not accept mail|domain does not exist|no mail server|" + re.escape(mail._UNCHECKED) + ")")
 _REMOVED = re.compile(r"(\d+) address(?:es)? removed: on your do-not-email list")
+# The reason can hold ": " itself, so the address is what comes last.
+_UNREACHABLE = re.compile(r"unreachable: (?:(.*): )?(https?://\S+)")
 _FIXED = {
     "rep_emails from an inner page: may be the publisher's":
         "The agent or publicist address came from an inner page and may be the publisher's.",
@@ -21,6 +23,9 @@ _FIXED = {
 }
 _PREFIXED = (("email already listed for ", "An address here is kept for {}, where it was found first."),
              ("blocked: ", "{} refused our server."),
+             ("blank: ", "The page at {} was empty."),
+             ("parked: ", "The page at {} is a parked domain, not an author's website."),
+             ("error_page: ", "The page at {} showed an error."),
              ("out of time: ", "Ran out of time before {}."),
              ("exported before: ", "Exported before: {}."),
              ("page_status: ", "The page looked like: {}."))
@@ -38,6 +43,9 @@ def _words(part: str) -> str | None:
     if found := _REMOVED.fullmatch(part):
         count = int(found[1])
         return f"{count} address{'' if count == 1 else 'es'} left out: on the do-not-email list."
+    if found := _UNREACHABLE.fullmatch(part):
+        reason, url = found.groups()
+        return f"{url} couldn't be reached{f' ({reason})' if reason else ''}."
     if found := _DEAD.fullmatch(part):
         domain, reason = found.groups()
         if reason == mail._UNCHECKED:  # not the same as dead: it may well take mail

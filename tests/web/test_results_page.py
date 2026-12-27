@@ -49,6 +49,9 @@ class TestResults(ResultsPage):
         expect(main.get_by_role("checkbox", name="me@b.example")).not_to_be_checked()     # kept
         expect(main.get_by_role("checkbox", name="me@a.example")).to_be_checked()
 
+        page.mouse.move(500, 400)
+        page.mouse.wheel(0, 5000)      # as a person does: in WebKit a row takes its real height
+        page.wait_for_timeout(500)     # once it is in sight, and a click aimed before that misses
         main.get_by_role("button", name="Exclude me@c.example").click()
         expect(page.get_by_text("Excluded 1. Include to undo.")).to_be_visible()
         expect(main.get_by_role("checkbox", name="me@c.example")).not_to_be_checked()
@@ -96,7 +99,7 @@ class TestResults(ResultsPage):
         lines = Path(saving.value.path()).read_text().splitlines()
         self.assertEqual([line.split(",")[0] for line in lines[1:]], ["me@a.example", "me@b.example"])
         expect(page.get_by_text("Saved mailing-list-authors.csv: 2 addresses.")).to_be_visible()
-        expect(main.get_by_text("Exported before:", exact=False)).to_have_count(2)
+        expect(main.get_by_text("Exported on:", exact=False)).to_have_count(2)
         expect(main.get_by_role("checkbox", name="me@a.example")).not_to_be_checked()
         expect(main.get_by_role("checkbox", name="me@c.example")).not_to_be_checked()
 

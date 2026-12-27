@@ -30,7 +30,7 @@ function SiteRow({ site, memory, change, emails, refresh, asking }: RowActions &
         <h2>{site.url}</h2>
         <Tag kind={TONE[site.status]}>{statusWords(site.status)}</Tag>
         {site.refused && <Tag kind="caution">Refused our server</Tag>}
-        <small>{site.checked_on === 'age unknown' ? 'Checked: date unknown' : site.checked_on ? `Checked ${day(`${site.checked_on}T12:00:00`)}` : 'Not checked yet'}</small>
+        <small>{site.checked_on === 'age unknown' ? 'Checked: date unknown' : site.checked_on ? `Checked ${day(`${site.checked_on}T12:00:00`)}` : site.failed ? 'Couldn’t be read' : 'Not checked yet'}</small>
       </div>
       {site.addresses.length > 0 && (
         <ul className="addresses">

@@ -21,13 +21,13 @@ Three approved people open a URL, start a collection or a contact search and can
 | 3.2 Award library tab | merged (#31), live on the test service |
 | 3.3 Adding an award | merged (#33), live on the test service |
 | 3.4 Import, share, history, restore, remove | merged (#34), live on the test service |
-| 4.0 The first pilot's leftovers removed | merged (#35) |
-| 4.1 Shared do-not-email list | merged (#36) |
-| 4.2 Results views, retry, refresh | merged (#37); never live without 4.3 |
-| 4.3 Exports | this PR |
+| 4.0 The first pilot's leftovers removed | merged (#35), live on the test service |
+| 4.1 Shared do-not-email list | merged (#36), live on the test service |
+| 4.2 Results views, retry, refresh | merged (#37), live on the test service |
+| 4.3 Exports | merged (#38), live on the test service |
 | 5 Pilot and cutover | not started |
 
-Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money. Nothing from Stage 4 is live yet; see "Putting Stage 4 live" under Deploying.
+Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money. Stage 4 went live on 27 December 2026; see "Stage 4 live" under Deploying.
 
 ## Decisions
 
@@ -198,7 +198,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Preview** (`POST /api/runs/{run}/export-preview`, the ticked addresses, at most 20,000): the totals, what is left out and why, and `again`, how many were exported before. It is stored (`app.export_previews`: the exact addresses, sorted, and the numbers) and used once. Mail domains come from the stored checks; nothing is looked up. Previews older than a day go at the next one.
 - **Confirm** (`POST /api/exports`, `{preview}`). First, outside any lock and transaction, the chosen addresses' mail domains whose answer is older than the preview are looked up again, 15 seconds at most; if some are left the reply is 202 `{checking: n}` and the page asks again. Then one transaction: the protection lock (781204, as `app.change_blocks`), the search's `app.runs` row `FOR UPDATE` (so no retry or refresh starts meanwhile; never the jobs' lock 781203 after it), and the list, exclusions, domains and earlier exports read again. If the sorted addresses or any number differ, nothing is written: the old preview points at a new one, and the reply is 409 with it. Otherwise the file's text, `app.exports`, `app.export_recipients` and the fingerprints are written together, so there is no half-finished state. The same confirm again answers with the export it made (200). A domain that doesn't answer counts as a problem, so its address drops out and the numbers change.
 - **Download** (`GET /api/exports/{id}/file`) reads the list again and compares `scrub(text)` with the text. If the list now covers anything in the file, the file is withdrawn for good (410), and a new preview is needed. Downloading records nothing. Texts are deleted 7 days after the export, when their owner next looks; Stage 5 adds a schedule. `GET /api/runs/{run}/exports` lists a search's exports.
-- **Previously exported:** a person's own earlier export shows its date (in their time zone); someone else's shows only "Previously exported", from `app.export_digests`, which holds an HMAC-SHA256 of each exported address (lower case) under `EXPORT_DIGEST_KEY` and nothing else. The app's role can't read that table; `app.known_digests` answers which of the given fingerprints exist, and the service asks only about its own search's addresses. Both start unticked and can be ticked again. **Without the key, exporting is refused** (409); the report and results still work. The key must never change, or the old warnings are lost.
+- **Previously exported:** a person's own earlier export shows "Exported on" and its date (in their time zone); someone else's shows only "Previously exported", from `app.export_digests`, which holds an HMAC-SHA256 of each exported address (lower case) under `EXPORT_DIGEST_KEY` and nothing else. The app's role can't read that table; `app.known_digests` answers which of the given fingerprints exist, and the service asks only about its own search's addresses. Both start unticked and can be ticked again. **Without the key, exporting is refused** (409); the report and results still work. The key must never change, or the old warnings are lost.
 - **Refused while the search is going**, as on the desktop.
 - **The website report** (`GET /api/runs/{run}/report.csv`, `websites-<name>.csv`, export's columns) records nothing.
 - **Every web CSV goes through `sheets.csv_text`**: every cell scrubbed with the list, and a cell starting with `=`, `+`, `-`, `@`, a tab or a line break gets a leading `'` (a spreadsheet would run it), except the mailing list's email column, which HyperMail reads as it is. An address starting with `+`, `-` or `'` is moved to check by hand before evaluating (`workspace._rows`), so it is in no file.
@@ -238,7 +238,7 @@ python3 dev/mock_server.py            # the page with made-up answers, for looki
 TEST_DATABASE_URL=... python3 -m pytest tests/web -q -rs
 ```
 
-Playwright 1.55's Firefox doesn't open on macOS 27; a newer Playwright in a separate environment does. Don't upgrade the project's: it decides the crawler's browser.
+Playwright 1.55's Firefox doesn't open on macOS 27, and 1.56's hangs; 1.66.1's works, in a separate environment. Don't upgrade the project's: it decides the crawler's browser.
 
 ## Sign-in and keys
 
@@ -307,14 +307,15 @@ deploy/pilot.sh check       # the isolation check, on Cloud Run
 deploy/pilot.sh teardown    # removes everything above
 ```
 
-### Putting Stage 4 live
+### Stage 4 live
 
-Needs a session on the owner's Mac (a cloud session has no Google Cloud or Neon access) and the owner's go-ahead for each step. Never 4.2 without 4.3.
+Done on 27 December 2026 from the owner's Mac, in two steps, each action with the owner's go-ahead: 4.0 and 4.1 (migration 0009), built from a worktree at that commit because `main` already held the rest; then 4.2 and 4.3 (the secret `web-export-digest-key`, migration 0010). Each migration was rehearsed on a temporary Neon branch first, as the app's role too, and the branch deleted. The isolation check passed after both. The owner tried the do-not-email list, and a made-up search from upload to download.
 
-1. 4.0 and 4.1: rehearse migration 0009 on a Neon copy, apply it, build, deploy. The owner tries the list in Settings. After that, and after looking at what they hold, ask before deleting the old pilot's job, two secrets, database login and two tables.
-2. 4.2 and 4.3: `deploy/pilot.sh setup` makes the secret `web-export-digest-key` (random, never shown); rehearse 0010 on a Neon copy, apply it, build, deploy. The owner tries a made-up list from search to download, and imports one small made-up mailing list into HyperMail to see that it reads the columns.
-
-Before real contacts go in: Neon's history window set to 7 days (checked), and the owner's say-so. Made-up data on the test service (a search, the award "Lantern Book Award") is removed before real use, with a go-ahead. Left over: stopping a queued search that can't be prepared answers with an error for about 7 minutes.
+- **Trying an export with made-up sites:** their addresses are `@author<n>.example`, which the mail check rightly calls dead, so the mailing list is empty. For the trial those domains' rows in `app.domain_checks` were set to `''` with `checked_at` a day ahead (confirming looks up any answer older than the preview), and deleted afterwards.
+- **Not tested:** importing the file into HyperMail (nobody at hand has access).
+- **Still there, each needing a go-ahead:** the old pilot's job, two secrets and two tables; the made-up data (searches, "Lantern Book Award", "Harbor Book Prize", the trial's export), which goes before real use.
+- **Before real contacts go in:** the owner's say-so. Neon's history window is 7 days (checked).
+- **Known:** stopping a queued search that can't be prepared answers with an error for about 7 minutes.
 
 With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it. The names still say "pilot"; the pilot's own service, its admin token and its second database login are gone (26 December 2026).
 

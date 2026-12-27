@@ -21,6 +21,14 @@ class TestPlainWords(unittest.TestCase):
                 "The agent or publicist address came from an inner page and may be the publisher's.",
             "blocked: https://a.example/contact": "https://a.example/contact refused our server.",
             "out of time: https://a.example/about": "Ran out of time before https://a.example/about.",
+            "blank: https://a.example/{0}": "The page at https://a.example/{0} was empty.",
+            "parked: https://a.example": "The page at https://a.example is a parked domain, not an author's website.",
+            "error_page: https://a.example": "The page at https://a.example showed an error.",
+            "unreachable: net::ERR_NAME_NOT_RESOLVED: https://a.example": "https://a.example couldn't be reached (net::ERR_NAME_NOT_RESOLVED).",
+            "unreachable: Navigation: gave up: http://a.example/x": "http://a.example/x couldn't be reached (Navigation: gave up).",
+            "unreachable: https://a.example": "https://a.example couldn't be reached.",
+            "unreachable: nothing to visit": "unreachable: nothing to visit",      # not a shape crawl writes: left alone
+            "exported before: me@a.example": "Exported before: me@a.example.",     # addresses follow, not a date
             "not crawled yet": "Not visited yet.",
             "not analyzed yet": "Not read by Claude yet.",
             "page_status: parked": "The page looked like: parked.",
@@ -36,7 +44,7 @@ class TestPlainWords(unittest.TestCase):
                           "unreachable: https://a.example/x;y"])
         self.assertEqual(plain(note), "Mail to a.example can't be delivered (no mail server). https://a.example/contact refused our server. "
                                       "Refresh on 2026-12-20 failed (blocked: https://a.example; out of time); showing the result from 2026-11-01 "
-                                      "unreachable: https://a.example/x;y")
+                                      "https://a.example/x;y couldn't be reached.")
         self.assertEqual(plain(""), "")
         self.assertEqual(plain(None), "")
         for raw in ("check_emails", "rep_emails", "page_status:", "removed: on your"):
