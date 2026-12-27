@@ -1,5 +1,7 @@
 .git
 .env
+deploy/*.env
+.neon
 data/
 logs/
 dist/

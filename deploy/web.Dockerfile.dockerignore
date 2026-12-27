@@ -16,7 +16,7 @@ venv/
 *.egg-info/
 tests/
 docs/
-deploy/pilot.env
+deploy/*.env
 .neon
 src/author_crawler/web/static/app/
 webui/dist/

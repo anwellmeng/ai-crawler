@@ -25,7 +25,12 @@ Three approved people open a URL, start a collection or a contact search and can
 | 4.1 Shared do-not-email list | merged (#36), live on the test service |
 | 4.2 Results views, retry, refresh | merged (#37), live on the test service |
 | 4.3 Exports | merged (#38), live on the test service |
-| 5 Pilot and cutover | not started |
+| 5.1 Test and production apart | built; nothing of it live |
+| 5.2 Daily clean-up | not started |
+| 5.3 Backups and alerts | not started |
+| 5.4 Looks and use, the owner's guide, launch | not started |
+
+"The test service" in this table is the one service there was until Stage 5. It becomes production; the test side is new.
 
 Each of these needs its own go-ahead from the owner: creating cloud resources, crawling live sites, spending money. Stage 4 went live on 27 December 2026; see "Stage 4 live" under Deploying.
 
@@ -140,7 +145,7 @@ First live search, 10 made-up sites: 199 seconds, of which 103 and 65 were spent
 
 One visit to about three pages of each built-in award from Google Cloud, 25 December 2026: five opened (The BookFest, IBPA, Mom's Choice, NAIWE, Page Turner), National Indie Excellence showed a robot check. For that one: collect in the desktop app, save the website list, upload it. Page Turner was taken out of the library the same day, at the owner's wish: its recipe read other years' pages, judges and share buttons, and its websites had been exported already.
 
-`/fake/award/` is a made-up award on the test service. Its author links lead to the made-up author sites only if `FAKE_AUTHORS_URL` in `deploy/pilot.env` is another address of the same service.
+`/fake/award/` is a made-up award on the test service. Its author links lead to the made-up author sites only if `FAKE_AUTHORS_URL` in `deploy/test.env` is another address of the same service.
 
 ## Adding an award
 
@@ -255,8 +260,8 @@ To set up, once (the owner's connection is never given to the service):
 ```bash
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.migrate
 MIGRATE_DATABASE_URL=... python3 -m author_crawler.web.people add      # asks for the address and the name
-# then the service's login (see Storage), BASE_URL and GOOGLE_CLIENT_ID in deploy/pilot.env,
-# deploy/pilot.sh setup, build, deploy
+# then the service's login (see Storage), PROJECT, BASE_URL and GOOGLE_CLIENT_ID in the environment's
+# settings file, and setup, build, deploy (see Deploying)
 ```
 
 ## Isolation
@@ -297,15 +302,32 @@ TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres python3 -m
 
 ## Deploying
 
-Costs money and creates cloud resources: only with the owner's go-ahead. `PROJECT` goes in `deploy/pilot.env` (untracked). `--dry-run` prints every command without running it.
+Costs money and creates cloud resources: only with the owner's go-ahead. `--dry-run` prints every command without running it.
+
+There are two environments, each with a Google project and a Neon project of its own, so nothing done to the test side can reach real contacts. The names inside them are the same.
+
+| | Settings (untracked) | Made-up sites (`FAKE_AUTHORS_URL`) | Images |
+|---|---|---|---|
+| `--env test` | `deploy/test.env` | yes | built here |
+| `--env production` | `deploy/pilot.env` | `deploy` refuses | copied from test, unchanged |
 
 ```bash
-deploy/pilot.sh setup       # APIs, image store, accounts (the crawl one has no permissions), secrets, the watchdog's queue
-deploy/pilot.sh build       # amd64 images
-deploy/pilot.sh deploy      # the web service and its jobs; prints the service's address
-deploy/pilot.sh check       # the isolation check, on Cloud Run
-deploy/pilot.sh teardown    # removes everything above
+deploy/pilot.sh --env test setup         # APIs, image store, accounts (the crawl one has no permissions), secrets, the watchdog's queue
+deploy/pilot.sh --env test build         # amd64 images; test only
+deploy/pilot.sh --env test deploy        # the web service and its jobs; prints the service's address
+deploy/pilot.sh --env test check         # the isolation check, on Cloud Run
+# once it has been tried there:
+deploy/pilot.sh --env production promote # the same four images, compared by digest
+deploy/pilot.sh --env production deploy
+deploy/pilot.sh --env production check
+deploy/pilot.sh --env production rollback pilot-web-000NN-xyz   # that revision again, and its jobs
+deploy/pilot.sh --env test teardown      # removes everything above
 ```
+
+- **Settings come only from the file**, never from the shell, so a value left over from one environment can't steer the other. The script stops if both files name the same project. In a git worktree it uses the main checkout's files.
+- **Images** are tagged with the commit; `IMAGE_TAG=...` picks another. Production refuses uncommitted code (`-dirty`). It keeps the five newest versions, test the two newest.
+- **Rolling back** works because migrations only add. No job should be unfinished. Production can go back to `pilot-web-00010` at the earliest: older ones need secrets that are gone. Revisions keep their own settings, so 00010 to 00012 also bring `/fake/` back. The next `deploy` sends traffic to its new revision again.
+- **Never make the test database from a branch of production** once real contacts are in it.
 
 ### Stage 4 live
 
@@ -313,11 +335,11 @@ Done on 27 December 2026 from the owner's Mac, in two steps, each action with th
 
 - **Trying an export with made-up sites:** their addresses are `@author<n>.example`, which the mail check rightly calls dead, so the mailing list is empty. For the trial those domains' rows in `app.domain_checks` were set to `''` with `checked_at` a day ahead (confirming looks up any answer older than the preview), and deleted afterwards.
 - **Not tested:** importing the file into HyperMail (nobody at hand has access).
-- **Still there, each needing a go-ahead:** the old pilot's job, two secrets and two tables; the made-up data (searches, "Lantern Book Award", "Harbor Book Prize", the trial's export), which goes before real use.
+- **Deleted the same day**, with the owner's go-ahead: the old pilot's job, two secrets and two tables, and all made-up data.
 - **Before real contacts go in:** the owner's say-so. Neon's history window is 7 days (checked).
 - **Known:** stopping a queued search that can't be prepared answers with an error for about 7 minutes.
 
-With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it. The names still say "pilot"; the pilot's own service, its admin token and its second database login are gone (26 December 2026).
+With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it (`deploy/pilot.sh` refuses). The names still say "pilot", from how it began.
 
 ## Pilot results
 
