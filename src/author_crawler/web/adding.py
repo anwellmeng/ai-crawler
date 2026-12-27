@@ -278,12 +278,16 @@ def view(jobs, user_id: UUID, discovery_id: UUID) -> dict:
             "result": row["result"], "check": row["checked"]}
 
 
+def _drop_untouched(conn) -> int:
+    return conn.execute("DELETE FROM app.discoveries d WHERE d.updated_at < now() - %s AND NOT EXISTS ("
+                        "SELECT 1 FROM app.jobs j WHERE j.owner_id = d.owner_id AND j.discovery_id = d.id "
+                        "AND j.state NOT IN ('done', 'stopped', 'failed'))", (timedelta(days=KEPT_DAYS),)).rowcount
+
+
 def listing(jobs, user_id: UUID) -> dict:
     """Theirs, newest first. Those long untouched are deleted."""
     with jobs._locked(user_id) as conn:
-        conn.execute("DELETE FROM app.discoveries d WHERE d.updated_at < now() - %s AND NOT EXISTS ("
-                     "SELECT 1 FROM app.jobs j WHERE j.owner_id = d.owner_id AND j.discovery_id = d.id "
-                     "AND j.state NOT IN ('done', 'stopped', 'failed'))", (timedelta(days=KEPT_DAYS),))
+        _drop_untouched(conn)
         rows = conn.execute("SELECT id, name, url, state, updated_at FROM app.discoveries "
                             "ORDER BY created_at DESC, id").fetchall()
         newest = {j["discovery_id"]: j for j in job_views(conn, "true", [], max(len(rows), 1))}

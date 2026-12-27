@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 
 from .. import awards
-from . import auth, award_routes, block_routes, export_routes, internal, screens, upload
+from . import auth, award_routes, block_routes, cleanup, export_routes, internal, screens, upload
 from .jobs import Conflict, NotFound
 from .keys import SecretManagerError
 from .keys import check_key as ask_anthropic
@@ -47,6 +47,7 @@ _BLOCKS_REMOVE_PATH = "/api/blocks/remove"
 _CHOICES_PATH = re.compile(r"/api/runs/[^/]+/(exclusions|retry|refresh|pass-preview|export-preview)")
 _ASSETS = "/static/app/assets/"    # the page's scripts and styles, named after their contents
 WATCHDOG_PATH = "/internal/watchdog"
+CLEANUP_PATH = "/internal/cleanup"
 SESSION_COOKIE = "__Host-session"
 SIGNIN_COOKIE = "__Host-signin"
 SESSION_LIFETIME = timedelta(days=14)
@@ -119,8 +120,8 @@ class _Guard:
             limit = internal.admit(self.jobs, scope["path"], headers.get(b"authorization", b"").decode("latin-1"))
             if limit is None:
                 return await refuse(401, "not authorized")
-        # The watchdog is a machine with a token of its own, and uses no cookie.
-        elif scope["path"] != WATCHDOG_PATH and self._forged(scope["method"], headers):
+        # The watchdog and the clean-up are machines with tokens of their own, and use no cookie.
+        elif scope["path"] not in (WATCHDOG_PATH, CLEANUP_PATH) and self._forged(scope["method"], headers):
             return await refuse(403, "request not allowed")
         elif scope["method"] == "POST" and (scope["path"].startswith((_UPLOAD_PATH, _DISCOVERY_PATH))
                                             or scope["path"] in (_IMPORT_PATH, _BLOCKS_IMPORT_PATH,
@@ -170,11 +171,12 @@ class _Guard:
 
 def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
                check_key=ask_anthropic, jobs=None, watchdog_caller=None,
-               export_key: str | None = None) -> FastAPI:
+               export_key: str | None = None, cleanup_caller=None) -> FastAPI:
     """store: web.store.Store. google: auth.Google. keys: keys.SecretManager.
     jobs: jobs.Jobs; without it nothing can be started. watchdog_caller: says
     whether an Authorization header is the watchdog's (launch.google_caller).
-    export_key: of the exported addresses' fingerprints; without it nothing is exported."""
+    export_key: of the exported addresses' fingerprints; without it nothing is exported.
+    cleanup_caller: as watchdog_caller, for the daily clean-up."""
     if len(cookie_secret or "") < 32:
         raise ValueError("the cookie secret must be at least 32 characters")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -428,6 +430,13 @@ def create_app(*, store, google, keys, cookie_secret: str, base_url: str,
                 raise HTTPException(401, "not authorized")
             jobs.sweep()  # a failure answers 500, and Cloud Tasks calls again
             return {"ok": True}
+
+    if jobs is not None and cleanup_caller is not None:
+        @app.post(CLEANUP_PATH)
+        def clean_up(request: Request):
+            if not cleanup_caller(request.headers.get("authorization", "")):
+                raise HTTPException(401, "not authorized")
+            return {"ok": True, **cleanup.run(jobs)}  # a failure answers 500, to be called again
 
     if jobs is not None:
         internal.register(app, jobs)

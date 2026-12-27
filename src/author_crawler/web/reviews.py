@@ -84,9 +84,9 @@ def _look(conn, row: dict) -> tuple[dict, planning.Review, ListPlan, set[str]]:
     }, review, plan, unknown
 
 
-def _tidy(conn) -> None:
-    conn.execute("DELETE FROM app.reviews WHERE run_id IS NULL AND created_at < now() - make_interval(days => %s)",
-                 (KEEP_DAYS,))
+def _tidy(conn) -> int:
+    return conn.execute("DELETE FROM app.reviews WHERE run_id IS NULL "
+                        "AND created_at < now() - make_interval(days => %s)", (KEEP_DAYS,)).rowcount
 
 
 def _room(conn) -> None:

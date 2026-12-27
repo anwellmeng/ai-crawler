@@ -397,6 +397,35 @@ class TestStopping(JobsBase):
         with self.assertRaises(jobs.Refused):      # a container that was still starting
             self.jobs.claim(*self.containers.launched[0][1:3])
 
+    def test_stopping_a_queued_search_that_cannot_be_prepared(self):
+        self.start(self.ben, "b"), self.start(self.cat, "c")      # both places taken
+        for broken in (RuntimeError("broken me@x.example"), psycopg.errors.InvalidTextRepresentation("bad")):
+            job = self.start(self.ann, "x")
+            self.assertEqual(job["state"], "queued")
+            with patch.object(workspace, "open_run", side_effect=broken), self.assertLogs(jobs.logger, "ERROR") as logs:
+                self.assertEqual(self.jobs.stop(self.ann, uuid.UUID(job["id"]))["state"], "stopped")
+            self.assertNotIn("me@", "\n".join(logs.output))
+            self.assertEqual(self.rows(self.ann, "SELECT state FROM app.runs WHERE id = %s", job["run_id"])[0]["state"], "stopped")
+        with self.owner() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM app.job_queue").fetchone()[0], 2)
+
+    def test_a_statement_that_fails_while_stopping_spoils_nothing(self):
+        self.start(self.ben, "b"), self.start(self.cat, "c")
+        job = self.start(self.ann, "x")
+
+        def bad_sql(conn, *_, **__):
+            conn.execute("SELECT 'x'::integer")
+        with patch.object(workspace, "open_run", side_effect=bad_sql):
+            self.assertEqual(self.jobs.stop(self.ann, uuid.UUID(job["id"]))["state"], "stopped")
+
+    def test_a_stop_without_a_database_still_says_so(self):
+        self.start(self.ben, "b"), self.start(self.cat, "c")
+        job = self.start(self.ann, "x")
+        with patch.object(workspace, "open_run", side_effect=psycopg.OperationalError("gone")):
+            with self.assertRaises(psycopg.OperationalError):
+                self.jobs.stop(self.ann, uuid.UUID(job["id"]))
+        self.assertEqual(self.state(self.ann, job)["state"], "queued")
+
     def test_switching_someone_off_ends_their_work(self):
         self.start(self.ann, "a")
         self.start(self.ben, "b")
