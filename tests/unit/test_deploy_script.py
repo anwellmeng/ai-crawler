@@ -1,6 +1,7 @@
 """deploy/pilot.sh, only ever as --dry-run, in a throwaway repository with made-up
 settings. Fake gcloud, docker and neon commands note any call that gets through."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -12,7 +13,8 @@ SCRIPT = Path(__file__).resolve().parents[2] / "deploy" / "pilot.sh"
 PRODUCTION, TEST = "example-prod", "example-test"
 REVISION = "pilot-web-00010-abc"
 JOBS = ("crawl", "analyze-1", "analyze-2", "analyze-3", "pilot-check")
-IMAGES = ("crawl", "pilot", "analyze", "web")
+IMAGES = ("crawl", "pilot", "analyze", "web", "backup")
+ADDRESS = "somebody@mail.example"
 
 pytestmark = pytest.mark.skipif(not Path("/bin/bash").exists() or shutil.which("git") is None,
                                 reason="needs bash and git")
@@ -30,11 +32,12 @@ class Checkout:
         fakes = root / "bin"
         (self.root / "deploy").mkdir(parents=True)
         fakes.mkdir()
-        for name in ("gcloud", "docker", "neon"):
+        for name in ("gcloud", "docker", "neon", "curl"):
             (fakes / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{self.calls}"\n')
             (fakes / name).chmod(0o755)
         self.env = {"PATH": f"{fakes}:{os.environ['PATH']}", "HOME": str(root)}
         shutil.copy(SCRIPT, self.root / "deploy" / "pilot.sh")
+        shutil.copytree(SCRIPT.parent / "alerts", self.root / "deploy" / "alerts")
         (self.root / ".gitignore").write_text("*.env\n")
         self.git("init", "-q")
         self.git("add", ".")
@@ -84,7 +87,7 @@ class TestChoosing:
     def test_an_environment_and_a_command_are_required(self, repo, args):
         repo.refused(*args)
 
-    @pytest.mark.parametrize("command", ["setup", "deploy", "check", "teardown"])
+    @pytest.mark.parametrize("command", ["setup", "deploy", "schedule", "alerts", "check", "teardown"])
     @pytest.mark.parametrize("env, mine, other", [("test", TEST, PRODUCTION), ("production", PRODUCTION, TEST)])
     def test_only_that_environments_project_is_touched(self, repo, command, env, mine, other):
         output = repo.ok("--env", env, command)
@@ -118,9 +121,9 @@ class TestImages:
         assert "build" in repo.ok("--env", "test", "build")
         repo.refused("--env", "production", "build")
 
-    def test_promote_copies_the_same_four_images(self, repo):
+    def test_promote_copies_the_same_images(self, repo):
         copies = [c for c in commands(repo.ok("--env", "production", "promote")) if "imagetools create" in c]
-        assert len(copies) == 4
+        assert len(copies) == len(IMAGES)
         for image, copy in zip(sorted(IMAGES), sorted(copies)):
             source = f"us-central1-docker.pkg.dev/{TEST}/pilot/{image}:{repo.tag}"
             target = f"us-central1-docker.pkg.dev/{PRODUCTION}/pilot/{image}:{repo.tag}"
@@ -173,6 +176,7 @@ class TestRollback:
         updated = [line for line in lines if "run jobs update" in line]
         assert [next(j for j in JOBS if f"jobs update {j} " in line) for line in updated] == list(JOBS)
         assert all(f"--project={project}" in line for line in updated)
+        assert "jobs/backup" not in "".join(lines) and "update backup" not in "".join(lines)      # older versions have no such image
         assert "update-traffic pilot-web" in lines[-1] and f"--to-revisions={REVISION}=100" in lines[-1]
 
     @pytest.mark.parametrize("args", [(), ("latest",), ("pilot-web-1;ls",), (REVISION, REVISION)])
@@ -181,3 +185,55 @@ class TestRollback:
 
     def test_other_commands_take_none(self, repo):
         repo.refused("--env", "test", "deploy", REVISION)
+
+
+class TestBackups:
+    def test_the_bucket_is_private_and_forgets_after_28_days(self, repo):
+        output = repo.ok("--env", "production", "setup")
+        for line in (c for c in commands(output) if "storage buckets create" in c or "storage buckets update" in c):
+            for flag in ("--uniform-bucket-level-access", "--public-access-prevention", "--soft-delete-duration=0"):
+                assert flag in line
+        assert '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 28}}]}' in output
+
+    def test_the_backups_account_only_adds_copies(self, repo):
+        output = "\n".join(repo.ok("--env", "production", c) for c in ("setup", "deploy", "schedule"))
+        mine = [c for c in commands(output) if f"--member=serviceAccount:backup@{PRODUCTION}" in c]
+        assert [(c.split()[1:4], c.rsplit("--role=", 1)[1]) for c in mine] == [
+            (["gcloud", "secrets", "add-iam-policy-binding"], "roles/secretmanager.secretAccessor"),
+            (["gcloud", "storage", "buckets"], "roles/storage.objectCreator"),
+            (["gcloud", "run", "jobs"], "roles/run.invoker")]
+
+    def test_nobody_else_reads_its_login(self, repo):
+        readers = [c for c in commands(repo.ok("--env", "test", "setup")) if "add-iam-policy-binding backup-database-url" in c]
+        assert len(readers) == 1 and f"serviceAccount:backup@{TEST}" in readers[0]
+
+    def test_teardown_keeps_the_copies(self, repo):
+        output = repo.ok("--env", "test", "teardown")
+        assert not [c for c in commands(output) if "storage" in c]
+        assert f"gs://{TEST}-backups" in output
+
+
+class TestSchedule:
+    def test_who_calls_what(self, repo):
+        clean, back = [c for c in commands(repo.ok("--env", "production", "schedule")) if "scheduler jobs create http" in c]
+        address = f"https://{PRODUCTION}.example/internal/cleanup"
+        assert f"--uri={address} " in clean and f"--oidc-token-audience={address} " in clean      # the service checks it
+        assert f"--oidc-service-account-email=watchdog@{PRODUCTION}." in clean
+        assert f"/projects/{PRODUCTION}/locations/us-central1/jobs/backup:run" in back
+        assert f"--oauth-service-account-email=backup@{PRODUCTION}." in back
+
+
+class TestAlerts:
+    def test_the_address_is_never_shown(self, repo):
+        repo.write("pilot", settings(PRODUCTION, ALERT_EMAIL=ADDRESS))
+        done = repo.run("--env", "production", "alerts")
+        assert done.returncode == 0 and ADDRESS not in done.stdout + done.stderr and "EMAIL" in done.stdout
+        assert "Bearer" not in done.stdout
+
+    def test_each_policy_is_whole(self):
+        files = sorted((SCRIPT.parent / "alerts").glob("*.json"))
+        assert len(files) == 3
+        for file in files:
+            policy = json.loads(file.read_text())
+            assert policy["notificationChannels"] == ["CHANNEL"] and policy["displayName"] and policy["documentation"]["content"]
+            assert file.stem in SCRIPT.read_text()

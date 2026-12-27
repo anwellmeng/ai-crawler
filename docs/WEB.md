@@ -26,8 +26,8 @@ Three approved people open a URL, start a collection or a contact search and can
 | 4.2 Results views, retry, refresh | merged (#37), live on the test service |
 | 4.3 Exports | merged (#38), live on the test service |
 | 5.1 Test and production apart | merged (#40); the test side runs since 27 December 2026 |
-| 5.2 Daily clean-up | built, not live |
-| 5.3 Backups and alerts | not started |
+| 5.2 Daily clean-up | merged (#41), on the test side |
+| 5.3 Backups, schedule and alerts | built, on the test side |
 | 5.4 Looks and use, the owner's guide, launch | not started |
 
 "The test service" in this table is the one service there was until Stage 5. It becomes production; the test side is new.
@@ -211,7 +211,7 @@ A page written by a script counts only if the browser sees at least 10 links on 
 
 ## The daily clean-up
 
-`web/cleanup.py`, `migrations/0011_cleanup.sql`; `POST /internal/cleanup`, with a Google identity token of the watchdog's account made for that address. What the app does anyway when somebody looks, for everybody and once a day (each call wakes the database). Nothing calls it before 5.3 adds the schedule.
+`web/cleanup.py`, `migrations/0011_cleanup.sql`; `POST /internal/cleanup`, with a Google identity token of the watchdog's account made for that address. What the app does anyway when somebody looks, for everybody and once a day (each call wakes the database). Cloud Scheduler calls it at 4:00 New York time (`deploy/pilot.sh schedule`).
 
 | What | Goes after |
 |---|---|
@@ -225,6 +225,43 @@ A page written by a script counts only if the browser sees at least 10 links on 
 - **Results stay**, and reusing them needs no text. A site whose text is gone isn't visited a second time for its contact page.
 - **A site still waiting for its analysis is read again.** Retry, Resume, "ask again" and new searches all come to `Jobs._search_step`, which puts such a site back to be crawled.
 - Each person has a transaction of their own, under row security and the jobs' lock. If one fails, the others are still done, and the answer is 500 so that it is called again. Deactivated people's rows age like anyone's. Only numbers are logged.
+
+## Backups
+
+`web/backup.py`, `deploy/backup.Dockerfile`; the job `backup`, started every day at 4:10, ten minutes after the clean-up, so that the database wakes once. Neon's own history (7 days) is the first way back; these copies are for when Neon itself, or the account there, is the trouble.
+
+- **What:** one `pg_dump` of everything, as `crawler-<UTC time>.dump` in the bucket `<project>-backups`. It is uploaded only if it opens and lists the tables that matter, and counts only if Google's size and checksum are the same.
+- **Private:** the bucket allows no public access. The job's account can add a copy, and not read, replace or delete one. **Copies hold real contacts**, also what the app has deleted since, for up to 28 days; then the bucket deletes them for good.
+- **Its login**, `crawler_backup`, reads everything and can write nothing. Without `BYPASSRLS` the dump fails rather than leave rows out. It uses the direct address, not the pooled one.
+- **Not in it:** the secrets. **The export key (`web-export-digest-key`) must be kept somewhere else too**: without it the fingerprints in a copy are worthless.
+- Raise the image's PostgreSQL together with Neon's: `pg_dump` refuses a newer server.
+
+```sql
+-- once per database, as its owner; then store the login's address as the secret backup-database-url
+CREATE ROLE crawler_backup LOGIN BYPASSRLS PASSWORD '<generated>';
+GRANT pg_read_all_data TO crawler_backup;
+ALTER ROLE crawler_backup SET default_transaction_read_only = on;
+```
+
+**Restoring** into an empty PostgreSQL 18. The two roles must be there first, because the copy names them: `neondb_owner` (a new Neon project has it) and `crawler_app`.
+
+```bash
+gcloud storage cp gs://<project>-backups/<newest>.dump .
+psql "$NEW_DATABASE" -c "CREATE ROLE crawler_app NOLOGIN NOBYPASSRLS"
+pg_restore --list <newest>.dump | grep -v "DEFAULT ACL" > list     # leaves out rules about Neon's internal roles
+pg_restore --no-owner --exit-on-error --single-transaction --use-list list --dbname "$NEW_DATABASE" <newest>.dump
+python3 -m author_crawler.web.migrate     # with MIGRATE_DATABASE_URL: says that nothing is left to do
+```
+
+Tried on 27 December 2026 with a copy of the test side, into a plain PostgreSQL 18 and a new database on Neon: every row, policy, grant, function and constraint was there. `pg_dump` and `pg_restore` are in the image `postgres:18`.
+
+Then the logins (here and under Storage), their secrets, and a deploy. **The do-not-email list must never go backwards:** entries and fingerprints newer than the copy have to be added again before anybody exports.
+
+## Alerts
+
+`deploy/pilot.sh alerts` makes an email channel (to `ALERT_EMAIL` in the settings file, else the gcloud account) and the three policies in `deploy/alerts/`: a job failed; the service gave more than two server errors in ten minutes; a daily task couldn't be started. They name no person, address or website. Running it again updates them. A search that somebody stops counts as cancelled, not failed, and sends nothing.
+
+There is no uptime check: it would call from three regions day and night and keep starting the service. Alerts don't stop spending.
 
 ## Sharing awards
 
@@ -333,12 +370,14 @@ deploy/pilot.sh --env test setup         # APIs, image store, accounts (the craw
 deploy/pilot.sh --env test build         # amd64 images; test only
 deploy/pilot.sh --env test deploy        # the web service and its jobs; prints the service's address
 deploy/pilot.sh --env test check         # the isolation check, on Cloud Run
+deploy/pilot.sh --env test schedule      # the daily clean-up and backup (after a deploy)
+deploy/pilot.sh --env test alerts        # emails when something fails
 # once it has been tried there:
-deploy/pilot.sh --env production promote # the same four images, compared by digest
+deploy/pilot.sh --env production promote # the same images, compared by digest
 deploy/pilot.sh --env production deploy
 deploy/pilot.sh --env production check
 deploy/pilot.sh --env production rollback pilot-web-000NN-xyz   # that revision again, and its jobs
-deploy/pilot.sh --env test teardown      # removes everything above
+deploy/pilot.sh --env test teardown      # removes everything above but the backups and alerts
 ```
 
 - **Settings come only from the file**, never from the shell, so a value left over from one environment can't steer the other. The script stops if both files name the same project. In a git worktree it uses the main checkout's files.

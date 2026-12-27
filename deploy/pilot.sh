@@ -3,7 +3,7 @@
 # its resources. "pilot" in the names is from how it began.
 # Every gcloud and docker command is printed before it runs; --dry-run only prints.
 #
-#   deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|check|teardown
+#   deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|schedule|alerts|check|teardown
 #   deploy/pilot.sh --env test|production [--dry-run] rollback REVISION
 #
 # Two environments, each in a Google project of its own, with the same resource names.
@@ -19,6 +19,11 @@
 # The app's own searches use the jobs crawl and analyze-1..3, one Cloud Tasks
 # queue (the watchdog) and an account per analyze job. Apply the migrations
 # (web/migrate.py) before deploying a version that has new ones.
+# The job backup puts a dump of the database in the bucket PROJECT-backups, which
+# keeps it 28 days. schedule (after a deploy) has Cloud Scheduler call it and the
+# service's daily clean-up; alerts emails ALERT_EMAIL, from the environment's file
+# (else the gcloud account), when a job fails, the service answers with errors or a
+# daily task can't be started. Its policies are in deploy/alerts/.
 # Images are tagged with the git commit ("-dirty" with uncommitted changes), and
 # promote and deploy use that tag; IMAGE_TAG=... picks another. rollback REVISION
 # returns the service, and the jobs with it, to an earlier revision.
@@ -28,7 +33,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-  echo "Usage: deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|check|teardown|rollback REVISION" >&2
+  echo "Usage: deploy/pilot.sh --env test|production [--dry-run] setup|build|promote|deploy|schedule|alerts|check|teardown|rollback REVISION" >&2
   exit 2
 }
 
@@ -52,7 +57,7 @@ while [ $# -gt 0 ]; do
     *)
       if [ -z "$COMMAND" ]; then
         case "$1" in
-          setup|build|promote|deploy|rollback|check|teardown) COMMAND="$1" ;;
+          setup|build|promote|deploy|schedule|alerts|rollback|check|teardown) COMMAND="$1" ;;
           *) refuse "Unknown argument: $1" ;;
         esac
       elif [ "$COMMAND" = rollback ] && [ -z "$REVISION" ]; then
@@ -103,7 +108,7 @@ setting() {
   file="$(settings_file "$1")"
   if [ -n "$file" ]; then
     (
-      unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL
+      unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL ALERT_EMAIL
       # shellcheck disable=SC1090
       . "$file" >/dev/null
       printf '%s' "${!key:-}"
@@ -115,7 +120,7 @@ SETTINGS="$(settings_file "$ENVIRONMENT")"
 if [ -z "$SETTINGS" ]; then
   refuse "Missing deploy/$(file_name "$ENVIRONMENT"), here and in the main checkout."
 fi
-unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL
+unset PROJECT REGION GOOGLE_CLIENT_ID BASE_URL FAKE_AUTHORS_URL ALERT_EMAIL
 # shellcheck disable=SC1090
 . "$SETTINGS"
 PROJECT="${PROJECT:-}"
@@ -123,6 +128,7 @@ REGION="${REGION:-us-central1}"
 GOOGLE_CLIENT_ID="${GOOGLE_CLIENT_ID:-}"
 BASE_URL="${BASE_URL:-}"
 FAKE_AUTHORS_URL="${FAKE_AUTHORS_URL:-}"
+ALERT_EMAIL="${ALERT_EMAIL:-}"
 if [ -z "$PROJECT" ]; then
   refuse "Set PROJECT in $SETTINGS."
 fi
@@ -142,7 +148,8 @@ COOKIE_SECRET=web-cookie-secret
 # Keys the fingerprints of exported addresses. It must never change, or old
 # "previously exported" warnings are lost.
 EXPORT_SECRET=web-export-digest-key
-CONFIG_SECRETS=("$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET")
+BACKUP_DB_SECRET=backup-database-url    # the dump's own login; only the backup job reads it
+CONFIG_SECRETS=("$WEB_DB_SECRET" "$CLIENT_SECRET" "$COOKIE_SECRET" "$BACKUP_DB_SECRET")
 KEY_SECRETS=(claude-key-1 claude-key-2 claude-key-3)   # one per person; the web service fills them
 APP_CRAWL_JOB=crawl         # the job system's, run by the web service (web/launch.py)
 ANALYZE_JOBS=(analyze-1 analyze-2 analyze-3)   # each with its own account, reading only its own key
@@ -152,9 +159,15 @@ WATCHDOG_ACCOUNT=watchdog   # no roles: its identity token is how the service kn
 # run.jobs.runWithOverrides, which plain run.invoker lacks. This is the narrowest
 # predefined role with it and run.executions.cancel; it is granted on each job only.
 RUN_ROLE=roles/run.jobsExecutorWithOverrides
+BACKUP_JOB=backup
+BACKUP_ACCOUNT=backup       # reads the dump's login, adds objects to the bucket, starts its own job
+BACKUP_BUCKET="$PROJECT-backups"
+CLEANUP_SCHEDULE=daily-cleanup
+BACKUP_SCHEDULE=daily-backup
 WATCHDOG_EMAIL="$WATCHDOG_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 WEB_EMAIL="$WEB_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 CRAWL_EMAIL="$CRAWL_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
+BACKUP_EMAIL="$BACKUP_ACCOUNT@$PROJECT.iam.gserviceaccount.com"
 REGISTRY="$REGION-docker.pkg.dev"
 IMAGES="$REGISTRY/$PROJECT/$REPO"
 
@@ -213,14 +226,15 @@ exists() {
   [ "$DRY_RUN" -eq 0 ] && "$@" >/dev/null 2>&1
 }
 
-# Let the web service's account do one thing with one secret.
+# Let one account, the web service's unless named, do one thing with one secret.
 grant() {
   run gcloud secrets add-iam-policy-binding "$1" --project="$PROJECT" \
-    --member="serviceAccount:$WEB_EMAIL" --role="$2"
+    --member="serviceAccount:${3:-$WEB_EMAIL}" --role="$2"
 }
 
+# A secret typed in here, and the one account that reads it.
 create_secret() {
-  local name="$1" prompt="$2" value=""
+  local name="$1" prompt="$2" reader="$3" value=""
   if exists gcloud secrets describe "$name" --project="$PROJECT"; then
     echo "Secret $name exists; left as it is."
   else
@@ -237,7 +251,7 @@ create_secret() {
         --replication-policy=automatic --data-file=-
     fi
   fi
-  grant "$name" roles/secretmanager.secretAccessor
+  grant "$name" roles/secretmanager.secretAccessor "$reader"
 }
 
 # A key only the service needs (the sign-in cookie's, the export fingerprints').
@@ -267,9 +281,28 @@ create_key_secret() {
   grant "$1" roles/secretmanager.secretVersionManager
 }
 
+# The dumps. Only the backup account can add to them, and nothing of the app's can
+# read them. Soft delete is off, so a copy is really gone after its 28 days.
+create_backup_bucket() {
+  local bucket="gs://$BACKUP_BUCKET" lifecycle
+  if ! exists gcloud storage buckets describe "$bucket" --project="$PROJECT"; then
+    run gcloud storage buckets create "$bucket" --project="$PROJECT" --location="$REGION" \
+      --uniform-bucket-level-access --public-access-prevention --soft-delete-duration=0
+  fi
+  lifecycle="$(mktemp)"
+  echo '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 28}}]}' > "$lifecycle"
+  cat "$lifecycle"
+  run gcloud storage buckets update "$bucket" --project="$PROJECT" --uniform-bucket-level-access \
+    --public-access-prevention --soft-delete-duration=0 --lifecycle-file="$lifecycle"
+  rm -f "$lifecycle"
+  run gcloud storage buckets add-iam-policy-binding "$bucket" --project="$PROJECT" \
+    --member="serviceAccount:$BACKUP_EMAIL" --role=roles/storage.objectCreator
+}
+
 setup() {
   run gcloud services enable run.googleapis.com artifactregistry.googleapis.com \
-    secretmanager.googleapis.com iam.googleapis.com cloudtasks.googleapis.com --project="$PROJECT"
+    secretmanager.googleapis.com iam.googleapis.com cloudtasks.googleapis.com \
+    storage.googleapis.com cloudscheduler.googleapis.com monitoring.googleapis.com --project="$PROJECT"
 
   if ! exists gcloud artifacts repositories describe "$REPO" --project="$PROJECT" --location="$REGION"; then
     run gcloud artifacts repositories create "$REPO" --project="$PROJECT" --location="$REGION" \
@@ -294,15 +327,18 @@ JSON
   rm -f "$policy"
 
   local account
-  for account in "$WEB_ACCOUNT" "$CRAWL_ACCOUNT" "$WATCHDOG_ACCOUNT" "${ANALYZE_JOBS[@]}"; do
+  for account in "$WEB_ACCOUNT" "$CRAWL_ACCOUNT" "$WATCHDOG_ACCOUNT" "$BACKUP_ACCOUNT" "${ANALYZE_JOBS[@]}"; do
     if ! exists gcloud iam service-accounts describe "$account@$PROJECT.iam.gserviceaccount.com" \
         --project="$PROJECT"; then
       run gcloud iam service-accounts create "$account" --project="$PROJECT"
     fi
   done
 
-  create_secret "$WEB_DB_SECRET" "Database URL of the app's login (postgresql://...)"
-  create_secret "$CLIENT_SECRET" "Google OAuth client secret"
+  create_secret "$WEB_DB_SECRET" "Database URL of the app's login (postgresql://...)" "$WEB_EMAIL"
+  create_secret "$CLIENT_SECRET" "Google OAuth client secret" "$WEB_EMAIL"
+  create_secret "$BACKUP_DB_SECRET" "Database URL of the backup's login, direct, not pooled (postgresql://...)" \
+    "$BACKUP_EMAIL"
+  create_backup_bucket
   create_random_secret "$COOKIE_SECRET"
   create_random_secret "$EXPORT_SECRET"
   local name
@@ -338,6 +374,7 @@ build() {
     --build-arg "BASE=$IMAGES/crawl:$IMAGE_TAG" -t "$IMAGES/pilot:$IMAGE_TAG" -t "$IMAGES/pilot:latest" --push .
   run docker buildx build --platform linux/amd64 -f deploy/analyze.Dockerfile -t "$IMAGES/analyze:$IMAGE_TAG" -t "$IMAGES/analyze:latest" --push .
   run docker buildx build --platform linux/amd64 -f deploy/web.Dockerfile -t "$IMAGES/web:$IMAGE_TAG" -t "$IMAGES/web:latest" --push .
+  run docker buildx build --platform linux/amd64 -f deploy/backup.Dockerfile -t "$IMAGES/backup:$IMAGE_TAG" -t "$IMAGES/backup:latest" --push .
 }
 
 # Copy what was built and tried in test, byte for byte, so production runs the very
@@ -349,11 +386,11 @@ promote() {
     registries="$TEST_REGISTRY,$REGISTRY"
   fi
   run gcloud auth configure-docker "$registries" --quiet
-  # All four must be there before any is copied.
-  for name in crawl pilot analyze web; do
+  # All five must be there before any is copied.
+  for name in crawl pilot analyze web backup; do
     run "${digest[@]}" "$TEST_IMAGES/$name:$IMAGE_TAG"
   done
-  for name in crawl pilot analyze web; do
+  for name in crawl pilot analyze web backup; do
     from="$TEST_IMAGES/$name:$IMAGE_TAG"
     to="$IMAGES/$name:$IMAGE_TAG"
     # Without --prefer-index=false a single-platform image is wrapped in a new
@@ -414,6 +451,13 @@ deploy() {
     --max-retries=0 --task-timeout=10m --tasks=1 \
     --command=python3 "--args=/checks/check_isolation.py"
 
+  # The dump is a file in the job's memory, hence the 1Gi.
+  run gcloud run jobs deploy "$BACKUP_JOB" --project="$PROJECT" --region="$REGION" \
+    --image="$IMAGES/backup:$IMAGE_TAG" --service-account="$BACKUP_EMAIL" --cpu=1 --memory=1Gi \
+    --max-retries=1 --task-timeout=15m --tasks=1 \
+    "--set-env-vars=BACKUP_BUCKET=$BACKUP_BUCKET" \
+    "--set-secrets=DATABASE_URL=$BACKUP_DB_SECRET:latest"
+
   run gcloud run services describe "$SERVICE" --project="$PROJECT" --region="$REGION" \
     "--format=value(status.url)"
 }
@@ -434,6 +478,8 @@ rollback() {
     tag="${tag##*:}"
     echo "Revision $REVISION has image tag $tag."
   fi
+  # The backup job stays as it is: versions before it have no such image, and it
+  # depends on none of the rest.
   # Before anything changes: the clean-up policy may have deleted an old version.
   for name in crawl analyze pilot; do
     run gcloud artifacts docker images describe "$IMAGES/$name:$tag" --project="$PROJECT"
@@ -445,6 +491,128 @@ rollback() {
   run gcloud run jobs update "$CHECK_JOB" "${where[@]}" --image="$IMAGES/pilot:$tag"
   run gcloud run services update-traffic "$SERVICE" "${where[@]}" --to-revisions="$REVISION=100"
   echo "Note: the next deploy sends traffic to its own new revision again."
+}
+
+# Created, or brought up to date: a daily POST by Cloud Scheduler, New York time.
+schedule_http() {
+  local name="$1" cron="$2" uri="$3" verb=create
+  shift 3
+  if exists gcloud scheduler jobs describe "$name" --project="$PROJECT" --location="$REGION"; then
+    verb=update
+  fi
+  run gcloud scheduler jobs "$verb" http "$name" --project="$PROJECT" --location="$REGION" \
+    "--schedule=$cron" --time-zone=America/New_York "--uri=$uri" --http-method=POST "$@" \
+    --max-retry-attempts=3 --min-backoff=60s --attempt-deadline=5m
+}
+
+schedule() {
+  if [ "$DRY_RUN" -eq 0 ] && [ -z "$BASE_URL" ]; then
+    echo "Set BASE_URL in $SETTINGS." >&2
+    exit 2
+  fi
+  local base="${BASE_URL:-https://BASE_URL}" cleanup
+  cleanup="${base%/}/internal/cleanup"   # the service accepts a token made for exactly this
+  run gcloud run jobs add-iam-policy-binding "$BACKUP_JOB" --project="$PROJECT" --region="$REGION" \
+    --member="serviceAccount:$BACKUP_EMAIL" --role=roles/run.invoker
+  schedule_http "$CLEANUP_SCHEDULE" "0 4 * * *" "$cleanup" \
+    "--oidc-service-account-email=$WATCHDOG_EMAIL" "--oidc-token-audience=$cleanup"
+  # Ten minutes after the clean-up, so that the database wakes once for both.
+  schedule_http "$BACKUP_SCHEDULE" "10 4 * * *" \
+    "https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/$BACKUP_JOB:run" \
+    "--oauth-service-account-email=$BACKUP_EMAIL"
+}
+
+# Cloud Monitoring's REST API: gcloud has no stable command for notification
+# channels. The token goes to curl on stdin, never in an argument. The reply is
+# left in $WORK/reply.json.
+monitoring() {
+  local method="$1" url="https://monitoring.googleapis.com/v3/$2" body="${3:-}" status
+  local request=(curl -sS -X "$method" -H @- -o "$WORK/reply.json" -w "%{http_code}")
+  if [ -n "$body" ]; then
+    request+=(-H "Content-Type: application/json" --data-binary "@$body")
+  fi
+  echo "With the access token on curl's stdin:"
+  show "${request[@]}" "$url"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    status="$(printf 'Authorization: Bearer %s\n' "$TOKEN" | "${request[@]}" "$url")"
+    if [ "$status" != 200 ]; then
+      echo "Cloud Monitoring answered HTTP $status:" >&2
+      # The reply can quote the address.
+      ADDRESS="$ADDRESS" python3 -c 'import os, sys
+text = open(sys.argv[1], errors="replace").read()
+print(text.replace(os.environ["ADDRESS"], "EMAIL")[:2000])' "$WORK/reply.json" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Sets FOUND to the name of the channel or policy with this display name; empty if
+# there is none, and always in a dry run.
+find_named() {
+  local kind="$1" title="$2"
+  FOUND=""
+  monitoring GET "projects/$PROJECT/$kind?pageSize=1000"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    FOUND="$(python3 -c 'import json, sys
+items = json.load(open(sys.argv[1])).get(sys.argv[2], [])
+print(next((i["name"] for i in items if i.get("displayName") == sys.argv[3]), ""))' \
+      "$WORK/reply.json" "$kind" "$title")"
+  fi
+}
+
+# One email channel and the policies of deploy/alerts/. Run again, it updates
+# what it finds by display name and adds nothing twice.
+alerts() {
+  local account=(gcloud config get account) token=(gcloud auth print-access-token)
+  local channel title="Alerts by email" name file filled
+  ADDRESS="$ALERT_EMAIL"
+  TOKEN=""
+  if [ -z "$ADDRESS" ]; then
+    show "${account[@]}"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      ADDRESS="$("${account[@]}")"
+    fi
+  fi
+  if [ "$DRY_RUN" -eq 0 ] && ! [[ "$ADDRESS" =~ ^[^[:space:]\"\\]+@[^[:space:]\"\\]+$ ]]; then
+    refuse "No email address for the alerts: set ALERT_EMAIL in $SETTINGS."
+  fi
+  show "${token[@]}"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    TOKEN="$("${token[@]}")"
+  fi
+  WORK="$(mktemp -d)"   # readable by this user only
+  trap 'rm -rf "$WORK"' EXIT
+
+  # Shown with EMAIL in the address's place; only the file has the address.
+  local body='{"type": "email", "displayName": "%s", "labels": {"email_address": "%s"}}\n'
+  printf "$body" "$title" EMAIL
+  printf "$body" "$title" "${ADDRESS:-EMAIL}" > "$WORK/channel.json"
+  find_named notificationChannels "$title"
+  channel="$FOUND"
+  if [ -n "$channel" ]; then
+    monitoring PATCH "$channel?updateMask=labels" "$WORK/channel.json"
+  else
+    monitoring POST "projects/$PROJECT/notificationChannels" "$WORK/channel.json"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      channel="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["name"])' "$WORK/reply.json")"
+    fi
+  fi
+
+  for file in job-failed service-errors daily-task; do
+    filled="$WORK/$file.json"
+    sed -e "s|PROJECT_ID|$PROJECT|g" -e "s|CHANNEL|${channel:-CHANNEL}|g" "deploy/alerts/$file.json" > "$filled"
+    cat "$filled"
+    name=""
+    if [ "$DRY_RUN" -eq 0 ]; then
+      name="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["displayName"])' "$filled")"
+    fi
+    find_named alertPolicies "$name"
+    if [ -n "$FOUND" ]; then
+      monitoring PATCH "$FOUND" "$filled"
+    else
+      monitoring POST "projects/$PROJECT/alertPolicies" "$filled"
+    fi
+  done
 }
 
 check() {
@@ -469,12 +637,15 @@ remove() {
 
 teardown() {
   echo "This deletes, in project $PROJECT: the service $SERVICE, the jobs $CHECK_JOB,"
-  echo "$APP_CRAWL_JOB and ${ANALYZE_JOBS[*]}, the queue $QUEUE (its name can't be used again for some days),"
+  echo "$APP_CRAWL_JOB, ${ANALYZE_JOBS[*]} and $BACKUP_JOB, the scheduled tasks $CLEANUP_SCHEDULE and $BACKUP_SCHEDULE, the queue $QUEUE (its name can't be used again for some days),"
   echo "the secrets ${CONFIG_SECRETS[*]} ${KEY_SECRETS[*]} (with everyone's Claude keys),"
-  echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT and ${ANALYZE_JOBS[*]},"
+  echo "the service accounts $WEB_ACCOUNT, $CRAWL_ACCOUNT, $WATCHDOG_ACCOUNT, $BACKUP_ACCOUNT and ${ANALYZE_JOBS[*]},"
   echo "and the image repository $REPO with every image in it. APIs stay enabled."
   echo "The export fingerprint key $EXPORT_SECRET is kept: the database still holds fingerprints made with it."
   echo "Delete it by hand, and only together with the database."
+  echo "The bucket $BACKUP_BUCKET is kept: it holds the only copies of the database outside it."
+  echo "To delete it and every copy by hand: gcloud storage rm --recursive gs://$BACKUP_BUCKET --project=$PROJECT"
+  echo "The alert policies and their email channel are left too: delete them by hand in Cloud Monitoring (Alerting)."
   if [ "$DRY_RUN" -eq 0 ]; then
     local answer=""
     read -rp "Type the project id to confirm: " answer
@@ -483,11 +654,15 @@ teardown() {
       exit 1
     fi
   fi
-  local where=(--project="$PROJECT" --region="$REGION")
+  local where=(--project="$PROJECT" --region="$REGION") scheduled
+  for scheduled in "$CLEANUP_SCHEDULE" "$BACKUP_SCHEDULE"; do
+    remove gcloud scheduler jobs describe "$scheduled" --project="$PROJECT" --location="$REGION" -- \
+      gcloud scheduler jobs delete "$scheduled" --project="$PROJECT" --location="$REGION" --quiet
+  done
   remove gcloud run services describe "$SERVICE" "${where[@]}" -- \
     gcloud run services delete "$SERVICE" "${where[@]}" --quiet
   local job
-  for job in "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}"; do
+  for job in "$CHECK_JOB" "$APP_CRAWL_JOB" "${ANALYZE_JOBS[@]}" "$BACKUP_JOB"; do
     remove gcloud run jobs describe "$job" "${where[@]}" -- \
       gcloud run jobs delete "$job" "${where[@]}" --quiet
   done
@@ -501,7 +676,7 @@ teardown() {
   local email
   local analyze_emails=()
   for job in "${ANALYZE_JOBS[@]}"; do analyze_emails+=("$job@$PROJECT.iam.gserviceaccount.com"); done
-  for email in "$WEB_EMAIL" "$CRAWL_EMAIL" "$WATCHDOG_EMAIL" "${analyze_emails[@]}"; do
+  for email in "$WEB_EMAIL" "$CRAWL_EMAIL" "$WATCHDOG_EMAIL" "$BACKUP_EMAIL" "${analyze_emails[@]}"; do
     remove gcloud iam service-accounts describe "$email" --project="$PROJECT" -- \
       gcloud iam service-accounts delete "$email" --project="$PROJECT" --quiet
   done
