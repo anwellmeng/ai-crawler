@@ -20,7 +20,7 @@ const base = {
 const finished = run({ state: 'finished', job: job({ state: 'done' }) });
 
 const site = (name: string, change: Partial<Website> = {}): Website => ({
-  url: `https://${name}.example`, status: 'ok', note: '', checked_on: '2026-12-20', refused: false, retryable: false,
+  url: `https://${name}.example`, status: 'ok', note: '', checked_on: '2026-12-20', refused: false, retryable: false, failed: false,
   refreshing: false, refresh_error: null, contact_links: [], sources: [{ source_url: '', source_award: '' }],
   addresses: [{ address: `me@${name}.example`, type: 'author', state: 'eligible', page: `https://${name}.example/contact` }],
   ...change,
@@ -108,6 +108,14 @@ describe('the two views', () => {
     await userEvent.click(screen.getByRole('checkbox', { name: /Refused our server \(1\)/ }));
     expect(screen.queryByText('https://a.example')).toBeNull();
     expect(screen.getByText('https://c.example')).toBeTruthy();
+  });
+
+  it('tells a website that failed from one that waits', async () => {
+    service(answers(results({ websites: [site('a', { checked_on: null, addresses: [], failed: true, retryable: true }), site('b', { checked_on: null, addresses: [] })] })));
+    open('#/results/run1');
+    const row = async (name: string) => (await screen.findByRole('heading', { name })).closest('li')!;
+    expect(within(await row('https://a.example')).getByText(/^Couldn.t be read$/)).toBeTruthy();
+    expect(within(await row('https://b.example')).getByText('Not checked yet')).toBeTruthy();
   });
 
   it('jumps to the addresses of a website, shows them past the filters, and Back restores where it was', async () => {

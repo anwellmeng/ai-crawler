@@ -261,7 +261,7 @@ def website(i: int) -> dict:
     refused = i % 17 == 3
     failed = i % 11 == 4
     return {
-        "refused": refused, "retryable": refused or failed, "refreshing": i == 6,
+        "refused": refused, "failed": False, "retryable": refused or failed, "refreshing": i == 6,
         "refresh_error": "2026-12-20: the homepage did not load" if i == 12 else None,
         "url": url, "status": status,
         "note": f"{url} refused our server." if refused else "A contact page could not be read." if status == "check by hand" else "",
@@ -272,7 +272,7 @@ def website(i: int) -> dict:
 
 
 HOSTILE_SITE = {
-    "refused": True, "retryable": True, "refreshing": False, "refresh_error": HOSTILE,
+    "refused": True, "failed": False, "retryable": True, "refreshing": False, "refresh_error": HOSTILE,
     "url": f"https://{LONG}/{HOSTILE}", "status": HOSTILE, "note": f"{HOSTILE} <script>alert(2)</script>", "checked_on": "2026-12-25",
     "addresses": [{"address": f"{HOSTILE}@{LONG}", "type": HOSTILE, "state": "eligible", "page": "javascript:alert(3)"}],
     "contact_links": ["javascript:alert(4)", f"https://x.example.com/{HOSTILE}"],

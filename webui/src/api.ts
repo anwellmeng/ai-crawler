@@ -277,6 +277,8 @@ export interface Website {
   sources: { source_url: string; source_award: string }[];
   /** Its homepage turned our server away. */
   refused: boolean;
+  /** It was tried and no result came of it. */
+  failed: boolean;
   retryable: boolean;
   refreshing: boolean;
   refresh_error: string | null;

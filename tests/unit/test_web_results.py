@@ -115,6 +115,17 @@ class TestNotes(ResultsBase):
             self.assertNotIn("check_emails", note)
             self.assertNotIn("blocked:", note)
 
+    def test_a_website_that_failed_is_not_one_that_waits(self):
+        run = self.finish_search("a", "b", "c")["run_id"]
+        self.crawl_failed("a", "blank: https://a.example")
+        self.write("UPDATE app.sites SET crawl_status = 'pending' WHERE url = 'https://c.example'")
+        self.write("UPDATE app.run_sites SET result_id = NULL WHERE site_id = (SELECT id FROM app.sites WHERE url = 'https://c.example')")
+        self.write("DELETE FROM app.site_results WHERE site_id = (SELECT id FROM app.sites WHERE url = 'https://c.example')")
+        found = self.results_of(run)
+        self.assertEqual([(w["url"], w["failed"], w["checked_on"] is None) for w in found["websites"]],
+                         [("https://a.example", True, True), ("https://b.example", False, False), ("https://c.example", False, True)])
+        self.assertEqual(self.site(found, "https://a.example")["note"], "The page at https://a.example was empty.")
+
     def test_a_block_is_said_without_who(self):
         run = self.finish_search("a")["run_id"]
         self.added("me@a.example", self.other)

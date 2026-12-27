@@ -16,7 +16,7 @@ const base = {
 };
 const finished = run({ state: 'finished', job: job({ state: 'done' }) });
 const site = (name: string): Website => ({
-  url: `https://${name}.example`, status: 'ok', note: '', checked_on: '2026-12-20', refused: false, retryable: false,
+  url: `https://${name}.example`, status: 'ok', note: '', checked_on: '2026-12-20', refused: false, retryable: false, failed: false,
   refreshing: false, refresh_error: null, contact_links: [], sources: [{ source_url: '', source_award: '' }],
   addresses: [{ address: `me@${name}.example`, type: 'author', state: 'eligible', page: null }],
 });
@@ -122,7 +122,7 @@ describe('exporting', () => {
     expect(s.to('GET /api/exports/e1/file').length).toBe(1);
     expect(saved()).toEqual(['mailing-list-authors.csv']);
     await waitFor(() => expect(s.to('GET /api/runs/run1/results').length).toBe(2));
-    await waitFor(() => expect(within(screen.getByRole('checkbox', { name: 'me@a.example' }).closest('li')!).getByText('Exported before: Dec 26, 2026')).toBeTruthy());
+    await waitFor(() => expect(within(screen.getByRole('checkbox', { name: 'me@a.example' }).closest('li')!).getByText('Exported on: Dec 26, 2026')).toBeTruthy());
     expect([box('me@a.example').checked, box('me@b.example').checked, box('me@c.example').checked]).toEqual([false, false, false]);
   });
 
@@ -181,7 +181,7 @@ describe('previously exported and earlier files', () => {
     service(answers({}, () => results([person('me@a.example', { previously_exported: { date: '2026-12-20' }, selected_by_default: false }),
       person('me@b.example', { previously_exported: { date: null }, selected_by_default: false }), person('me@c.example')])));
     await open();
-    expect(within(box('me@a.example').closest('li')!).getByText('Exported before: Dec 20, 2026')).toBeTruthy();
+    expect(within(box('me@a.example').closest('li')!).getByText('Exported on: Dec 20, 2026')).toBeTruthy();
     const theirs = box('me@b.example').closest('li')!;
     expect(within(theirs).getByText('Previously exported')).toBeTruthy();
     expect(theirs.textContent).not.toMatch(/20\d\d/);

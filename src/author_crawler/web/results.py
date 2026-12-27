@@ -100,12 +100,14 @@ def results(store, user_id: UUID, run_id: UUID, export_key: str | None = None) -
         # What Retry and Refresh would do, found as prepare finds it. Nothing is saved.
         runstate.bind_results(ws.run_id, final=False)
         retry = set(runstate.retryable_urls(ws.run_id)) - unpaid
+        statuses = runstate.site_status(ws.run_id)
         with get_conn() as local:
             pinned = {r[0] for r in local.execute(
                 "SELECT url FROM run_sites WHERE run_id = ? AND result_id IS NOT NULL", (ws.run_id,))}
         refresh = (pinned - unpaid) | retry  # prepare("refresh") queues the failed ones too
     for site in shown["websites"]:
         site["retryable"] = site["url"] in retry
+        site["failed"] = statuses.get(site["url"]) == "failed"
     running = _running(header)
     return {"run": header, "unchecked_domains": len(unknown) - len(answers), **shown,
             "actions": {"retry": 0 if running else len(retry), "refresh": 0 if running else len(refresh)}}
