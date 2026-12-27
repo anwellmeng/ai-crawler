@@ -93,7 +93,7 @@ class TestBlocks(BlocksPage):
                         toggle.click()
                     expect(box.get_by_role("listitem").get_by_text("person0@a-rather-long-domain-name.example", exact=True)).to_be_visible()
                     page.wait_for_load_state("networkidle")
-                    self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                    self.looks_right(page)
                     if SHOTS:
                         box.scroll_into_view_if_needed()
                         page.screenshot(path=str(Path(SHOTS) / f"blocks-{self.engine}-{scheme}-{width}.png"), full_page=True)

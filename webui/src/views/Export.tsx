@@ -4,7 +4,7 @@ import { api, ApiError } from '../api';
 import { useLoad, useSession } from '../context';
 import { closeExport, previewExport, previewWords, saveExport, STILL_GOING } from '../exports';
 import { addressCount, saveFile, type ResultsMemory } from '../results';
-import { Problem } from '../ui';
+import { Problem, useReturnFocus } from '../ui';
 import { day, plural } from '../words';
 
 export function ExportArea({ run, memory, change, ticked, going }: {
@@ -13,6 +13,8 @@ export function ExportArea({ run, memory, change, ticked, going }: {
   const session = useSession();
   const found = memory.export?.stale ? undefined : memory.export;
   const preview = found?.preview;
+  // The card goes with Cancel, and after a save.
+  const [opener, backToOpener] = useReturnFocus<HTMLButtonElement>(!!(found && preview));
   const start = () => {
     if (!ticked.length) {
       memory.export = undefined;
@@ -25,7 +27,7 @@ export function ExportArea({ run, memory, change, ticked, going }: {
     <>
       <p className="small">Saves a CSV. No email is sent.</p>
       <div className="row">
-        <button type="button" className="primary" disabled={going || !!memory.export?.busy}
+        <button ref={opener} type="button" className="primary" disabled={going || !!memory.export?.busy}
                 aria-busy={!!found?.busy && !preview} onClick={start}>Export mailing list…</button>
         {going && <span className="small">{STILL_GOING}</span>}
       </div>
@@ -39,8 +41,8 @@ export function ExportArea({ run, memory, change, ticked, going }: {
           <Problem error={found.error} />
           <div className="row">
             <button type="button" className="primary" disabled={going || found.busy || !preview.total}
-                    aria-busy={found.busy} onClick={() => void saveExport(session, run, memory)}>Save CSV</button>
-            <button type="button" disabled={found.sent} onClick={() => { closeExport(memory); change(); }}>Cancel</button>
+                    aria-busy={found.busy} onClick={() => { backToOpener(); void saveExport(session, run, memory); }}>Save CSV</button>
+            <button type="button" disabled={found.sent} onClick={() => { backToOpener(); closeExport(memory); change(); }}>Cancel</button>
           </div>
         </div>
       )}
@@ -80,7 +82,7 @@ export function PastExports({ run, round }: { run: string; round: number }) {
               <li key={file.id} className="row">
                 <span>{day(file.created_at)} · {addressCount(file.written)} · {file.file_name}</span>
                 {file.available ? (
-                  <button type="button" aria-busy={saving === file.id} aria-label={`Download ${file.file_name} of ${day(file.created_at)} again`}
+                  <button type="button" aria-busy={saving === file.id} aria-label={`Download again: ${file.file_name} of ${day(file.created_at)}`}
                           onClick={() => void download(file.id, file.file_name)}>Download again</button>
                 ) : <span className="muted small">No longer available</span>}
               </li>

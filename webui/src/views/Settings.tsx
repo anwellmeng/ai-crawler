@@ -1,7 +1,7 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { api, ApiError } from '../api';
 import { useLoad, useRestoreScroll, useSession } from '../context';
-import { Confirm, Heading, Problem } from '../ui';
+import { Confirm, Heading, Problem, useReturnFocus } from '../ui';
 import { day } from '../words';
 import { Blocks } from './Blocks';
 
@@ -15,6 +15,7 @@ function ClaudeKey() {
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState<'save' | 'remove'>();
   const [removing, setRemoving] = useState(false);
+  const [removeButton, backToRemove] = useReturnFocus<HTMLButtonElement>(removing);
   const [note, setNote] = useState<Note>();
 
   async function save(event: FormEvent) {
@@ -77,7 +78,7 @@ function ClaudeKey() {
             {busy === 'save' ? 'Checking and saving…' : key?.configured ? 'Replace key' : 'Save key'}
           </button>
           {key?.configured && !removing && (
-            <button type="button" disabled={!!busy} onClick={() => setRemoving(true)}>
+            <button ref={removeButton} type="button" disabled={!!busy} onClick={() => setRemoving(true)}>
               {busy === 'remove' ? 'Removing…' : 'Remove key'}
             </button>
           )}
@@ -85,7 +86,7 @@ function ClaudeKey() {
       </form>
       {removing && (
         <Confirm question="Remove your Claude key? Searches can’t ask Claude without it." yes="Remove key"
-                 no="Keep key" onNo={() => setRemoving(false)} onYes={() => void remove()} />
+                 no="Keep key" onNo={() => { backToRemove(); setRemoving(false); }} onYes={() => void remove()} />
       )}
       <Said note={note} />
       <p className="muted small">Your key is stored in Google Secret Manager. It can’t be shown again.</p>

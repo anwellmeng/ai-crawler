@@ -199,7 +199,7 @@ describe('previously exported and earlier files', () => {
     files(s, () => new Response(JSON.stringify({ detail: 'An address in this file is now on the do-not-email list, so the file was withdrawn. Preview the mailing list again.' }), { status: 410 }));
     await open();
     expect(await screen.findByText(/No longer available/)).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: /^Download mailing-list-authors\.csv of Dec 26, 2026 again$/ }));
+    await userEvent.click(screen.getByRole('button', { name: /^Download again: mailing-list-authors\.csv of Dec 26, 2026$/ }));
     await screen.findByText(/so the file was withdrawn/);
     expect(saved()).toEqual([]);
   });

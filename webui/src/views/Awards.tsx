@@ -58,8 +58,8 @@ function Past({ award }: { award: string }) {
   const loaded = useLoad(`history:${award}`, () => api.awardCollections(award), version);
   const list = loaded.data?.collections;
   return (
-    <div>
-      <h3>Past collections</h3>
+    <div className="part">
+      <h2>Past collections</h2>
       <Problem error={loaded.error} retry={loaded.reload} />
       {!list && !loaded.error && <p>Loading…</p>}
       {list && !list.length && <p>None yet.</p>}
@@ -199,8 +199,8 @@ function History({ award }: { award: Award }) {
   );
 
   return (
-    <div id={`history-${award.id}`}>
-      <h3>History</h3>
+    <div className="part" id={`history-${award.id}`}>
+      <h2>History</h2>
       <Problem error={loaded.error} retry={loaded.reload} />
       {!found && !loaded.error && <p>Loading…</p>}
       {found && !found.versions.length && <p>Nobody has changed this award.</p>}

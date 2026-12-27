@@ -1,6 +1,7 @@
-import { useDeferredValue, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { Recipient } from '../api';
 import { useSession } from '../context';
+import { lostFocus, place } from '../focus';
 import {
   actSlot, addressKey, block, blockAddressQuestion, blockDomainQuestion, domainOf, exclude, mailMatches, outsideWords,
   PAGE_SIZE, selectedWords, sharedRefusal, sortRecipients, visible, type MailFilters, type ResultsMemory,
@@ -33,6 +34,13 @@ export function Mailing({ run, recipients, memory, change, website, going }: {
   const found = visible(sorted, (r) => addressKey(r.address), matches, memory.marked.mail, filters.shown);
   const ticked = recipients.filter((r) => memory.ticks.get(addressKey(r.address))).map((r) => r.address);
   const busy = session.starting.has(actSlot(run));
+  // After a block the rows are fetched anew and the one pressed is gone: to the list.
+  const list = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    if (!memory.toList || busy) return;
+    memory.toList = false;
+    if (lostFocus() || document.activeElement?.tagName === 'H1') place(list.current);
+  });
 
   const say = (text: string) => { memory.said = { bad: true, text }; change(); };
   const none = () => say('Tick at least one address first.');
@@ -53,7 +61,7 @@ export function Mailing({ run, recipients, memory, change, website, going }: {
   };
   const question = (at: string) => asking?.at === at && (
     <Confirm question={asking.question} yes={asking.yes}
-             onYes={() => { setAsking(undefined); closeExport(memory); void block(session, run, memory, asking.entries); }}
+             onYes={() => { setAsking(undefined); closeExport(memory); memory.toList = true; void block(session, run, memory, asking.entries); }}
              onNo={() => { setAsking(undefined); asking.opener.focus(); }} />
   );
 
@@ -115,7 +123,7 @@ export function Mailing({ run, recipients, memory, change, website, going }: {
       </p>
       {memory.explain.mail && <div className="note" data-hit tabIndex={-1}>{memory.explain.mail}</div>}
       {found.page.length > 0 && (
-        <ul className="box list sites">
+        <ul ref={list} className="box list sites">
           {found.page.map((r) => {
             const key = addressKey(r.address);
             const hit = memory.marked.mail.has(key);
@@ -139,9 +147,9 @@ export function Mailing({ run, recipients, memory, change, website, going }: {
                   <button type="button" data-jump aria-label={`View website of ${r.address}`} onClick={() => website(r)}>View website</button>
                   <button type="button" disabled={busy} aria-label={`${r.excluded ? 'Include' : 'Exclude'} ${r.address}`}
                           onClick={() => setExcluded([r.address], !r.excluded)}>{r.excluded ? 'Include' : 'Exclude'}</button>
-                  <button type="button" disabled={busy} aria-label={`Add ${r.address} to the do-not-email list`}
+                  <button type="button" disabled={busy} aria-label={`Add to do-not-email list: ${r.address}`}
                           onClick={(e) => askBlock(r.address, [r.address], e.currentTarget)}>Add to do-not-email list…</button>
-                  <button type="button" disabled={busy} aria-label={`Block the entire domain of ${r.address}`}
+                  <button type="button" disabled={busy} aria-label={`Block entire domain of ${r.address}`}
                           onClick={(e) => askDomain(r, e.currentTarget)}>Block entire domain…</button>
                 </div>
                 {question(r.address)}

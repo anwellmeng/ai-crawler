@@ -78,6 +78,12 @@ python3 -m author_crawler run --all
 
 ---
 
+## Web app
+
+A private web app around the same pipeline, for three approved people: they sign in with Google, start searches with their own Claude key and can close the browser meanwhile. It is not open to others. How it is built, tested and deployed is in [docs/WEB.md](docs/WEB.md); looking after it is in [docs/WEB-GUIDE.md](docs/WEB-GUIDE.md).
+
+---
+
 ## Desktop app
 
 A Mac app around the same pipeline, for use without a terminal.

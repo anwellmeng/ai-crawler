@@ -203,7 +203,7 @@ class TestSharing(SharePage):
                         page.evaluate("hash => { location.hash = hash; }", hash)
                         page.get_by_role("heading", level=1, name="Import an award" if hash == "#/import" else "Award library").wait_for()
                         page.wait_for_load_state("networkidle")
-                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                        self.looks_right(page)
 
 
 class TestSharingSafari(SharePage):

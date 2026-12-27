@@ -221,9 +221,9 @@ describe('ticks and actions on addresses', () => {
     open('#/results/run1');
     await screen.findByText('https://a.example');
     await view('Mailing list');
-    await userEvent.click(screen.getByRole('button', { name: 'Block the entire domain of pa@freemail.example' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Block entire domain of pa@freemail.example' }));
     expect(screen.getByText('freemail.example is shared by many people. Block single addresses instead.')).toBeTruthy();
-    await userEvent.click(screen.getByRole('button', { name: 'Block the entire domain of me@a.example' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Block entire domain of me@a.example' }));
     const ask = screen.getByRole('group', { name: /Block everyone at a\.example for all three of you/ });
     expect(s.to('POST /api/blocks')).toEqual([]);
     await userEvent.click(within(ask).getByRole('button', { name: 'Block domain' }));
@@ -236,7 +236,7 @@ describe('ticks and actions on addresses', () => {
     open('#/results/run1');
     await screen.findByText('https://a.example');
     await view('Mailing list');
-    await userEvent.click(screen.getByRole('button', { name: 'Add me@b.example to the do-not-email list' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Add to do-not-email list: me@b.example' }));
     const ask = screen.getByRole('group', { name: /Block me@b\.example for all three of you/ });
     await userEvent.click(within(ask).getByRole('button', { name: 'Block' }));
     await screen.findByText('Someone else is changing the list. Try again.');

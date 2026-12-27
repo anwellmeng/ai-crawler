@@ -49,7 +49,7 @@ function SiteRow({ site, memory, change, emails, refresh, asking }: RowActions &
       {site.refresh_error && !site.note.includes('Refresh on') && <p className="small">Refresh failed: {site.refresh_error}</p>}
       {site.sources.some((s) => s.source_url || s.source_award) && (
         <div className="small">
-          <button type="button" className="link more" aria-expanded={open} aria-label={`Sources of ${site.url}`}
+          <button type="button" className="link more" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} ${plural(site.sources.length, 'source')} of ${site.url}`}
                   onClick={() => { if (open) memory.open.delete(site.url); else memory.open.add(site.url); change(); }}>
             {open ? 'Hide' : 'Show'} {plural(site.sources.length, 'source')}
           </button>

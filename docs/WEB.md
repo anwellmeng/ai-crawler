@@ -1,5 +1,7 @@
 # Private web app: design and status
 
+Looking after the running app (people, alerts, going back, costs): [WEB-GUIDE.md](WEB-GUIDE.md).
+
 Three approved people open a URL, start a collection or a contact search and can close the browser while it runs. The CLI and the desktop app keep working; nothing here changes them. This repo is public: no project ids, account emails or service URLs in it.
 
 ## Status
@@ -26,9 +28,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 4.2 Results views, retry, refresh | merged (#37), live on the test service |
 | 4.3 Exports | merged (#38), live on the test service |
 | 5.1 Test and production apart | merged (#40); the test side runs since 27 December 2026 |
-| 5.2 Daily clean-up | merged (#41), on the test side |
-| 5.3 Backups, schedule and alerts | built, on the test side |
-| 5.4 Looks and use, the owner's guide, launch | not started |
+| 5.2 Daily clean-up | merged (#41), live in production |
+| 5.3 Backups, schedule and alerts | merged (#42), live in production |
+| 5.4 Looks and use, the owner's guide | built, not live |
+| Rehearsals, the other two people, first real use, launch | to do; the owner confirms the launch |
 
 "The test service" in this table is the one service there was until Stage 5. It becomes production; the test side is new.
 
@@ -288,6 +291,10 @@ There is no uptime check: it would call from three regions day and night and kee
 - **Award library:** `#/awards`, `#/choose` and `#/collection/{job}`. The page always sends the ticked editions themselves, with the version of each award that was on screen. If somebody changed one since, nothing starts and the person is told, also when the change arrives by itself. A count always says what it counts: a collection's websites are unique, so its editions don't add up to it.
 - **Adding an award:** `#/add` and `#/add/{discovery}`; the rules are in `adding.ts`. Answers and corrections not sent yet are kept in memory per question and per result, never applied to another. **Approve and save** waits until every correction is checked. Addresses from a site are text, never links.
 - **Sharing:** `#/import`, and in an award's Details the file, the history and removing; words in `sharing.ts`, changes in `start.ts`. An award that somebody removed while it was ticked, planned or open is dropped with a sentence (`settle` and `drop` in `awards.ts`).
+
+- **Looks and use:** every screen passes `axe` (contrast, names of controls, headings, sizes of targets) in light and dark, at 1000×700, 720×520 and 390×800, and the main ways through work with the keyboard alone (`tests/web`: `looks_right`, `test_keyboard_page.py`). `axe-core` is for tests only.
+- **The keyboard's place** (`focus.ts`): a button that is switched off while its request runs, or that vanishes with what it did, would drop the focus to the top of the page. One watcher puts it back, or on what was around it. Explicit focus calls win. A new button needs nothing for this; one that opens something in its own place uses `useReturnFocus` (`ui.tsx`).
+- **Names of controls** contain the words one sees, first (`Exclude me@…`), for people who speak to their computer.
 
 ```bash
 cd webui && npm ci --ignore-scripts

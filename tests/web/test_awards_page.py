@@ -275,7 +275,7 @@ class TestAwards(AwardPage):
                         page.goto(f"{self.address}/{hash}")
                         page.get_by_role("heading", level=1).wait_for()
                         page.wait_for_load_state("networkidle")
-                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                        self.looks_right(page)
                         self.assertLess(page.locator("header").bounding_box()["height"], height * 0.45)
 
 

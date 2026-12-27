@@ -5,7 +5,7 @@ import {
   actSlot, addressKey, back, jump, newResultsMemory, selectedWords, syncTicks, whyNone, type ResultsMemory,
 } from '../results';
 import { go } from '../router';
-import { Heading, Problem } from '../ui';
+import { Heading, Problem, useReturnFocus } from '../ui';
 import { day, ended, number, plural, runName } from '../words';
 import { ReportButton } from './Export';
 import { Mailing } from './Mailing';
@@ -161,6 +161,7 @@ function RunResults({ id, onRenamed }: { id: string; onRenamed: () => void }) {
   // and after an action on its addresses.
   const loaded = useLoad(`results:${id}`, () => api.results(id), `${job && !ended(job) ? job.id : ''}|${memory.round}`);
   const [renaming, setRenaming] = useState(false);
+  const [renameButton, backToRename] = useReturnFocus<HTMLButtonElement>(renaming);
   const [tries, setTries] = useState(0);
   const data = loaded.data;
   if (data?.recipients && memory.synced !== data) {
@@ -202,12 +203,13 @@ function RunResults({ id, onRenamed }: { id: string; onRenamed: () => void }) {
           {!renaming && (
             <div className="row">
               <span className="grow run-name"><b>{runName(data.run)}</b>{data.run.name && <small> {data.run.file_name}</small>}</span>
-              <button type="button" onClick={() => setRenaming(true)}>Rename</button>
-              <a href={`#/run/${id}`}>Progress</a>
+              <button ref={renameButton} type="button" onClick={() => setRenaming(true)}>Rename</button>
+              <a className="button" href={`#/run/${id}`}>Progress</a>
             </div>
           )}
           {renaming && (
             <Rename run={data.run} done={(next) => {
+              backToRename();
               setRenaming(false);
               if (next) { loaded.set({ ...data, run: next }); onRenamed(); }
             }} />

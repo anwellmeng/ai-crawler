@@ -105,7 +105,7 @@ class TestResults(ResultsPage):
 
         with self.store.as_user(self.ben) as conn:                                        # someone else blocks it
             conn.execute("SELECT * FROM app.change_blocks(%s, %s)", (["me@b.example"], []))
-        main.get_by_role("button", name="Download mailing-list-authors.csv", exact=False).click()
+        main.get_by_role("button", name="Download again: mailing-list-authors.csv", exact=False).click()
         expect(main.get_by_text("so the file was withdrawn", exact=False)).to_be_visible()
         expect(main.get_by_text("No longer available")).to_be_visible()
 
@@ -132,7 +132,7 @@ class TestResults(ResultsPage):
                         main.get_by_role("button", name=view, exact=True).click()
                         expect(main.get_by_role("button", name=view, exact=True)).to_have_attribute("aria-pressed", "true")
                         page.wait_for_load_state("networkidle")
-                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                        self.looks_right(page)
                         if SHOTS:   # at the list: rows out of sight aren't laid out, so a full-page shot shows them empty
                             main.locator(".sites > li").first.scroll_into_view_if_needed()
                             page.screenshot(path=str(Path(SHOTS) / f"results-{scheme}-{width}-{view[0]}.png"))

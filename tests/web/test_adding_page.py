@@ -243,7 +243,7 @@ class TestAdding(AddPage):
                         page.goto(f"{self.address}/{hash}")
                         page.get_by_role("heading", level=1).wait_for()
                         page.wait_for_load_state("networkidle")
-                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                        self.looks_right(page)
                         footer = page.locator(".box.footer")
                         if footer.count():
                             self.assertLess(footer.bounding_box()["height"], height * 0.45)
