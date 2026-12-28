@@ -258,7 +258,25 @@ python3 -m author_crawler.web.migrate     # with MIGRATE_DATABASE_URL: says that
 
 Tried on 27 December 2026 with a copy of the test side, into a plain PostgreSQL 18 and a new database on Neon: every row, policy, grant, function and constraint was there. `pg_dump` and `pg_restore` are in the image `postgres:18`.
 
-Then the logins (here and under Storage), their secrets, and a deploy. **The do-not-email list must never go backwards:** entries and fingerprints newer than the copy have to be added again before anybody exports.
+Then the logins (here and under Storage), their secrets, and a deploy.
+
+**Going back to a moment before**, within Neon's 7 days, is quicker: one second on the test side, the address stays the same, and the state from before the restore is kept as a branch. That branch has no server of its own until it is given one.
+
+```bash
+neon branches restore production '^self@2026-12-27T21:30:00Z' --preserve-under-name before-restore --project-id "$NEON_PROJECT"
+neon branches add-compute before-restore --type read_only --project-id "$NEON_PROJECT"
+```
+
+**The do-not-email list must never go backwards.** After either way, and before anybody exports, add what is newer than the restored state (`web/catch_up.py`; entries and export fingerprints; it removes nothing and prints numbers only). `--dry-run` says how much it would be:
+
+```bash
+OLD_DATABASE_URL="$(neon connection-string before-restore --project-id "$NEON_PROJECT")" \
+MIGRATE_DATABASE_URL="$(neon connection-string production --project-id "$NEON_PROJECT")" \
+  python3 -m author_crawler.web.catch_up
+neon branches delete before-restore --project-id "$NEON_PROJECT"     # once everything is right
+```
+
+If Neon itself is lost there is no newer state: what came after the copy has to be put on the list again by hand.
 
 ## Alerts
 

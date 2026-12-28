@@ -93,7 +93,7 @@ Their searches stay in the database, where nobody can see them. `activate` lets 
 - **Something was deleted or went wrong in the last 7 days:** Neon can put the database back to a moment before (its console, **Restore**). It keeps the state from before that as a branch.
 - **Neon itself is lost:** the nightly copy goes into a new database. The steps are in [WEB.md, "Backups"](WEB.md#backups).
 
-Either way **the do-not-email list must not go backwards**. Whoever was added after that moment has to be added again before the next export, and the same goes for the record of what was exported.
+Either way **the do-not-email list must not go backwards**. The first way has a command that adds what is newer, and the record of what was exported with it ([WEB.md, "Backups"](WEB.md#backups)). With the second way nothing newer is left: whoever asked not to be emailed since the last copy has to be added again by hand, before the next export.
 
 For the second way you need the **export key** from your password manager. Without it the app can't tell any more what the others exported.
 
