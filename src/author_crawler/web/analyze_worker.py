@@ -10,8 +10,10 @@ known about and never sent again by itself.
 The key is read once: from ANTHROPIC_API_KEY, or the file ANTHROPIC_API_KEY_FILE
 names, or else from Secret Manager, the version the service says, of the secret
 CLAUDE_KEY_SECRET names (projects/P/secrets/claude-key-N). It is in no log,
-error or reply. Logs name no site. Exit code: 0 done or stopped, 1 failed,
-2 not configured, 3 superseded.
+error or reply. Logs name no site. Exit code: 0 done, stopped or superseded,
+1 failed, 2 not configured. Superseded (the attempt is no longer this container's)
+is 0 because the job goes on or has ended elsewhere, and a non-zero status would
+send the owner an alert.
 """
 
 from __future__ import annotations
@@ -429,7 +431,7 @@ async def run(coordinator: Coordinator, load_key: Callable[[str | None], str], *
         except Exception as exc:  # the coordinator is out of reach
             logger.error("could not talk to the coordinator: %s", type(exc).__name__)
     _say(event="end", attempt=attempt, generation=generation, outcome=outcome, counts={"sent": done})
-    return {"done": 0, "stopped": 0, "out_of_time": 0, "interrupted": 0, "superseded": 3}.get(outcome, 1)
+    return {"done": 0, "stopped": 0, "out_of_time": 0, "interrupted": 0, "superseded": 0}.get(outcome, 1)
 
 
 def main() -> int:

@@ -13,8 +13,9 @@ what it was working on, and the next one is given what isn't final yet.
 
     COORDINATOR_URL=... ATTEMPT_ID=... ATTEMPT_TOKEN=... python3 -m author_crawler.web.worker
 
-The logs name no visited site (see _private_output). Exit code: 0 done, stopped or out of time,
-1 failed, 2 not configured, 3 superseded (another job has the attempt now).
+The logs name no visited site (see _private_output). Exit code: 0 done, stopped, out of time or
+superseded, 1 failed, 2 not configured. Superseded (the attempt is no longer this container's) is 0
+because the job goes on or has ended elsewhere, and a non-zero status would send the owner an alert.
 """
 
 from __future__ import annotations
@@ -701,7 +702,7 @@ async def run_job(coordinator: Coordinator, *, resolve=None, connect=None,
         except Exception as exc:  # the coordinator is out of reach
             logger.error("could not talk to the coordinator: %s", type(exc).__name__)
     _say(event="end", attempt=attempt, generation=generation, outcome=outcome, counts=dict(counts), stats=stats)
-    return {"failed": 1, "cannot_start": 1, "superseded": 3}.get(outcome, 0)
+    return {"failed": 1, "cannot_start": 1}.get(outcome, 0)
 
 
 def main(argv: list[str] | None = None) -> int:
