@@ -169,7 +169,8 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_superseded_worker_goes_quiet(self):
         c = FakeCoordinator([A, B, C], supersede_after=0)
-        self.assertEqual(await self.go(c, SlowSite(slow=[C])), 3)
+        self.assertEqual(await self.go(c, SlowSite(slow=[C])), 0)
+        self.assertEqual(self.said[-1]["outcome"], "superseded")
         self.assertEqual((c.sends, c.finished), ([], []))
 
     async def test_a_browser_that_will_not_start_fails_the_attempt(self):
@@ -206,7 +207,8 @@ class TestWorker(unittest.IsolatedAsyncioTestCase):
             async def heartbeat(self, done, total):
                 raise worker.Superseded("taken over")
         c = Replaced([A])
-        self.assertEqual(await self.go(c, SlowSite(slow=[A]), heartbeat_every=0.05), 3)
+        self.assertEqual(await self.go(c, SlowSite(slow=[A]), heartbeat_every=0.05), 0)
+        self.assertEqual(self.said[-1]["outcome"], "superseded")
         self.assertEqual((c.sends, c.finished), ([], []))
 
     async def test_the_scratch_file_is_deleted(self):

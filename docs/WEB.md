@@ -262,7 +262,7 @@ Then the logins (here and under Storage), their secrets, and a deploy. **The do-
 
 ## Alerts
 
-`deploy/pilot.sh alerts` makes an email channel (to `ALERT_EMAIL` in the settings file, else the gcloud account) and the three policies in `deploy/alerts/`: a job failed; the service gave more than two server errors in ten minutes; a daily task couldn't be started. They name no person, address or website. Running it again updates them. A search that somebody stops counts as cancelled, not failed, and sends nothing.
+`deploy/pilot.sh alerts` makes an email channel (to `ALERT_EMAIL` in the settings file, else the gcloud account) and the three policies in `deploy/alerts/`: a job failed; the service gave more than two server errors in ten minutes; a daily task couldn't be started. They name no person, address or website. Running it again updates them. A search that somebody stops counts as cancelled, not failed, and sends nothing; nor does a container that finds its attempt is no longer its own (exit status 0, outcome `superseded` in its log).
 
 There is no uptime check: it would call from three regions day and night and keep starting the service. Alerts don't stop spending.
 
@@ -389,7 +389,7 @@ deploy/pilot.sh --env test teardown      # removes everything above but the back
 
 - **Settings come only from the file**, never from the shell, so a value left over from one environment can't steer the other. The script stops if both files name the same project. In a git worktree it uses the main checkout's files.
 - **Images** are tagged with the commit; `IMAGE_TAG=...` picks another. Production refuses uncommitted code (`-dirty`). It keeps the five newest versions, test the two newest.
-- **Rolling back** works because migrations only add. No job should be unfinished. Production can go back to `pilot-web-00010` at the earliest: older ones need secrets that are gone. Revisions keep their own settings, so 00010 to 00012 also bring `/fake/` back. The next `deploy` sends traffic to its new revision again.
+- **Rolling back** works because migrations only add. No job should be unfinished. Production can go back to `pilot-web-00010` at the earliest: older ones need secrets that are gone. Revisions keep their own settings, so 00010 to 00012 also bring `/fake/` back. Cloud Run keeps a revision's image by its fingerprint only; the script looks up which commit that was. Tried on the test side on 27 December 2026 with somebody signed in: under half a minute. The next `deploy` sends traffic to its new revision again.
 - **Never make the test database from a branch of production** once real contacts are in it.
 
 ### Stage 4 live

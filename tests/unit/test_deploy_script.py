@@ -183,6 +183,39 @@ class TestRollback:
     def test_needs_one_revision(self, repo, args):
         repo.refused("--env", "test", "rollback", *args)
 
+    def really(self, repo, image, tags):
+        """For real, against a gcloud that answers as Google's does. Returns the result and its calls."""
+        fake = repo.root.parent / "bin" / "gcloud"
+        fake.write_text(f"""#!/bin/sh
+echo "$*" >> "{repo.calls}"
+case "$*" in
+  "run revisions describe"*) echo "{image}" ;;
+  "artifacts docker images list"*) echo "Listing items under project x." >&2; echo "{tags}" ;;
+esac
+""")
+        done = subprocess.run(["/bin/bash", str(repo.root / "deploy" / "pilot.sh"), "--env", "test", "rollback", REVISION],
+                              env=repo.env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        return done, repo.calls.read_text().splitlines()
+
+    @pytest.mark.parametrize("tags", ["78d6722", "78d6722,latest", "latest,78d6722", "latest;78d6722"])
+    def test_the_version_is_found_by_its_fingerprint(self, repo, tags):
+        """Cloud Run keeps a revision's image as a digest, never the tag it was deployed with."""
+        store = f"us-central1-docker.pkg.dev/{TEST}/pilot"
+        done, calls = self.really(repo, f"{store}/web@sha256:{'ab' * 32}", tags)
+        assert done.returncode == 0, done.stderr
+        assert any(f"--filter=version=sha256:{'ab' * 32}" in c and f"{store}/web" in c for c in calls)
+        updated = [c for c in calls if c.startswith("run jobs update")]
+        assert len(updated) == len(JOBS) and all(c.endswith(":78d6722") for c in updated)
+        assert f"--to-revisions={REVISION}=100" in calls[-1]
+
+    @pytest.mark.parametrize("image, tags", [(f"us-central1-docker.pkg.dev/{TEST}/pilot/web@sha256:{'ab' * 32}", ""),
+                                             (f"us-central1-docker.pkg.dev/{TEST}/pilot/web@sha256:{'ab' * 32}", "latest"),
+                                             (f"us-central1-docker.pkg.dev/{PRODUCTION}/pilot/web@sha256:{'ab' * 32}", "78d6722"), ("", "78d6722")])
+    def test_nothing_changes_if_the_version_is_not_found(self, repo, image, tags):
+        done, calls = self.really(repo, image, tags)
+        assert done.returncode == 1 and done.stderr.strip()
+        assert not [c for c in calls if "update" in c]
+
     def test_other_commands_take_none(self, repo):
         repo.refused("--env", "test", "deploy", REVISION)
 

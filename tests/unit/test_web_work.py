@@ -111,6 +111,29 @@ class WorkBase(JobsBase):
         return run, job
 
 
+class TestNoLongerWanted(WorkBase):
+    """Cloud Run counts another status than 0 as a failed job, and the owner gets an alert."""
+
+    def test_someone_taken_off_while_their_container_starts(self):
+        world = self.world(1, count=4, kind="mail")
+        for kind in ("crawl", "analyze"):
+            with self.subTest(kind):
+                urls = world.sites[:2] if kind == "crawl" else world.sites[2:]
+                self.search(urls) if kind == "crawl" else self.to_analysis(urls)
+                launched, attempt, token, _ = self.containers.launched[-1]
+                self.assertEqual(launched, kind)
+                with self.owner() as conn:
+                    people.set_active(conn, self.ann, False)
+                self.replies.clear()
+                self.assertEqual(asyncio.run(self.container_main(kind, attempt, token)), 0)
+                self.assertFalse(self.asked)
+                with self.owner() as conn:
+                    people.set_active(conn, self.ann, True)
+                with self.store.as_user(self.ann) as conn:
+                    conn.execute("INSERT INTO app.key_refs (owner_id, version) VALUES (app.current_user_id(), '1')")
+                self.ran = len(self.containers.launched)
+
+
 class TestSameResults(WorkBase):
     def test_a_search_in_containers_gives_what_the_desktop_gives(self):
         phases_seen = set()

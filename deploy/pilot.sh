@@ -467,15 +467,45 @@ rollback() {
   local where=(--project="$PROJECT" --region="$REGION") image="" tag=TAG_OF_REVISION name number
   local describe=(gcloud run revisions describe "$REVISION" "${where[@]}"
     "--format=value(spec.containers[0].image)")
+  # Cloud Run keeps a revision's image as a digest, not the tag it was deployed
+  # with, so the registry is asked which tags that digest has.
+  local digest=sha256:DIGEST_OF_REVISION tags="" candidate
   show "${describe[@]}"
   if [ "$DRY_RUN" -eq 0 ]; then
     image="$("${describe[@]}")"
-    tag="${image##*/}"
-    if [[ "$tag" == *@* || "$tag" != *:* ]]; then
-      echo "Revision $REVISION has no image tag to go back to: $image" >&2
-      exit 1
+    if [[ "${image##*/}" == *:* && "$image" != *@* ]]; then
+      tag="${image##*:}"
+      digest=""
+    else
+      digest="${image#"$IMAGES/web@"}"
+      if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+        echo "Revision $REVISION has no image tag or digest of $IMAGES/web to go back to: $image" >&2
+        exit 1
+      fi
     fi
-    tag="${tag##*:}"
+  fi
+  if [ -n "$digest" ]; then
+    local lookup=(gcloud artifacts docker images list "$IMAGES/web" --include-tags
+      --project="$PROJECT" "--filter=version=$digest" "--format=value(tags)")
+    show "${lookup[@]}"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      tags="$("${lookup[@]}")"
+      tag=""
+      # Any commit's tag will do: the web image holds all of src/, so tags that
+      # share a digest are the same code.
+      while read -r candidate; do
+        if [ "$candidate" != latest ] && [[ "$candidate" =~ ^[0-9A-Za-z._-]+$ ]]; then
+          tag="$candidate"
+          break
+        fi
+      done < <(printf '%s\n' "$tags" | tr ',; ' '\n\n\n')
+      if [ -z "$tag" ]; then
+        echo "Found no tag for $image in the registry (the clean-up policy may have deleted that version)." >&2
+        exit 1
+      fi
+    fi
+  fi
+  if [ "$DRY_RUN" -eq 0 ]; then
     echo "Revision $REVISION has image tag $tag."
   fi
   # The backup job stays as it is: versions before it have no such image, and it
