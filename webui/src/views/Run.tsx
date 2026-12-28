@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { api, type SearchJob } from '../api';
 import { useJobs, useLoad, useRestoreScroll, useSession } from '../context';
-import { Bar, Confirm, Heading, Problem, Tag } from '../ui';
+import { Bar, Confirm, Heading, Problem, Tag, useReturnFocus } from '../ui';
 import { costSoFar, describeJob, ended, money, plural, runName, stepOf, STEPS } from '../words';
 
 export function Run({ id }: { id: string }) {
@@ -9,6 +9,7 @@ export function Run({ id }: { id: string }) {
   const state = useJobs();
   const loaded = useLoad(`run:${id}`, () => api.run(id), state.version);
   const [asking, setAsking] = useState(false);
+  const [askButton, backToAsk] = useReturnFocus<HTMLButtonElement>(asking);
   const run = loaded.data;
   const live = state.jobs.find((j): j is SearchJob => j.kind === 'search' && j.run_id === id);
   const job = live && (!run?.job || live.created_at >= run.job.created_at) ? live : run?.job ?? live;
@@ -83,12 +84,12 @@ export function Run({ id }: { id: string }) {
               <p>A request was sent and its answer was lost, so nothing asks again by itself. What it cost isn’t known and isn’t in the total.</p>
               {!over && <p>You can decide when this search has ended.</p>}
               {over && !asking && (
-                <button type="button" disabled={busy} onClick={() => setAsking(true)}>Ask Claude again (may cost again)</button>
+                <button ref={askButton} type="button" disabled={busy} onClick={() => setAsking(true)}>Ask Claude again (may cost again)</button>
               )}
               {over && asking && (
                 <Confirm
                   question={`Send ${plural(unknown, 'website')} to Claude again? You may be charged twice.`}
-                  yes="Yes, ask again" onNo={() => setAsking(false)}
+                  yes="Yes, ask again" onNo={() => { backToAsk(); setAsking(false); }}
                   onYes={() => { setAsking(false); void jobs.retryCharged(id, name, job); }} />
               )}
             </div>

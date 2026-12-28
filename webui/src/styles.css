@@ -1,7 +1,7 @@
 :root {
   --ink: #19283b; --soft: #51647a; --line: #d8e1eb; --paper: #fff; --base: #f4f7fb; --blue: #1259c4;
   --tint: #edf5ff; --edge: #bcd6f9; --gold: #8a5007; --wheat: #fff4dd; --mint: #e3f6ed; --green: #146346;
-  --red: #a52c31; --pink: #fff2f1; --control: #8595aa; --fill: #1259c4; --head: 64px;
+  --red: #a52c31; --pink: #fff2f1; --control: #7d8da3; --fill: #1259c4; --head: 64px;
   color-scheme: light dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -134,7 +134,7 @@ button.more { min-height: 30px; padding-block: 2px; margin-left: -8px; font-size
 /* Off-screen rows aren't laid out, so long lists stay quick. */
 .sites > li { content-visibility: auto; contain-intrinsic-size: auto 150px; }
 .sites > li.hit { background: var(--tint); box-shadow: inset 4px 0 0 var(--blue); }
-.sites > li:focus-visible { outline-offset: -3px; }
+.sites > li:focus-visible, .box.list > li:focus-visible { outline-offset: -3px; }
 .sites .option { margin: 0; padding-inline: 0; background: transparent; }
 .sites .option b { display: block; }
 .switch button[aria-pressed=true] { background: var(--tint); border-color: var(--blue); color: var(--blue); }
@@ -177,6 +177,7 @@ main > .sources > * { margin: 0; }
 .removed > ul > li + li { border-top: 1px solid var(--line); }
 .removed > ul > li > * + * { margin-top: 8px; }
 .editions .row { margin-top: 4px; }
+.part h2 { font-size: 16px; font-weight: 700; letter-spacing: normal; }
 .confirm { flex-basis: 100%; }
 .preview h2:focus { outline: none; }
 

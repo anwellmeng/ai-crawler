@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import pytest
 
@@ -19,6 +20,7 @@ from author_crawler.web import api, auth  # noqa: E402
 from tests.unit.test_web_screens import ScreensBase, csv, xlsx  # noqa: E402
 
 SECRET = "c" * 40
+AXE = Path(__file__).resolve().parents[2] / "webui" / "node_modules" / "axe-core" / "axe.min.js"      # npm ci puts it there
 CHROMIUM_FALLBACK = "/opt/pw-browsers/chromium"      # as tests/ui/harness.py
 expect.set_options(timeout=12_000)      # the page asks for news every 5 seconds
 
@@ -92,7 +94,20 @@ class PageBase(ScreensBase):
         page.on("console", lambda m: self.trouble.append(m.text) if m.type == "error" else None)
         page.on("pageerror", lambda e: self.trouble.append(str(e)))
         page.goto(self.address + "/" + hash)
+        if self.engine == "chromium":      # wherever the test leaves the page
+            self.addCleanup(lambda: page.is_closed() or self.looks_right(page, "at the end"))
         return page
+
+    def looks_right(self, page, where=""):
+        """Nothing wider than the window, and what axe can judge by itself: contrast, names of
+        controls, labels, order of headings, sizes of targets."""
+        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), page.viewport_size["width"], where)
+        if not page.evaluate("typeof axe === 'object'"):
+            page.evaluate(AXE.read_text() + "; null")
+        found = page.evaluate("""async () => (await axe.run(document, {resultTypes: ["violations"],
+            runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"]})).violations.map(v => ({
+                rule: v.id, help: v.help, nodes: v.nodes.map(n => n.target.join(" ") + ": " + (n.any[0] || n.all[0] || n.none[0] || {}).message)}))""")
+        self.assertEqual([], [f"{v['rule']} ({v['help']}): {n}" for v in found for n in v["nodes"][:4]], where or page.url.split("/")[-1])
 
     def choose(self, page, data, name="authors.csv"):
         page.locator("input[type=file]").set_input_files({"name": name, "mimeType": "application/octet-stream", "buffer": data})
@@ -221,7 +236,7 @@ class TestChromium(PageBase):
                         page.goto(f"{self.address}/{hash}")
                         page.get_by_role("heading", level=1).wait_for()
                         page.wait_for_load_state("networkidle")
-                        self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), width)
+                        self.looks_right(page)
                         self.assertLess(page.locator("header").bounding_box()["height"], height * 0.45)
 
 

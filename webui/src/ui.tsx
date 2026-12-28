@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type DragEvent, type ReactNode, type Ref } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode, type Ref, type RefObject } from 'react';
 import { useMemoryChanges, useSession } from './context';
 import type { ApiError } from './api';
+import { lostFocus, place } from './focus';
 
 export function Heading({ children, note }: { children: ReactNode; note?: ReactNode }) {
   const session = useSession();
@@ -94,6 +95,20 @@ export function useFocus<T extends HTMLElement>(key: string) {
     ref.current.focus();
   });
   return ref;
+}
+
+/** For a button that isn't there while what it opened is, or for one beside it:
+ * back to it once that has closed. Call the second when it is closed by hand. */
+export function useReturnFocus<T extends HTMLElement>(open: boolean): [RefObject<T | null>, () => void] {
+  const ref = useRef<T>(null);
+  const wanted = useRef(false);
+  // At once, so that this comes before the place kept for anything that has gone.
+  useLayoutEffect(() => {
+    if (open || !wanted.current) return;
+    wanted.current = false;
+    if (lostFocus()) place(ref.current);
+  });
+  return [ref, () => { wanted.current = true; }];
 }
 
 /** What has gone from the library while it was in use. */

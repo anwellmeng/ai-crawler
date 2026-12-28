@@ -8,7 +8,7 @@ import {
 } from '../adding';
 import { useJobs, useLoad, useMemoryChanges, useRestoreScroll, useSession, type Session } from '../context';
 import { go } from '../router';
-import { BackToLibrary, Bar, Confirm, Heading, Problem, Tag } from '../ui';
+import { BackToLibrary, Bar, Confirm, Heading, Problem, Tag, useReturnFocus } from '../ui';
 import { describeJob, DISCOVERY_WORDS, ended, NOTHING_WORDS, plural } from '../words';
 
 const slotOf = (id: string) => `discovery:${id}`;
@@ -89,6 +89,7 @@ function Note({ view }: { view: View }) {
 function Discard({ view, label = 'Discard' }: { view: View; label?: string }) {
   const session = useSession();
   const [asking, setAsking] = useState(false);
+  const [opener, backToOpener] = useReturnFocus<HTMLButtonElement>(asking);
   const discard = () => {
     setAsking(false);
     const from = location.hash;
@@ -102,11 +103,11 @@ function Discard({ view, label = 'Discard' }: { view: View; label?: string }) {
     });
   };
   if (!asking) {
-    return <button type="button" className="link" disabled={session.starting.has(slotOf(view.id))} onClick={() => setAsking(true)}>{label}</button>;
+    return <button ref={opener} type="button" className="link" disabled={session.starting.has(slotOf(view.id))} onClick={() => setAsking(true)}>{label}</button>;
   }
   return (
     <Confirm question={`Discard ${view.name}? Its pages, answers and sample are deleted.`} yes="Yes, discard"
-             onNo={() => setAsking(false)} onYes={discard} />
+             onNo={() => { backToOpener(); setAsking(false); }} onYes={discard} />
   );
 }
 

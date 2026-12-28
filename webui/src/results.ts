@@ -38,6 +38,8 @@ export interface ResultsMemory {
   /** Goes up to fetch the results again. */
   round: number;
   keepScroll?: number;
+  /** A block was asked for: the focus goes to the list once it is back. */
+  toList?: boolean;
   said?: { bad: boolean; text: string };
   /** The last retry or refresh sent, so a lost reply is asked for with the same key. */
   passKey?: { body: string; key: string };

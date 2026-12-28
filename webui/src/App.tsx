@@ -3,6 +3,7 @@ import { api, onUnauthorized, type Me } from './api';
 import { Activity } from './Activity';
 import icon from './icon.svg';
 import { Session, SessionContext, useJobs, useSession } from './context';
+import { isPlacing, keepFocus } from './focus';
 import { parse, subscribeHash, TABS } from './router';
 import { AddAward } from './views/AddAward';
 import { Awards } from './views/Awards';
@@ -50,7 +51,7 @@ function Shell() {
     // Keyboard only, so that nothing moves from under a mouse click.
     const uncover = (event: FocusEvent) => {
       const target = event.target as HTMLElement;
-      if (!header.current || !target.closest('main') || !target.matches(':focus-visible')) return;
+      if (isPlacing() || !header.current || !target.closest('main') || !target.matches(':focus-visible')) return;
       const tools = document.querySelector('main .tools');
       const footer = document.querySelector('main .footer');
       let top = header.current.getBoundingClientRect().bottom;
@@ -140,6 +141,8 @@ export function App() {
   const [auth, setAuth] = useState<Auth>({ kind: 'checking' });
 
   const [signOutError, setSignOutError] = useState('');
+
+  useEffect(() => keepFocus(document.getElementById('root') ?? document.body), []);
 
   const signOut = useCallback(async () => {
     setSignOutError('');
