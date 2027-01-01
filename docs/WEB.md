@@ -30,8 +30,10 @@ Three approved people open a URL, start a collection or a contact search and can
 | 5.1 Test and production apart | merged (#40); the test side runs since 27 December 2026 |
 | 5.2 Daily clean-up | merged (#41), live in production |
 | 5.3 Backups, schedule and alerts | merged (#42), live in production |
-| 5.4 Looks and use, the owner's guide | built, not live |
-| Rehearsals, the other two people, first real use, launch | to do; the owner confirms the launch |
+| 5.4 Looks and use, the owner's guide | merged (#43), live in production |
+| Rehearsals | the recorded ones are done (27 December 2026); their fixes are merged (#44), live in production |
+| Bringing the do-not-email list forward after a restore | merged (#45); a command run from a Mac, no deploy needed |
+| The other two people, first real use, launch | not recorded as done; the owner confirms the launch |
 
 "The test service" in this table is the one service there was until Stage 5. It becomes production; the test side is new.
 
@@ -420,6 +422,14 @@ Done on 27 December 2026 from the owner's Mac, in two steps, each action with th
 - **Before real contacts go in:** the owner's say-so. Neon's history window is 7 days (checked).
 
 With `FAKE_AUTHORS_URL` set, the service also serves made-up author sites and awards under `/fake/` (`web/madeup.py`), for trying things without visiting anyone. A production service must not set it (`deploy/pilot.sh` refuses). The names still say "pilot", from how it began.
+
+### Stage 5 live
+
+As of 1 January 2027. The last verified production deployment is `4351bb2`.
+
+- Test and production are apart. The production isolation check passed 13 of 13.
+- The daily clean-up is scheduled for 4:00 and the backup for 4:10, New York time. A first production backup was made.
+- **Not verified since:** that the nightly backups and clean-ups keep succeeding, the service's present health, and the running costs.
 
 ## Pilot results
 
