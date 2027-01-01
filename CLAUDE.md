@@ -56,6 +56,16 @@ python3 -m author_crawler scrape NAME --sample 5             # dry run: a slice 
 python3 -m author_crawler scrape NAME [--output CSV]         # default: data/inputs/NAME_authors.csv
 ```
 
+## Reporting test results
+
+Report the commands and filters used, with passed, failed, skipped, deselected
+and error counts from each run. Record reruns separately. Do not add overlapping
+runs or subtests to the total. Identify omitted suites and why, including Python
+unit and integration tests, desktop UI (`tests/ui`), web browser tests
+(`tests/web`, by engine), container checks, web UI tests and type checking.
+Describe a partial run by its scope. Reserve “full suite passed” for a verified
+complete run. This reporting rule does not require running every suite.
+
 ## Architecture
 
 **Entry point** — `pipeline.py` (run via `__main__.py`). `cmd_run` runs `_preflight()`, then `runner.run_pipeline`. argparse CLI; `_COMMANDS` dict maps subcommand → `cmd_*`. Arguments are parsed before `_configure_logging()` and `init_db()`, so `--help` creates no files. `_preflight()` runs `analyze.check_llm()` and/or `crawl.check_browser()` before `run`, `crawl` and `analyze`. Ctrl-C exits 130. Logging goes to `logs/pipeline.log` only; user-facing text uses `print()`.

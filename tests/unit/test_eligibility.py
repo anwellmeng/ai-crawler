@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from author_crawler import db, eligibility, history, mail, suppress
+from author_crawler import db, eligibility, history, mail, runstate, suppress
 from tests.unit.runfix import make_run
 
 A, B, C = "https://a.test/", "https://b.test/", "https://c.test/inner"
@@ -113,9 +113,14 @@ class TestEvidence(Base):
 
     def test_site_facts_are_carried(self):
         run = make_run([{"url": A}])
-        site = self.site(eligibility.load(run), A)
-        self.assertRegex(site["checked_on"], r"^2026-03-0[345]$")  # the local date of 05:06 UTC
-        self.assertEqual((site["refresh_error"], site["refreshing"]), (None, False))
+        # make_run pins the crawl at 2026-03-04 05:06:07 UTC.
+        for zone, expected in (("America/Los_Angeles", "2026-03-03"),
+                               ("America/New_York", "2026-03-04"),
+                               ("Pacific/Kiritimati", "2026-03-04")):
+            with self.subTest(zone=zone), runstate.in_time_zone(zone):
+                site = self.site(eligibility.load(run), A)
+                self.assertEqual(site["checked_on"], expected)
+                self.assertEqual((site["refresh_error"], site["refreshing"]), (None, False))
 
 
 class TestCountsAndSelection(Base):
